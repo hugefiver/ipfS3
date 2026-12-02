@@ -11,7 +11,7 @@ impl SqlTrace {
         });
     }
 
-    pub fn take(&self, phase: &str, warm: bool) -> (usize, usize) {
+    pub fn take(&self, phase: &str, warm: bool) -> Vec<String> {
         let statements = std::mem::take(&mut *self.0.lock().unwrap());
         let structural: Vec<_> = statements
             .iter()
@@ -55,6 +55,6 @@ impl SqlTrace {
         } else {
             assert!(!structural.is_empty(), "cold validation must be observed");
         }
-        (statements.len(), structural.len())
+        statements
     }
 }

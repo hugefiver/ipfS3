@@ -1,6 +1,13 @@
 use super::*;
+use crate::store::object_version::PublicationResult;
 use sea_orm::sea_query::SimpleExpr;
-use std::{future::Future, sync::Mutex};
+use std::{
+    future::Future,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -201,6 +208,7 @@ pub struct MutationLease {
     lost: CancellationToken,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     phase: std::sync::Arc<tokio::sync::Mutex<Phase>>,
+    guard_consumed: std::sync::Arc<AtomicBool>,
     #[cfg(test)]
     pub(super) renewal_observed: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -227,6 +235,8 @@ impl MutationLease {
         let lost = CancellationToken::new();
         let phase = std::sync::Arc::new(tokio::sync::Mutex::new(Phase::Running));
         let renewal_phase = phase.clone();
+        let guard_consumed = std::sync::Arc::new(AtomicBool::new(false));
+        let task_guard_consumed = guard_consumed.clone();
         #[cfg(test)]
         let renewal_observed = std::sync::Arc::new(tokio::sync::Notify::new());
         #[cfg(test)]
@@ -287,6 +297,9 @@ impl MutationLease {
                     }
                 }
             }
+            if task_guard_consumed.load(Ordering::Acquire) {
+                return;
+            }
             match tokio::time::timeout(
                 Duration::from_secs(5),
                 release_standard_mutation(&db, &token),
@@ -308,6 +321,7 @@ impl MutationLease {
             lost,
             task: Mutex::new(Some(task)),
             phase,
+            guard_consumed,
             #[cfg(test)]
             renewal_observed,
             #[cfg(test)]
@@ -353,6 +367,19 @@ impl MutationLease {
         let result = work.await;
         *phase = Phase::Completed;
         result
+    }
+
+    /// Only for guarded publication that consumes this lease in the committed transaction.
+    pub(crate) async fn commit_consuming_publication(
+        &self,
+        work: impl Future<Output = AppResult<PublicationResult>>,
+    ) -> AppResult<PublicationResult> {
+        self.commit(async {
+            let published = work.await?;
+            self.guard_consumed.store(true, Ordering::Release);
+            Ok(published)
+        })
+        .await
     }
 }
 

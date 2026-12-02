@@ -44,6 +44,9 @@ pub fn apply_sqlite_busy_timeout(options: &mut sea_orm::ConnectOptions) {
 /// lifetime; application operations never change them on individual checkouts.
 pub async fn connect_database(database_url: &str) -> Result<DatabaseConnection, sea_orm::DbErr> {
     let mut options = sea_orm::ConnectOptions::new(database_url.to_owned());
+    if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
+        options.max_connections(16);
+    }
     apply_sqlite_busy_timeout(&mut options);
     sea_orm::Database::connect(options).await
 }

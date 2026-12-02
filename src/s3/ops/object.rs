@@ -1014,7 +1014,7 @@ pub async fn put_object(
             },
         };
         let publication_result = lease
-            .commit(
+            .commit_consuming_publication(
                 crate::store::pinning::publication::publish_decided_standard_object(
                     state.store.db(),
                     publication,

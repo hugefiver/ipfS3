@@ -2,6 +2,8 @@
 
 The gateway keeps S3 metadata and durable work in SQLite or PostgreSQL. Object bytes live in Kubo. Use a persistent SQLite URL for data you want to keep (for example, `sqlite:///data/ipfs-s3.db?mode=rwc` in Docker), or provision a PostgreSQL database and schema before starting the gateway.
 
+Each gateway process uses up to 16 PostgreSQL connections. When sizing the database connection limit, allow for all gateway replicas and other database clients.
+
 ## Initialize an empty database
 
 Normal startup installs the final schema directly and records `m20261122_000001_bucket_quota` in `seaql_migrations`. It doesn't run the historical migration chain. On a current database startup reads the latest ledger marker; it doesn't rerun DDL or audit the catalog. It refuses nonempty databases with an older or missing marker. PostgreSQL serializes concurrent empty-schema initialization using a transaction-scoped advisory lock.

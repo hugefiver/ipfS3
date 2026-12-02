@@ -75,6 +75,27 @@ async fn failed_publication_releases_ordinary_writer() {
 }
 
 #[tokio::test]
+async fn unconfirmed_publication_results_leave_cleanup_to_the_lease() {
+    for consuming in [true, false] {
+        let db = setup().await;
+        let guard = admit(&db).await;
+        let result = run_mutation(&db, &guard, |lease| async move {
+            let publication = async { Err(AppError::StaleContentMutation) };
+            if consuming {
+                lease.commit_consuming_publication(publication).await
+            } else {
+                lease
+                    .commit(async { AppResult::Ok(publication.await) })
+                    .await?
+            }
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::StaleContentMutation)));
+        assert!(lifecycle(&db).await.is_some());
+    }
+}
+
+#[tokio::test]
 async fn active_writer_blocks_lifecycle() {
     let db = setup().await;
     let _guard = admit(&db).await;
@@ -134,7 +155,7 @@ async fn committed_publication_is_not_cancelled_before_response_returns() {
                 valid.object.logical_size = 0;
                 valid.object_target.logical_size = 0;
                 let published = work_lease
-                    .commit(async {
+                    .commit_consuming_publication(async {
                         let published = publication::publish_standard_object(
                             &work_db,
                             valid,
@@ -457,27 +478,36 @@ async fn prefix_recovery_is_literal_and_never_clears_a_live_replacement() {
 
 #[tokio::test]
 async fn cancellation_cleans_exact_guard_without_waiting_for_expiry() {
-    let db = setup().await;
-    let guard = admit(&db).await;
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let task_db = db.clone();
-    let task = tokio::spawn(async move {
-        run_mutation(&task_db, &guard, |_| async {
-            started.send(()).unwrap();
-            std::future::pending::<AppResult<()>>().await
+    for during_commit in [false, true] {
+        let db = setup().await;
+        let guard = admit(&db).await;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task_db = db.clone();
+        let task = tokio::spawn(async move {
+            run_mutation(&task_db, &guard, |lease| async move {
+                let work = async {
+                    started.send(()).unwrap();
+                    std::future::pending().await
+                };
+                if during_commit {
+                    lease.commit_consuming_publication(work).await
+                } else {
+                    work.await
+                }
+            })
+            .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lifecycle(&db).await.is_none() {
+                tokio::task::yield_now().await;
+            }
         })
         .await
-    });
-    ready.await.unwrap();
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while lifecycle(&db).await.is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("cancelled request must signal cleanup immediately");
+        .expect("cancelled request must signal cleanup immediately");
+    }
 }
 
 #[tokio::test]
