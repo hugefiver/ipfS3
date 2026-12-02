@@ -1,24 +1,7 @@
 use super::*;
+use crate::{pinning::tags::ObjectTag, store::object::query_meter::QueryMeter};
 use sea_orm::{Database, DatabaseConnection};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::Barrier;
-
-tokio::task_local! {
-    static READ_BARRIER: (&'static str, Arc<Barrier>);
-}
-
-pub(super) async fn checkpoint(point: &str) {
-    if let Ok(Some(barrier)) =
-        READ_BARRIER.try_with(|(target, barrier)| (*target == point).then(|| barrier.clone()))
-    {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            barrier.wait().await;
-            barrier.wait().await;
-        })
-        .await
-        .expect("snapshot barrier must be released");
-    }
-}
+use std::time::Duration;
 
 async fn publish(db: &DatabaseConnection, bucket: &str, cid: &str) {
     use crate::store::pinning::publication::*;
@@ -39,9 +22,9 @@ async fn publish(db: &DatabaseConnection, bucket: &str, cid: &str) {
         db,
         PublicationRequest {
             object,
-            tags: vec![],
+            tags: vec![ObjectTag::new("cid", cid)],
             policy: crate::pinning::policy::PublicationPolicy {
-                tags: vec![],
+                tags: vec![ObjectTag::new("cid", cid)],
                 leases: vec![],
             },
             object_target: PinTargetSpec {
@@ -60,48 +43,59 @@ async fn exercise_interleavings(db: &DatabaseConnection) {
     crate::store::bucket::create(db, &bucket, None)
         .await
         .unwrap();
-    for point in ["version", "object"] {
+    for include_tags in [false, true] {
         for delete in [false, true] {
             publish(db, &bucket, "old").await;
-            let barrier = Arc::new(Barrier::new(2));
-            let read_db = db.clone();
-            let read_bucket = bucket.clone();
-            let read_barrier = barrier.clone();
-            let read = tokio::spawn(READ_BARRIER.scope((point, read_barrier), async move {
-                read_snapshot(&read_db, &read_bucket, "key", &VersionSelector::Current).await
-            }));
-            barrier.wait().await;
-            if delete {
-                let guard = crate::store::import::ownership::admit_content_mutation(
-                    db,
-                    &bucket,
-                    "key",
-                    None,
-                    crate::import::SupersedeReason::DeleteObject,
-                    Utc::now(),
-                )
-                .await
-                .unwrap();
-                crate::store::pinning::publication::delete_version_guarded(
-                    db,
-                    &bucket,
-                    "key",
-                    VersionSelector::Current,
-                    guard,
-                    Utc::now(),
-                )
-                .await
-                .unwrap();
-            } else {
-                publish(db, &bucket, "new").await;
+            let meter = QueryMeter::new(db);
+            let read = read_snapshot_projected(
+                &meter,
+                &bucket,
+                "key",
+                &VersionSelector::Current,
+                include_tags,
+            );
+            let write = async {
+                if delete {
+                    let guard = crate::store::import::ownership::admit_content_mutation(
+                        db,
+                        &bucket,
+                        "key",
+                        None,
+                        crate::import::SupersedeReason::DeleteObject,
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+                    crate::store::pinning::publication::delete_version_guarded(
+                        db,
+                        &bucket,
+                        "key",
+                        VersionSelector::Current,
+                        guard,
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    publish(db, &bucket, "new").await;
+                }
+            };
+            let (selected, ()) = tokio::join!(read, write);
+            assert_eq!(meter.counts(), (1, 1));
+            match selected {
+                Ok(snapshot) => {
+                    let cid = snapshot.version.object.unwrap().cid;
+                    assert!(cid == "old" || (!delete && cid == "new"));
+                    assert_eq!(snapshot.residency.unwrap().identity.cid, cid);
+                    if include_tags {
+                        assert_eq!(snapshot.tags, [ObjectTag::new("cid", cid)]);
+                    } else {
+                        assert!(snapshot.tags.is_empty());
+                    }
+                }
+                Err(AppError::NoSuchKey(_)) if delete => {}
+                Err(error) => panic!("concurrent publication must not look corrupt: {error}"),
             }
-            barrier.wait().await;
-            let selected = read
-                .await
-                .unwrap()
-                .expect("concurrent publication must not look corrupt");
-            assert_eq!(selected.version.object.unwrap().cid, "old");
-            assert_eq!(selected.residency.unwrap().identity.cid, "old");
             let current = read_snapshot(db, &bucket, "key", &VersionSelector::Current).await;
             if delete {
                 assert!(matches!(current, Err(AppError::NoSuchKey(_))));
@@ -113,7 +107,71 @@ async fn exercise_interleavings(db: &DatabaseConnection) {
 }
 
 #[tokio::test]
-async fn sqlite_read_snapshot_survives_publication_between_selects() {
+async fn snapshot_keeps_null_history_and_detects_a_conflicting_current_marker() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    crate::store::run_migrations(&db).await.unwrap();
+    bucket::create(&db, "versioned", None).await.unwrap();
+    publish(&db, "versioned", "old").await;
+    let exact_null = VersionSelector::Exact(PublicVersionId::Null);
+    assert!(matches!(
+        read_snapshot(&db, "versioned", "key", &exact_null).await,
+        Err(AppError::InvalidArgument(_))
+    ));
+    bucket::set_versioning_state(&db, "versioned", BucketVersioningState::Enabled)
+        .await
+        .unwrap();
+    let marker = install_delete_marker(
+        &db,
+        BucketVersioningState::Enabled,
+        "versioned",
+        "key",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let exact_marker = VersionSelector::Exact(PublicVersionId::parse_s3(&marker).unwrap());
+    let historical = read_snapshot(&db, "versioned", "key", &exact_null)
+        .await
+        .unwrap();
+    let object = historical.version.object.unwrap();
+    assert_eq!(object.cid, "old");
+    assert_eq!(historical.tags, [ObjectTag::new("cid", "old")]);
+    assert!(!historical.version.is_latest);
+    assert_eq!(
+        read_snapshot(&db, "versioned", "key", &VersionSelector::Current)
+            .await
+            .unwrap()
+            .version
+            .kind,
+        VersionKind::DeleteMarker
+    );
+    crate::store::object::set_only_latest(&db, "versioned", "key", Some(&object.id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_snapshot(&db, "versioned", "key", &VersionSelector::Current).await,
+        Err(AppError::Internal(_))
+    ));
+    assert_eq!(
+        read_snapshot(&db, "versioned", "key", &exact_marker)
+            .await
+            .unwrap()
+            .version
+            .kind,
+        VersionKind::DeleteMarker
+    );
+    assert!(matches!(
+        read_snapshot(&db, "versioned", "absent", &exact_marker).await,
+        Err(AppError::NoSuchVersion { .. })
+    ));
+    assert!(matches!(
+        read_snapshot(&db, "missing", "key", &exact_marker).await,
+        Err(AppError::NoSuchBucket(_))
+    ));
+}
+
+#[tokio::test]
+async fn sqlite_read_snapshot_survives_concurrent_publication() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -134,7 +192,7 @@ async fn sqlite_read_snapshot_survives_publication_between_selects() {
 
 #[tokio::test]
 #[ignore = "requires coordinator-provided IPFS_S3_TEST_POSTGRES_URL"]
-async fn postgres_read_snapshot_survives_publication_between_selects() {
+async fn postgres_read_snapshot_survives_concurrent_publication() {
     let url = std::env::var("IPFS_S3_TEST_POSTGRES_URL").unwrap();
     let admin = Database::connect(&url).await.unwrap();
     let schema = format!("snapshot_{}", uuid::Uuid::new_v4().simple());

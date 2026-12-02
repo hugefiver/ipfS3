@@ -107,6 +107,7 @@ pub async fn put_bucket_cors(
         input.expected_bucket_owner.as_deref(),
     )
     .await?;
+    state.store.cors_absence.invalidate(&input.bucket);
 
     Ok(S3Response::new(PutBucketCorsOutput::default()))
 }
@@ -122,6 +123,7 @@ pub async fn delete_bucket_cors(
         input.expected_bucket_owner.as_deref(),
     )
     .await?;
+    state.store.cors_absence.invalidate(&input.bucket);
 
     Ok(S3Response::new(DeleteBucketCorsOutput::default()))
 }

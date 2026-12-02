@@ -123,47 +123,8 @@ pub async fn read_snapshot(
     read_snapshot_projected(db, bucket_name, key, selector, true).await
 }
 
-pub(crate) async fn read_snapshot_projected(
-    db: &sea_orm::DatabaseConnection,
-    bucket_name: &str,
-    key: &str,
-    selector: &VersionSelector,
-    include_tags: bool,
-) -> AppResult<ObjectReadSnapshot> {
-    use sea_orm::{AccessMode, IsolationLevel, TransactionTrait};
-
-    // SQLite BEGIN retains the snapshot from the first SELECT. PostgreSQL's
-    // default READ COMMITTED does not, so explicitly request REPEATABLE READ.
-    let txn = if db.get_database_backend() == DatabaseBackend::Sqlite {
-        db.begin().await?
-    } else {
-        db.begin_with_config(
-            Some(IsolationLevel::RepeatableRead),
-            Some(AccessMode::ReadOnly),
-        )
-        .await?
-    };
-    let version = resolve_version(&txn, bucket_name, key, selector).await?;
-    #[cfg(test)]
-    snapshot_tests::checkpoint("object").await;
-    let residency = if version.kind == VersionKind::Object {
-        Some(super::residency::resolve_version_residency(&txn, &version.id).await?)
-    } else {
-        None
-    };
-    let versioning_state = bucket::get_versioning_state(&txn, bucket_name).await?;
-    let tags = match (include_tags, version.object.as_ref()) {
-        (true, Some(object)) => super::pinning::tags::list_object_tags(&txn, &object.id).await?,
-        _ => Vec::new(),
-    };
-    txn.commit().await?;
-    Ok(ObjectReadSnapshot {
-        version,
-        versioning_state,
-        residency,
-        tags,
-    })
-}
+mod snapshot;
+pub(crate) use snapshot::read_snapshot_projected;
 
 impl ResolvedVersion {
     #[allow(clippy::too_many_arguments)]
@@ -294,8 +255,6 @@ async fn one_version<C: ConnectionTrait>(
     } else {
         query.one(db).await?
     };
-    #[cfg(test)]
-    snapshot_tests::checkpoint("version").await;
     Ok(row)
 }
 

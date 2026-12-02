@@ -46,6 +46,7 @@ pub async fn create_bucket(
         .transpose()?
         .unwrap_or("private");
     crate::store::bucket::create_with_acl(db, bucket, Some(owner), Some(acl)).await?;
+    state.store.cors_absence.invalidate(bucket);
 
     Ok(S3Response::new(CreateBucketOutput::default()))
 }
@@ -58,6 +59,7 @@ pub async fn delete_bucket(
     let db = state.store.db();
 
     crate::store::bucket::delete(db, bucket).await?;
+    state.store.cors_absence.invalidate(bucket);
 
     Ok(S3Response::new(DeleteBucketOutput::default()))
 }

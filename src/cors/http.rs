@@ -81,7 +81,20 @@ pub async fn bucket_cors(
         return next.run(request).await;
     };
 
-    let raw_configuration = match read_configuration(&state, &bucket_path.bucket).await {
+    let origin_present = request.headers().contains_key(ORIGIN);
+    let cors_management =
+        bucket_path.bucket_only && crate::s3::query::query_key_is_present(request.uri(), "cors");
+    let load = read_configuration(&state, &bucket_path.bucket);
+    let result = if !origin_present && !cors_management && request.method() != Method::OPTIONS {
+        state
+            .store
+            .cors_absence
+            .read(&bucket_path.bucket, load)
+            .await
+    } else {
+        load.await
+    };
+    let raw_configuration = match result {
         Ok(configuration) => configuration,
         Err(_) => return internal_error(),
     };
@@ -94,14 +107,13 @@ pub async fn bucket_cors(
     };
 
     let mut request = request;
-    if is_put_bucket_cors(&request, bucket_path.bucket_only) {
+    if cors_management && request.method() == Method::PUT {
         request = match reconstruct_put_body(request).await {
             Ok(request) => request,
             Err(response) => return response,
         };
     }
 
-    let origin_present = request.headers().contains_key(ORIGIN);
     let requested_method_present = request
         .headers()
         .contains_key(ACCESS_CONTROL_REQUEST_METHOD);
@@ -191,12 +203,6 @@ fn classify_bucket_path(path: &str) -> Option<BucketPath> {
         bucket: bucket.into_owned(),
         bucket_only: raw_object.is_none_or(str::is_empty),
     })
-}
-
-fn is_put_bucket_cors(request: &Request, bucket_only: bool) -> bool {
-    bucket_only
-        && request.method() == Method::PUT
-        && crate::s3::query::query_key_is_present(request.uri(), "cors")
 }
 
 #[allow(clippy::result_large_err)]
@@ -1064,6 +1070,46 @@ mod tests {
             assert_eq!(observation.calls.load(Ordering::SeqCst), 1);
             assert!(cors_headers(&response).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn warm_absence_only_skips_reads_for_ordinary_requests_without_origin() {
+        let state = test_state(None).await;
+        let get = |uri, headers| {
+            call(
+                state.clone(),
+                request(
+                    Method::GET,
+                    uri,
+                    headers,
+                    Body::empty(),
+                    InnerObservation::ok(),
+                ),
+            )
+        };
+        assert_eq!(get("/bucket/key", HeaderMap::new()).await.1, 1);
+        assert_eq!(get("/bucket/key", HeaderMap::new()).await.1, 0);
+
+        // Simulate a write by another gateway sharing this database.
+        let configuration = policy(vec![rule(
+            &["https://app.example"],
+            &["GET"],
+            &[],
+            &[],
+            None,
+        )]);
+        put_configuration(state.store.db(), "bucket", &configuration)
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, HeaderValue::from_static("https://app.example"));
+        let (response, reads) = get("/bucket/key", headers).await;
+        assert_eq!(reads, 1);
+        assert_eq!(
+            response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://app.example"
+        );
+        assert_eq!(get("/bucket?cors", HeaderMap::new()).await.1, 1);
     }
 
     #[tokio::test]

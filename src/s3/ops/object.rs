@@ -1172,13 +1172,7 @@ pub async fn get_object(
     } else {
         let kubo_range = if has_range { Some((start, end)) } else { None };
         let cat = crate::kubo::cat::stream_cat(&selected.read_client, &obj.cid, kubo_range).await?;
-        let stream = async_stream::stream! {
-            tokio::pin!(cat);
-            while let Some(chunk) = cat.next().await {
-                yield chunk;
-            }
-        };
-        StreamingBlob::wrap(stream)
+        StreamingBlob::wrap(cat)
     };
 
     let body = super::object_body::finish_get_body(body, end.saturating_sub(start)).await?;

@@ -55,11 +55,15 @@ pub async fn connect_database(database_url: &str) -> Result<DatabaseConnection, 
 #[derive(Clone)]
 pub struct Store {
     db: DatabaseConnection,
+    pub(crate) cors_absence: std::sync::Arc<crate::cors::absence::AbsenceCache>,
 }
 
 impl Store {
     pub fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self {
+            db,
+            cors_absence: Default::default(),
+        }
     }
 
     pub(crate) async fn open(db: DatabaseConnection) -> Result<Self, sea_orm::DbErr> {

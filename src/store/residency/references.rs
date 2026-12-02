@@ -654,7 +654,9 @@ fn validate_existing_version_residency(
     }
 }
 
-fn physical_snapshot(row: physical_residency::Model) -> AppResult<PhysicalResidencySnapshot> {
+pub(crate) fn physical_snapshot(
+    row: physical_residency::Model,
+) -> AppResult<PhysicalResidencySnapshot> {
     let tier = KuboTier::from_db_str(&row.tier)?;
     let verification_state = VerificationState::from_db_str(&row.verification_state)?;
     let valid_shape = match verification_state {
