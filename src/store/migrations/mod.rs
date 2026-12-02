@@ -14,7 +14,8 @@ pub use fixtures::*;
 
 const FILE_PIN_VERSION: &str = "m20261120_000001_file_pins";
 const BUCKET_ACL_VERSION: &str = "m20261121_000001_bucket_acl";
-pub const VERSION: &str = "m20261122_000001_bucket_quota";
+const BUCKET_QUOTA_VERSION: &str = "m20261122_000001_bucket_quota";
+pub const VERSION: &str = "m20261202_000001_primary_pins";
 pub(super) const CREATE_LEDGER: &str = "CREATE TABLE IF NOT EXISTS seaql_migrations (version VARCHAR NOT NULL PRIMARY KEY, applied_at BIGINT NOT NULL)";
 
 async fn index_file_pins<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
@@ -46,7 +47,19 @@ async fn install_bucket_quota<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     Ok(())
 }
 
-async fn record_current<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+async fn install_primary_pins<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+    db.execute_unprepared(
+        "CREATE TABLE primary_pins (
+            cid TEXT PRIMARY KEY NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            generation BIGINT NOT NULL DEFAULT 0,
+            available_at BIGINT NOT NULL DEFAULT 0
+         );
+         CREATE INDEX primary_pins_due ON primary_pins(available_at, cid)
+             WHERE state IN ('pending','claimed')",
+    )
+    .await?;
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
         "INSERT INTO seaql_migrations(version,applied_at) VALUES ($1,$2)",
@@ -61,7 +74,7 @@ pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     index_file_pins(db).await?;
     install_bucket_acl(db).await?;
     install_bucket_quota(db).await?;
-    record_current(db).await
+    install_primary_pins(db).await
 }
 
 pub(super) async fn upgrade<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
@@ -78,6 +91,7 @@ pub(super) async fn upgrade<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     let version = versions.last().map(String::as_str);
     match version {
         Some(VERSION) => return Ok(()),
+        Some(BUCKET_QUOTA_VERSION) => return install_primary_pins(db).await,
         Some(FILE_PIN_VERSION | BUCKET_ACL_VERSION) => {}
         _ if history::supported(&versions) => {
             remove_legacy::run(db).await?;
@@ -104,5 +118,5 @@ pub(super) async fn upgrade<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
          WHERE buckets.name=totals.bucket",
     )
     .await?;
-    record_current(db).await
+    install_primary_pins(db).await
 }

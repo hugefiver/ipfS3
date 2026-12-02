@@ -5,9 +5,7 @@ use reqwest::multipart;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    KuboClient, KuboProgress, NdjsonBuffer, ProgressSender, next_response_frame, send_progress,
-};
+use super::{KuboClient, KuboProgress, NdjsonBuffer, ProgressSender, send_progress};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +16,17 @@ struct AddResponse {
     hash: Option<String>,
     #[serde(rename = "Size", default)]
     size: Option<String>,
+}
+
+pub(crate) fn canonical_added_cid(value: &str) -> AppResult<String> {
+    if value.contains('/') {
+        return Err(AppError::kubo_rpc_detail(
+            "invalid CID in Kubo add response",
+        ));
+    }
+    let cid = cid::Cid::try_from(value)
+        .map_err(|_| AppError::kubo_rpc_detail("invalid CID in Kubo add response"))?;
+    Ok(cid::Cid::new_v1(cid.codec(), *cid.hash()).to_string())
 }
 
 #[derive(Debug)]
@@ -220,21 +229,43 @@ async fn parse_add_response<E>(
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    let mut body = response.bytes_stream();
+    use http_body_util::BodyExt as _;
+    let stream_error = || StreamAddError::Kubo(AppError::kubo_rpc_detail("Kubo add stream failed"));
+    if response.headers().contains_key("x-stream-error") {
+        return Err(stream_error());
+    }
+    let mut body: reqwest::Body = response.into();
     let mut lines = NdjsonBuffer::new();
     let mut last_bytes = 0;
     let mut result = None;
     let mut final_record_was_root = false;
     loop {
-        let frame = match next_response_frame(&mut body, kubo, cancel).await {
-            Ok(frame) => frame,
-            Err(_error) if cancel.is_cancelled() => return Err(StreamAddError::Canceled),
-            Err(error) => return Err(StreamAddError::Kubo(error)),
+        let next = tokio::select! {
+            _ = cancel.cancelled() => return Err(StreamAddError::Canceled),
+            frame = tokio::time::timeout(kubo.stream_idle_timeout(), body.frame()) => frame,
         };
-        let Some(frame) = frame else {
-            break;
+        let frame = match next {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(None) => break,
+            Ok(Some(Err(_))) => return Err(stream_error()),
+            Err(_) => {
+                return Err(StreamAddError::Kubo(AppError::kubo_rpc_detail(
+                    "Kubo response stream timed out",
+                )));
+            }
         };
-        lines.push(frame).map_err(StreamAddError::Kubo)?;
+        match frame.into_data() {
+            Ok(data) => lines.push(data).map_err(StreamAddError::Kubo)?,
+            Err(frame) => {
+                if frame
+                    .into_trailers()
+                    .is_ok_and(|trailers| trailers.contains_key("x-stream-error"))
+                {
+                    return Err(stream_error());
+                }
+                continue;
+            }
+        }
         while let Some(record) = lines.next_record().map_err(StreamAddError::Kubo)? {
             final_record_was_root =
                 process_add_record(&record, &mut last_bytes, &mut result, progress, cancel).await?;
@@ -459,6 +490,38 @@ mod tests {
             socket.write_all(b"0\r\n\r\n").await.unwrap();
         });
         (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn add_rejects_successful_hash_with_stream_error_header_or_trailer() {
+        for trailer in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let kubo = KuboClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let headers = read_request_headers(&mut socket).await;
+                drain_request_body(&mut socket, &headers).await;
+                let header = if trailer {
+                    "Trailer: X-Stream-Error"
+                } else {
+                    "X-Stream-Error: failed"
+                };
+                let ending = if trailer {
+                    "X-Stream-Error: failed\r\n"
+                } else {
+                    ""
+                };
+                let hash =
+                    "{\"Hash\":\"bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku\"}\n";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n{header}\r\n\r\n{:X}\r\n{hash}\r\n0\r\n{ending}\r\n", hash.len()).as_bytes()).await.unwrap();
+            });
+            let source = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"file"))]);
+            assert!(matches!(
+                stream_add(&kubo, source, 1).await,
+                Err(AppError::KuboRpc { .. })
+            ));
+            server.await.unwrap();
+        }
     }
 
     async fn draining_server() -> (String, tokio::task::JoinHandle<()>) {

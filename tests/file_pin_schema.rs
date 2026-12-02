@@ -94,7 +94,7 @@ async fn upgrade(db: &DatabaseConnection) {
                 .is_err()
         );
     }
-    for table in ["pin_resources", "pin_refs"] {
+    for table in ["pin_resources", "pin_refs", "primary_pins"] {
         let result = db
             .query_all(Statement::from_string(
                 backend,
@@ -108,7 +108,8 @@ async fn upgrade(db: &DatabaseConnection) {
 
 async fn upgrade_file_pin_bucket_acl(db: &DatabaseConnection) {
     run_migrations(db).await.unwrap();
-    db.execute_unprepared("ALTER TABLE buckets DROP COLUMN quota_bytes;
+    db.execute_unprepared("DROP TABLE primary_pins;
+        ALTER TABLE buckets DROP COLUMN quota_bytes;
         ALTER TABLE buckets DROP COLUMN used_bytes;
         ALTER TABLE buckets DROP COLUMN canned_acl;
         UPDATE seaql_migrations SET version='m20261120_000001_file_pins';
@@ -142,7 +143,8 @@ async fn upgrade_file_pin_bucket_acl(db: &DatabaseConnection) {
 
 async fn upgrade_bucket_quota(db: &DatabaseConnection) {
     run_migrations(db).await.unwrap();
-    db.execute_unprepared("ALTER TABLE buckets DROP COLUMN quota_bytes;
+    db.execute_unprepared("DROP TABLE primary_pins;
+        ALTER TABLE buckets DROP COLUMN quota_bytes;
         ALTER TABLE buckets DROP COLUMN used_bytes;
         UPDATE seaql_migrations SET version='m20261121_000001_bucket_acl';
         INSERT INTO buckets(name,canned_acl) VALUES ('files','public-read'),('empty',NULL);
@@ -182,6 +184,20 @@ async fn upgrade_bucket_quota(db: &DatabaseConnection) {
         assert_eq!(row.try_get::<Option<i64>>("", "quota_bytes").unwrap(), None);
         assert_eq!(row.try_get::<i64>("", "used_bytes").unwrap(), used);
     }
+    db.execute_unprepared("DROP TABLE primary_pins;
+        UPDATE seaql_migrations SET version='m20261122_000001_bucket_quota' WHERE version=(SELECT MAX(version) FROM seaql_migrations);
+        UPDATE buckets SET quota_bytes=7000000000 WHERE name='files'").await.unwrap();
+    assert!(run_migrations(db).await.is_err());
+    initialization::upgrade_existing(db).await.unwrap();
+    let row = db.query_one(Statement::from_string(db.get_database_backend(),
+        "SELECT quota_bytes,used_bytes,(SELECT COUNT(*) FROM primary_pins) AS jobs FROM buckets WHERE name='files'"))
+        .await.unwrap().unwrap();
+    assert_eq!(
+        row.try_get::<i64>("", "quota_bytes").unwrap(),
+        7_000_000_000
+    );
+    assert_eq!(row.try_get::<i64>("", "used_bytes").unwrap(), 5_000_000_022);
+    assert_eq!(row.try_get::<i64>("", "jobs").unwrap(), 0);
 }
 
 #[tokio::test]

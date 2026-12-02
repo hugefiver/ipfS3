@@ -23,7 +23,8 @@
 
 - [Bucket quotas](docs/bucket-quota.md) are enforced by atomically applying the net logical byte change to `buckets.used_bytes` in the publication transaction. Quota admission does not count the bucket's objects.
 - An optional Prometheus listener exposes S3 request and background pin timing and outcome metrics.
-- An uncontended ordinary `PUT` that finishes before lease renewal uses two explicit write transactions: admission before upload and publication after the primary Kubo pin succeeds. Publication releases the lease in the same transaction. Each gateway's PostgreSQL pool allows up to 16 connections.
+- An uncontended ordinary `PUT` that finishes before lease renewal uses two explicit write transactions: admission before upload and publication after the primary Kubo add. Publication releases the lease in the same transaction. Each gateway's PostgreSQL pool allows up to 16 connections.
+- Primary pinning is synchronous by default. In [async mode](docs/async-primary-pins.md), publication queues only the final root CID. Plaintext multipart completion links the selected part CIDs as a UnixFS file without transferring the part bodies again.
 
 ## Planned
 

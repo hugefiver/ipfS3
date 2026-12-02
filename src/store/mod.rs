@@ -13,6 +13,7 @@ pub mod multipart;
 pub mod object;
 pub mod object_version;
 pub mod pinning;
+pub mod primary_pins;
 pub mod residency;
 pub mod zip;
 

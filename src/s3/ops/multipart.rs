@@ -606,7 +606,7 @@ fn require_anonymous_upload(
 /// Upload a single part of an initiated multipart upload.
 ///
 /// The part bytes are streamed into Kubo (optionally encrypted first), the
-/// resulting content-addressed CID is pinned and recorded as the part's ETag.
+/// resulting CID is recorded as the part's ETag. Sync mode and ZIP pin parts immediately.
 pub async fn upload_part(
     state: &Arc<AppState>,
     req: S3Request<UploadPartInput>,
@@ -723,7 +723,14 @@ pub async fn upload_part(
 
     let part_size = count_handle.load(Ordering::Relaxed) as i64;
 
-    crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+    let cid = if upload.decompress_zip_target.is_some()
+        || state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync
+    {
+        crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+        cid
+    } else {
+        crate::kubo::add::canonical_added_cid(&cid)?
+    };
 
     crate::store::multipart::upsert_part_for_active_upload(
         db,
@@ -1330,12 +1337,13 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
         guard: crate::store::import::ownership::StandardMutationGuard,
         limits: &ProviderLimitMap,
     ) -> Result<PublicationResult, crate::store::multipart::CommitCompletedUploadError> {
-        crate::store::pinning::publication::publish_standard_completed_upload(
+        crate::store::pinning::publication::publish_guarded_completed_upload(
             self.db,
             upload_target,
             request,
             guard,
             limits,
+            self.pinning.effective_config().primary_pin_mode,
         )
         .await
     }
@@ -1691,12 +1699,7 @@ async fn finalize_completed_multipart_archive_with_store<
     }
 }
 
-/// Complete a multipart upload by concatenating the parts into a single object.
-///
-/// The client-supplied part list is validated against the recorded parts
-/// (matching ETags, ascending order), then each part's CID is streamed from
-/// Kubo in order and re-added as a single content-addressed object. The
-/// resulting root CID becomes the object's CID and ETag.
+/// Publish the selected parts in order. The resulting UnixFS root CID is the object's ETag.
 pub async fn complete_multipart_upload(
     state: &Arc<AppState>,
     req: S3Request<CompleteMultipartUploadInput>,
@@ -2116,9 +2119,14 @@ pub async fn complete_multipart_upload_inner(
 
     let kubo = state.kubo.clone();
 
+    let defer_pin = decompress_zip_target.is_none()
+        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Async;
     let root_cid = match enc_mode {
+        EncryptionMode::None if defer_pin => {
+            crate::kubo::directory::build_file_root(&kubo, &parts_to_concat).await
+                .map_err(|error| crate::error::AppError::kubo_rpc_detail(error.to_string()))?
+        }
         EncryptionMode::None => {
-            // Plaintext: concatenate ciphertext (= plaintext here) directly.
             let concat_stream = plain_parts_concat_stream(
                 kubo.clone(),
                 parts_to_concat.iter().map(|(cid, size)| (cid.clone(), *size, None)).collect(),
@@ -2242,7 +2250,12 @@ pub async fn complete_multipart_upload_inner(
         }
     };
 
-    crate::kubo::pin::pin_add(&state.kubo, &root_cid).await?;
+    let root_cid = if defer_pin {
+        crate::kubo::add::canonical_added_cid(&root_cid)?
+    } else {
+        crate::kubo::pin::pin_add(&state.kubo, &root_cid).await?;
+        root_cid
+    };
 
     let (encrypted, key_wrap): (bool, Option<String>) = match enc_mode {
         EncryptionMode::None => (false, None),

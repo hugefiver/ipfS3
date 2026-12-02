@@ -217,6 +217,7 @@ impl ValidatedPolicy {
 
 #[derive(Debug, Clone)]
 pub struct ValidatedPinningConfig {
+    pub primary_pin_mode: crate::config::PrimaryPinMode,
     pub worker_interval: LeaseDuration,
     pub worker_concurrency: usize,
     pub providers: Vec<ValidatedProvider>,
@@ -266,7 +267,7 @@ impl ValidatedPinningConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let validated = Self::from_parts(
+        let mut validated = Self::from_parts(
             &config.pinning,
             Some(&config.pinning_identity),
             &config.pinning_rpc.providers,
@@ -274,6 +275,7 @@ impl ValidatedPinningConfig {
             config.pinning_control.unavailable,
             get_env,
         )?;
+        validated.primary_pin_mode = config.storage.primary_pin_mode;
         for provider in &validated.providers {
             let rpc = provider.rpc.as_ref().map(|_| {
                 provider
@@ -364,6 +366,7 @@ impl ValidatedPinningConfig {
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self {
+            primary_pin_mode: crate::config::PrimaryPinMode::Sync,
             worker_interval,
             worker_concurrency: raw.worker_concurrency,
             providers,

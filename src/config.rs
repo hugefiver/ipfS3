@@ -133,8 +133,18 @@ fn default_rpc_url() -> String {
     "http://127.0.0.1:5001".to_string()
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PrimaryPinMode {
+    #[default]
+    Sync,
+    Async,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct StorageConfig {
+    #[serde(default)]
+    pub primary_pin_mode: PrimaryPinMode,
     #[serde(default = "default_database_url")]
     pub database_url: String,
 }
@@ -452,6 +462,7 @@ fn default_kubo_config() -> KuboConfig {
 fn default_storage_config() -> StorageConfig {
     StorageConfig {
         database_url: default_database_url(),
+        primary_pin_mode: PrimaryPinMode::Sync,
     }
 }
 
@@ -559,6 +570,13 @@ impl Config {
         }
         if let Some(rpc_url) = get_env("IPFS_S3_COLD_KUBO_RPC_URL") {
             self.cold_kubo = Some(KuboConfig { rpc_url });
+        }
+        if let Some(mode) = get_env("IPFS_S3_PRIMARY_PIN_MODE") {
+            self.storage.primary_pin_mode = match mode.as_str() {
+                "sync" => PrimaryPinMode::Sync,
+                "async" => PrimaryPinMode::Async,
+                _ => anyhow::bail!("IPFS_S3_PRIMARY_PIN_MODE must be sync or async"),
+            };
         }
         if let Some(database_url) = get_env("IPFS_S3_DATABASE_URL") {
             self.storage.database_url = database_url;
@@ -717,6 +735,23 @@ mod tests {
                 .apply_env_overrides(
                     |name| (name == "IPFS_S3_METRICS_BIND").then(|| "invalid".into())
                 )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn primary_pin_mode_defaults_sync_and_accepts_only_explicit_modes() {
+        assert_eq!(
+            Config::build_default().storage.primary_pin_mode,
+            PrimaryPinMode::Sync
+        );
+        let mut cfg: Config = toml::from_str("[storage]\nprimary_pin_mode='async'").unwrap();
+        assert_eq!(cfg.storage.primary_pin_mode, PrimaryPinMode::Async);
+        cfg.apply_env_overrides(|k| (k == "IPFS_S3_PRIMARY_PIN_MODE").then(|| "sync".into()))
+            .unwrap();
+        assert_eq!(cfg.storage.primary_pin_mode, PrimaryPinMode::Sync);
+        assert!(
+            cfg.apply_env_overrides(|k| (k == "IPFS_S3_PRIMARY_PIN_MODE").then(|| "off".into()))
                 .is_err()
         );
     }

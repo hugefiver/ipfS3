@@ -986,10 +986,13 @@ pub async fn put_object(
 
         let size = count_handle.load(Ordering::Relaxed) as i64;
 
-        // A CID can be shared with an earlier publication, and an RPC failure does
-        // not prove Kubo left the pin unchanged. Conservative cleanup here could
-        // therefore remove content that another object still needs.
-        crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+        let primary_pin_mode = state.pinning.effective_config().primary_pin_mode;
+        let cid = if primary_pin_mode == crate::config::PrimaryPinMode::Sync {
+            crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+            cid
+        } else {
+            crate::kubo::add::canonical_added_cid(&cid)?
+        };
 
         let object_created_at = chrono::Utc::now();
         let publication = PublicationRequest {
@@ -1015,11 +1018,12 @@ pub async fn put_object(
         };
         let publication_result = lease
             .commit_consuming_publication(
-                crate::store::pinning::publication::publish_decided_standard_object(
+                crate::store::pinning::publication::publish_guarded_object(
                     state.store.db(),
                     publication,
                     mutation_guard,
                     decided_publish(state, &decision),
+                    primary_pin_mode,
                 ),
             )
             .await?;
@@ -4459,6 +4463,68 @@ mod tests {
         ));
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn async_primary_put_commits_root_with_version_and_rolls_back_if_queue_fails() {
+        let kubo = kubo_server(PIN_CID).await;
+        let mut cfg = crate::config::Config::default_for_test();
+        cfg.kubo.rpc_url = kubo.uri();
+        cfg.storage.primary_pin_mode = crate::config::PrimaryPinMode::Async;
+        let state = AppState::new(&cfg).await.unwrap();
+        let db = state.store.db();
+        crate::store::bucket::create(db, "bucket", None)
+            .await
+            .unwrap();
+        db.execute_unprepared("CREATE TRIGGER reject_queue BEFORE INSERT ON primary_pins BEGIN SELECT RAISE(ABORT,'rejected'); END").await.unwrap();
+        assert!(
+            put_object(&state, put_request("object", None))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            crate::store::object::get_latest(db, "bucket", "object").await,
+            Err(AppError::NoSuchKey(_))
+        ));
+        db.execute_unprepared("DROP TRIGGER reject_queue")
+            .await
+            .unwrap();
+        let response = put_object(&state, put_request("object", None))
+            .await
+            .unwrap();
+        assert_eq!(response.output.e_tag.unwrap().value(), PIN_CID);
+        let root = db.query_one(Statement::from_string(db.get_database_backend(),
+            "SELECT primary_pins.cid FROM primary_pins JOIN objects ON objects.cid=primary_pins.cid WHERE state='pending' AND objects.key='object'"))
+            .await.unwrap().unwrap();
+        assert_eq!(root.try_get_by::<String, _>(0).unwrap(), PIN_CID);
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+        Mock::given(path("/api/v0/add"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Hash":"not-a-cid"})),
+            )
+            .with_priority(1)
+            .expect(1)
+            .mount(&kubo)
+            .await;
+        let mut encrypted_overwrite = put_request("object", None);
+        encrypted_overwrite
+            .headers
+            .insert("x-amz-server-side-encryption", "AES256".parse().unwrap());
+        assert!(put_object(&state, encrypted_overwrite).await.is_err());
+        assert_eq!(
+            crate::store::object::get_latest(db, "bucket", "object")
+                .await
+                .unwrap()
+                .cid,
+            PIN_CID
+        );
+        assert!(
+            kubo.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.url.path() == "/api/v0/add")
+        );
     }
 
     #[tokio::test]

@@ -1,7 +1,10 @@
 //! Bounded, bottom-up UnixFS directory construction from a finalized file manifest.
 //! Flat dag-pb directories graduate to UnixFS HAMTShard above the block budget.
+#[path = "file_root.rs"]
+mod file_root;
 #[path = "directory_hamt.rs"]
 mod hamt;
+pub(crate) use file_root::build_file_root;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;

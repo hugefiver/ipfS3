@@ -144,6 +144,7 @@ async fn publish(
         limits(),
         Some(decided),
         Some(zip_fixture::replay()),
+        crate::config::PrimaryPinMode::Sync,
     )
     .await
 }

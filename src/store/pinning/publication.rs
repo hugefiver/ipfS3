@@ -36,8 +36,9 @@ use crate::{
 };
 
 use super::{resources, tags};
+use crate::config::PrimaryPinMode;
 mod hot_receipt;
-mod zip;
+pub(crate) mod zip;
 mod zip_v2;
 
 pub use crate::store::zip::execution as v2_execution;
@@ -364,6 +365,7 @@ pub async fn publish_decided_object(
         None,
         captured.limits,
         Some(snapshot),
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -375,6 +377,16 @@ pub async fn publish_decided_standard_object(
     request: PublicationRequest,
     guard: StandardMutationGuard,
     captured: DecidedPublish<'_>,
+) -> AppResult<PublicationResult> {
+    publish_guarded_object(db, request, guard, captured, PrimaryPinMode::Sync).await
+}
+
+pub(crate) async fn publish_guarded_object(
+    db: &DatabaseConnection,
+    request: PublicationRequest,
+    guard: StandardMutationGuard,
+    captured: DecidedPublish<'_>,
+    primary_pin_mode: PrimaryPinMode,
 ) -> AppResult<PublicationResult> {
     captured.validate(&request)?;
     let snapshot = captured.snapshot(&request.policy)?;
@@ -392,6 +404,7 @@ pub async fn publish_decided_standard_object(
         None,
         captured.limits,
         Some(snapshot),
+        primary_pin_mode,
     )
     .await
 }
@@ -428,6 +441,7 @@ pub async fn publish_decided_standard_object_with_hot_receipt(
         Some(receipt),
         captured.limits,
         Some(snapshot),
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -463,6 +477,7 @@ pub async fn publish_decided_completed_upload(
         captured.limits,
         Some(snapshot),
         None,
+        captured.config.primary_pin_mode,
     )
     .await
 }
@@ -491,6 +506,7 @@ pub async fn publish_decided_import_object(
         None,
         captured.limits,
         Some(snapshot),
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -551,6 +567,7 @@ async fn publish_decided_zip_with_batch(
         None,
         captured.limits,
         Some(zip_decided_snapshot(&captured, rules)?),
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -645,6 +662,7 @@ async fn publish_decided_completed_zip_with_batch(
         captured.limits,
         Some(snapshot),
         replay,
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -728,6 +746,7 @@ async fn publish_decided_import_zip_with_batch(
         None,
         captured.limits,
         Some(zip_decided_snapshot(&captured, rules)?),
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -810,6 +829,7 @@ pub async fn publish_standard_object_with_hot_receipt(
         Some(receipt),
         limits,
         None,
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -831,13 +851,36 @@ pub async fn publish_standard_completed_upload(
     guard: StandardMutationGuard,
     limits: &ProviderLimitMap,
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
-    run_completed_publication_with_retries(
+    publish_guarded_completed_upload(
+        db,
+        upload_target,
+        request,
+        guard,
+        limits,
+        PrimaryPinMode::Sync,
+    )
+    .await
+}
+
+pub(crate) async fn publish_guarded_completed_upload(
+    db: &DatabaseConnection,
+    upload_target: &MultipartUploadTargetIdentity,
+    request: PublicationRequest,
+    guard: StandardMutationGuard,
+    limits: &ProviderLimitMap,
+    primary_pin_mode: PrimaryPinMode,
+) -> Result<PublicationResult, CommitCompletedUploadError> {
+    run_completed_publication_with_retries_and_decision(
         db,
         upload_target,
         request,
         Vec::new(),
+        None,
         Some(guard),
         limits,
+        None,
+        None,
+        primary_pin_mode,
     )
     .await
 }
@@ -1388,6 +1431,7 @@ async fn run_publication_with_retries(
         None,
         limits,
         None,
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -1406,6 +1450,7 @@ async fn run_publication_with_retries_and_hot_receipt(
     hot_receipt: Option<HotPublicationReceipt>,
     limits: &ProviderLimitMap,
     decision: Option<DecidedSnapshot>,
+    primary_pin_mode: PrimaryPinMode,
 ) -> AppResult<PublicationResult> {
     let result = async {
         for retry in 0..=MAX_TRANSACTION_RETRIES {
@@ -1423,6 +1468,7 @@ async fn run_publication_with_retries_and_hot_receipt(
                 limits.clone(),
                 decision.clone(),
                 None,
+                primary_pin_mode,
             )
             .await
             {
@@ -1461,6 +1507,7 @@ async fn run_completed_publication_with_retries(
         limits,
         None,
         None,
+        PrimaryPinMode::Sync,
     )
     .await
 }
@@ -1476,6 +1523,7 @@ async fn run_completed_publication_with_retries_and_decision(
     limits: &ProviderLimitMap,
     decision: Option<DecidedSnapshot>,
     replay: Option<ZipCompletedReplay>,
+    primary_pin_mode: PrimaryPinMode,
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     let completion_attempt_id = request.object.id.clone();
     let result = async {
@@ -1494,6 +1542,7 @@ async fn run_completed_publication_with_retries_and_decision(
                 limits.clone(),
                 decision.clone(),
                 replay.clone(),
+                primary_pin_mode,
             )
             .await
             {
@@ -1539,10 +1588,13 @@ async fn publication_attempt(
     limits: ProviderLimitMap,
     decision: Option<DecidedSnapshot>,
     replay: Option<ZipCompletedReplay>,
+    primary_pin_mode: PrimaryPinMode,
 ) -> Result<PublicationResult, TransactionError<AppError>> {
     db.transaction(|txn| {
         Box::pin(async move {
-            publish_in_transaction_with_batch(
+            let root =
+                (primary_pin_mode == PrimaryPinMode::Async).then(|| request.object.cid.clone());
+            let publication = publish_in_transaction_with_batch(
                 txn,
                 request,
                 entries,
@@ -1557,7 +1609,11 @@ async fn publication_attempt(
                 decision.as_ref(),
                 replay.as_ref(),
             )
-            .await
+            .await?;
+            if let Some(root) = root {
+                crate::store::primary_pins::enqueue(txn, &root).await?;
+            }
+            Ok(publication)
         })
     })
     .await
@@ -2153,6 +2209,7 @@ mod zip_batch_publication_tests {
             limits,
             Some(decided),
             None,
+            PrimaryPinMode::Sync,
         )
         .await
         .unwrap_err();

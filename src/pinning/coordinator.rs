@@ -43,6 +43,7 @@ pub(crate) fn build_rpc_provider(
 }
 
 pub struct PinningCoordinator {
+    pub(super) primary_kubo: Option<KuboClient>,
     decompress_zip_config: DecompressZipConfig,
     zip_output_rules: ValidatedZipOutputRules,
     policy: PinPolicyEvaluator,
@@ -257,6 +258,7 @@ impl PinningCoordinator {
         }
 
         Ok(Arc::new(Self {
+            primary_kubo: kubo,
             decompress_zip_config: zip.clone(),
             zip_output_rules,
             policy: PinPolicyEvaluator {

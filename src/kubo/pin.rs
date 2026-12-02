@@ -135,6 +135,25 @@ pub async fn pin_add(kubo: &KuboClient, cid: &str) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) async fn pin_primary_root(kubo: &KuboClient, cid: &str) -> AppResult<()> {
+    let mut url = reqwest::Url::parse(&format!("{}/api/v0/pin/add", kubo.base_url()))
+        .map_err(|_| AppError::kubo_rpc_detail("invalid primary Kubo URL"))?;
+    url.query_pairs_mut()
+        .append_pair("arg", cid)
+        .append_pair("recursive", "true");
+    let reply: PinResponse =
+        super::verification::bounded_control_json(kubo.http().post(url), "primary pin").await?;
+    if !reply
+        .pins
+        .is_some_and(|pins| pins.iter().any(|pin| pin == cid))
+    {
+        return Err(AppError::kubo_rpc_detail(
+            "Kubo pin response omitted requested CID",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn pin_rm(kubo: &KuboClient, cid: &str) -> AppResult<()> {
     let url = format!("{}/api/v0/pin/rm?arg={cid}", kubo.base_url());
     let resp = kubo.http().post(&url).send().await?;
@@ -266,6 +285,27 @@ mod tests {
         let client = KuboClient::new(server.uri());
         let result = pin_add(&client, "QmTest").await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn async_primary_pin_requires_requested_cid_in_recursive_reply() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let client = KuboClient::new(server.uri());
+        for (cid, success) in [("returned", true), ("missing", false)] {
+            Mock::given(method("POST"))
+                .and(path("/api/v0/pin/add"))
+                .and(query_param("arg", cid))
+                .and(query_param("recursive", "true"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"Pins":["returned"]})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(pin_primary_root(&client, cid).await.is_ok(), success);
+        }
     }
 
     #[tokio::test]

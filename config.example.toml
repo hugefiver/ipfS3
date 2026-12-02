@@ -44,6 +44,8 @@ rpc_url = "http://127.0.0.1:5001"
 # rpc_url = "http://cold:5001"
 
 [storage]
+# Async requires GC disabled on the primary Kubo. See docs/async-primary-pins.md.
+primary_pin_mode = "sync"
 database_url = "sqlite:///data/ipfs-s3.db?mode=rwc"
 
 # Static credentials keep their existing access unless a user or bucket policy

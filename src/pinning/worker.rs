@@ -18,6 +18,9 @@ use crate::{
     },
 };
 
+#[path = "primary_worker.rs"]
+mod primary;
+
 #[path = "worker_dispatch.rs"]
 mod dispatch;
 
@@ -73,7 +76,14 @@ pub(crate) fn start(
                 coordinator.subscribe_pin_work(),
                 stop.clone(),
             ),
-            expire_references(store, interval, stop, &coordinator),
+            primary::run(
+                &store,
+                coordinator.primary_kubo.as_ref(),
+                config.worker_concurrency,
+                interval,
+                stop.clone()
+            ),
+            expire_references(store.clone(), interval, stop, &coordinator),
         );
     });
     PinningWorkerHandle { cancellation, join }
