@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use s3s::dto::*;
 use s3s::{S3Request, S3Response, S3Result};
 use sea_orm::TransactionTrait;
@@ -449,7 +449,7 @@ pub async fn create_multipart_upload(
 
 async fn validate_sse_c_upload_key(
     state: &Arc<AppState>,
-    upload_id: &str,
+    upload: &mut crate::store::entities::multipart_upload::Model,
     headers: &http::HeaderMap,
 ) -> S3Result<crate::crypto::ObjectKey> {
     if determine_encryption_mode(headers)? != EncryptionMode::SseC {
@@ -460,13 +460,16 @@ async fn validate_sse_c_upload_key(
     }
 
     let key = extract_sse_c_key(headers)?;
-    let candidate = state.master_key.sse_c_key_fingerprint(&key);
-    let upload = crate::store::multipart::claim_sse_c_key_fingerprint(
-        state.store.db(),
-        upload_id,
-        &candidate,
-    )
-    .await?;
+    if upload.sse_c_key_fingerprint.is_none() {
+        let candidate = state.master_key.sse_c_key_fingerprint(&key);
+        upload.sse_c_key_fingerprint = crate::store::multipart::claim_sse_c_key_fingerprint(
+            state.store.db(),
+            &upload.upload_id,
+            &candidate,
+        )
+        .await?
+        .sse_c_key_fingerprint;
+    }
     let persisted = upload.sse_c_key_fingerprint.as_deref().ok_or_else(|| {
         s3s::s3_error!(
             InternalError,
@@ -495,7 +498,7 @@ async fn validate_sse_c_upload_key(
 /// Authenticate every SSE-C part before starting the root-object add request.
 ///
 /// This keeps a corrupt part (or a legacy upload claimed by a key that did not
-/// encrypt its existing parts) retryable without creating an unpinned root
+/// encrypt its existing parts) retryable without creating a root
 /// object. Kubo content is addressed by CID, so the normal streaming complete
 /// path can safely fetch the authenticated bytes again for re-encryption.
 async fn authenticate_sse_c_parts(
@@ -627,7 +630,8 @@ pub async fn upload_part(
     let db = state.store.db();
     let scope = access::scope(state, &req, Some(bucket)).await?;
     crate::s3::route::authorize_zip(&scope, Action::UploadPart, key, None, None, None)?;
-    let upload = crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await?;
+    let mut upload =
+        crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await?;
     if anonymous_continuation(&req, &scope, &upload)? {
         require_anonymous_upload(&upload)?;
     }
@@ -655,11 +659,22 @@ pub async fn upload_part(
     };
 
     let enc_mode = EncryptionMode::parse(&upload.encryption_mode);
-    let sse_c_key = match enc_mode {
+    let part_key = match enc_mode {
         EncryptionMode::SseC => {
-            Some(validate_sse_c_upload_key(state, upload_id, &req.headers).await?)
+            Some(validate_sse_c_upload_key(state, &mut upload, &req.headers).await?)
         }
-        EncryptionMode::None | EncryptionMode::SseS3 => None,
+        EncryptionMode::SseS3 => {
+            let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
+                s3s::s3_error!(InternalError, "missing wrapped key for SSE-S3 upload")
+            })?;
+            Some(
+                state
+                    .master_key
+                    .unwrap(wrapped)
+                    .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?,
+            )
+        }
+        EncryptionMode::None => None,
     };
 
     let body = req
@@ -687,33 +702,13 @@ pub async fn upload_part(
             (Box::pin(stream), None)
         };
 
-    let added = match enc_mode {
-        EncryptionMode::None => crate::kubo::add::stream_add(&state.kubo, stream, 1).await,
-        EncryptionMode::SseS3 => {
-            let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
-                s3s::s3_error!(InternalError, "missing wrapped key for SSE-S3 upload")
-            })?;
-            let ok = state
-                .master_key
-                .unwrap(wrapped)
-                .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?;
-            let pinned = Box::pin(stream);
-            let encrypted_stream =
-                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(ok));
-            crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await
-        }
-        EncryptionMode::SseC => {
-            let ok = sse_c_key.ok_or_else(|| {
-                s3s::s3_error!(
-                    InternalError,
-                    "missing validated SSE-C key for multipart upload"
-                )
-            })?;
-            let pinned = Box::pin(stream);
-            let encrypted_stream =
-                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(ok));
-            crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await
-        }
+    let pin_with_add = upload.decompress_zip_target.is_none()
+        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync;
+    let added = if let Some(key) = part_key {
+        let ciphertext = crate::crypto::chunker::encrypt_chunk_stream(stream, Arc::new(key));
+        crate::kubo::add::stream_add_with_pin(&state.kubo, ciphertext, 1, pin_with_add).await
+    } else {
+        crate::kubo::add::stream_add_with_pin(&state.kubo, stream, 1, pin_with_add).await
     };
 
     if let Some(progress) = &zip_progress {
@@ -723,10 +718,10 @@ pub async fn upload_part(
 
     let part_size = count_handle.load(Ordering::Relaxed) as i64;
 
-    let cid = if upload.decompress_zip_target.is_some()
-        || state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync
-    {
+    let cid = if upload.decompress_zip_target.is_some() {
         crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+        cid
+    } else if pin_with_add {
         cid
     } else {
         crate::kubo::add::canonical_added_cid(&cid)?
@@ -878,8 +873,36 @@ fn zip_assembly_error(failure: ZipAssemblyFailure) -> s3s::S3Error {
     }
 }
 
-// Shared with the standard plaintext Complete path. ZIP v2 adds an observer
-// rather than duplicating the Kubo CAT -> concat -> add transport.
+fn selected_parts_plaintext<'a>(
+    kubo: &'a crate::kubo::KuboClient,
+    parts: &'a [(String, i64)],
+    key: Option<Arc<crate::crypto::ObjectKey>>,
+    check_size: bool,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, crate::error::AppError>> + 'a {
+    async_stream::try_stream! {
+        for (cid, size) in parts {
+            let source = crate::kubo::cat::stream_cat(kubo, cid, None).await?;
+            let plaintext = match &key {
+                Some(key) => crate::crypto::chunker::decrypt_chunk_stream(source, key.clone()).left_stream(),
+                None => source.map_err(|_| crate::error::AppError::kubo_rpc_detail("Kubo part stream failed")).right_stream(),
+            };
+            tokio::pin!(plaintext);
+            let mut remaining = *size;
+            let mismatch = || crate::error::AppError::InvalidPart("part plaintext size differs from recorded size".into());
+            while let Some(chunk) = plaintext.next().await {
+                let bytes = chunk?;
+                if check_size {
+                    let n = i64::try_from(bytes.len()).map_err(|_| mismatch())?;
+                    if n > remaining { Err(mismatch())?; }
+                    remaining -= n;
+                }
+                yield bytes;
+            }
+            if check_size && remaining != 0 { Err(mismatch())?; }
+        }
+    }
+}
+
 fn plain_parts_concat_stream(
     kubo: crate::kubo::KuboClient,
     parts: Vec<(String, i64, Option<String>)>,
@@ -1791,21 +1814,21 @@ pub async fn complete_multipart_upload_inner(
         last_pn = pn;
     }
 
-    let upload = match crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await
-    {
-        Err(error @ crate::error::AppError::NoSuchUpload(_)) => {
-            crate::s3::route::authorize_zip(
-                &scope,
-                Action::CompleteMultipartUpload,
-                key,
-                None,
-                None,
-                Some(&[]),
-            )?;
-            return Err(error.into());
-        }
-        result => result?,
-    };
+    let mut upload =
+        match crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await {
+            Err(error @ crate::error::AppError::NoSuchUpload(_)) => {
+                crate::s3::route::authorize_zip(
+                    &scope,
+                    Action::CompleteMultipartUpload,
+                    key,
+                    None,
+                    None,
+                    Some(&[]),
+                )?;
+                return Err(error.into());
+            }
+            result => result?,
+        };
     let encryption_object_id = upload.object_id.clone();
     let upload_target = MultipartUploadTargetIdentity {
         bucket: upload.bucket.clone(),
@@ -1978,7 +2001,7 @@ pub async fn complete_multipart_upload_inner(
     }
     let sse_c_key = match enc_mode {
         EncryptionMode::SseC => {
-            Some(validate_sse_c_upload_key(state, upload_id, &req.headers).await?)
+            Some(validate_sse_c_upload_key(state, &mut upload, &req.headers).await?)
         }
         EncryptionMode::None | EncryptionMode::SseS3 => None,
     };
@@ -2027,8 +2050,6 @@ pub async fn complete_multipart_upload_inner(
         }
     }
 
-    // Concatenate every part's bytes (in order) and re-add as a single object.
-    // The concat stream must be `'static` for `stream_add`.
     let total_size = parts_to_concat.iter().try_fold(0_i64, |total, (_, size)| {
         total
             .checked_add(*size)
@@ -2115,129 +2136,72 @@ pub async fn complete_multipart_upload_inner(
         &mutation_guard,
     ));
     let result = lease.run(async {
-    let part_cids: Vec<String> = parts_to_concat.iter().map(|(c, _)| c.clone()).collect();
-
     let kubo = state.kubo.clone();
-
-    let defer_pin = decompress_zip_target.is_none()
-        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Async;
+    let ordinary = decompress_zip_target.is_none();
+    let pin_with_add = ordinary
+        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync;
+    let defer_pin = ordinary && !pin_with_add;
     let root_cid = match enc_mode {
         EncryptionMode::None if defer_pin => {
             crate::kubo::directory::build_file_root(&kubo, &parts_to_concat).await
                 .map_err(|error| crate::error::AppError::kubo_rpc_detail(error.to_string()))?
         }
-        EncryptionMode::None => {
+        EncryptionMode::None if pin_with_add && part_count == 1 => {
+            let (cid, _) = parts_to_concat.pop().expect("one selected part");
+            crate::kubo::pin::pin_primary_root(&kubo, &cid).await?;
+            cid
+        }
+        EncryptionMode::None if !ordinary => {
             let concat_stream = plain_parts_concat_stream(
                 kubo.clone(),
-                parts_to_concat.iter().map(|(cid, size)| (cid.clone(), *size, None)).collect(),
+                parts_to_concat.into_iter().map(|(cid, size)| (cid, size, None)).collect(),
                 None,
             );
-            if decompress_zip_target.is_some() {
-                let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
-                    Box::pin(concat_stream), state.pinning.zip_extraction_limits().max_archive_bytes(),
-                );
-                let added = crate::kubo::add::stream_add(&state.kubo, stream, 1).await;
-                check_zip_input_progress(&progress)?;
-                added?
-            } else {
-                crate::kubo::add::stream_add(&state.kubo, concat_stream, 1).await?
-            }
+            let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
+                Box::pin(concat_stream), state.pinning.zip_extraction_limits().max_archive_bytes(),
+            );
+            let added = crate::kubo::add::stream_add(&kubo, stream, 1).await;
+            check_zip_input_progress(&progress)?;
+            let cid = added?;
+            crate::kubo::pin::pin_add(&kubo, &cid).await?;
+            cid
         }
-        EncryptionMode::SseS3 | EncryptionMode::SseC => {
-            // Encrypted: each part was independently encrypted with its own
-            // chunk boundaries. Concatenating ciphertexts and then decrypting
-            // with fixed CIPHER_CHUNK splitting would fail at part boundaries
-            // (the last chunk of each part may be smaller than CIPHER_CHUNK).
-            //
-            // Fix: decrypt each part to plaintext, concatenate the plaintext
-            // streams, then re-encrypt the whole as a single object.
-            let ok = match enc_mode {
+        _ => {
+            let key = match enc_mode {
+                EncryptionMode::None => None,
                 EncryptionMode::SseS3 => {
                     let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
                         s3s::s3_error!(InternalError, "missing key_wrap for SSE-S3 upload")
                     })?;
-                    state
-                        .master_key
-                        .unwrap(wrapped)
-                        .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?
+                    Some(Arc::new(state.master_key.unwrap(wrapped)
+                        .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?))
                 }
-                EncryptionMode::SseC => sse_c_key.ok_or_else(|| {
-                    s3s::s3_error!(
-                        InternalError,
-                        "missing validated SSE-C key for multipart complete"
-                    )
-                })?,
-                _ => unreachable!(),
-            };
-            let ok_arc = Arc::new(ok);
-            if enc_mode == EncryptionMode::SseC {
-                authenticate_sse_c_parts(&kubo, &parts_to_concat, ok_arc.clone()).await?;
-            }
-            // Step 1: Build a plaintext concat stream by decrypting each part.
-            // We use an out-of-band flag to capture decryption failures,
-            // because the error gets buried inside reqwest's body stream and
-            // its Display does not include the source chain.
-            let decrypt_err: Arc<std::sync::Mutex<Option<crate::error::AppError>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            let decrypt_kubo = kubo.clone();
-            let decrypt_ok = ok_arc.clone();
-            let err_flag = decrypt_err.clone();
-            let plaintext_concat = async_stream::stream! {
-                for cid in &part_cids {
-                    let part_stream = crate::kubo::cat::stream_cat(&decrypt_kubo, cid, None)
-                        .await
-                        .map_err(|_| std::io::Error::other(crate::error::INTERNAL_STORAGE_BACKEND_ERROR))?;
-                    let decrypted = crate::crypto::chunker::decrypt_chunk_stream(
-                        part_stream,
-                        decrypt_ok.clone(),
-                    );
-                    let mut s = Box::pin(decrypted);
-                    while let Some(chunk) = s.next().await {
-                        match chunk {
-                            Ok(b) => yield Ok(b),
-                            Err(crate::error::AppError::Crypto(msg)) => {
-                                // Capture the error out-of-band, then terminate
-                                // the stream so stream_add fails fast.
-                                *err_flag.lock().unwrap() =
-                                    Some(crate::error::AppError::Crypto(msg));
-                                yield Err(std::io::Error::other(
-                                    "decryption failed",
-                                ));
-                                return;
-                            }
-                            Err(error @ crate::error::AppError::KuboRpc { .. }) => {
-                                *err_flag.lock().unwrap() = Some(error);
-                                yield Err(std::io::Error::other(
-                                    crate::error::INTERNAL_STORAGE_BACKEND_ERROR,
-                                ));
-                                return;
-                            }
-                            Err(_) => {
-                                yield Err(std::io::Error::other(
-                                    crate::error::INTERNAL_STORAGE_BACKEND_ERROR,
-                                ));
-                                return;
-                            }
-                        }
-                    }
+                EncryptionMode::SseC => {
+                    let key = Arc::new(sse_c_key.expect("SSE-C key validated before admission"));
+                    authenticate_sse_c_parts(&kubo, &parts_to_concat, key.clone()).await?;
+                    Some(key)
                 }
             };
-
-            // Step 2: Re-encrypt the concatenated plaintext as a single object.
-            let encrypted_stream =
-                crate::crypto::chunker::encrypt_chunk_stream(Box::pin(plaintext_concat), ok_arc);
-
-            let root_result = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await;
-
-            // Check the out-of-band decryption error flag FIRST — if the
-            // decrypt failed, the stream_add error is just a side effect.
-            if let Some(error) = decrypt_err.lock().unwrap().take() {
+            // Preserve the selected part's error across encryption and the HTTP request body.
+            let mut source_error = None;
+            let plaintext = selected_parts_plaintext(&kubo, &parts_to_concat, key.clone(), pin_with_add)
+                .map_err(|error| {
+                    source_error = Some(error);
+                    std::io::Error::other(crate::error::INTERNAL_STORAGE_BACKEND_ERROR)
+                });
+            let root_result = if let Some(key) = key {
+                let encrypted = crate::crypto::chunker::encrypt_chunk_stream(Box::pin(plaintext), key);
+                crate::kubo::add::stream_add_with_pin(&kubo, encrypted, 1, pin_with_add).await
+            } else {
+                crate::kubo::add::stream_add_with_pin(&kubo, plaintext, 1, pin_with_add).await
+            };
+            if let Some(error) = source_error {
                 return match error {
                     crate::error::AppError::Crypto(_) => Err(s3s::s3_error!(
                         InvalidPart,
                         "failed to decrypt part during complete — SSE-C key may not match the key used to upload parts"
                     )),
-                    error @ crate::error::AppError::KuboRpc { .. } => Err(error.into()),
+                    error @ (crate::error::AppError::KuboRpc { .. } | crate::error::AppError::InvalidPart(_)) => Err(error.into()),
                     _ => Err(s3s::s3_error!(
                         InternalError,
                         "{}",
@@ -2253,7 +2217,6 @@ pub async fn complete_multipart_upload_inner(
     let root_cid = if defer_pin {
         crate::kubo::add::canonical_added_cid(&root_cid)?
     } else {
-        crate::kubo::pin::pin_add(&state.kubo, &root_cid).await?;
         root_cid
     };
 
@@ -2836,7 +2799,15 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
+            .respond_with(|request: &wiremock::Request| {
+                let cid = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "arg")
+                    .unwrap()
+                    .1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins": [cid]}))
+            })
             .mount(&kubo)
             .await;
         Mock::given(method("POST"))
@@ -3078,7 +3049,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_pin_add_count(&kubo, "QmLatePart", 1).await;
+        assert_pinned_adds(&kubo, 1).await;
         assert_no_pin_removes(&kubo, &["QmLatePart"]).await;
         other.close().await.unwrap();
     }
@@ -3338,15 +3309,24 @@ mod tests {
         ProviderLimitMap::new()
     }
 
+    async fn assert_pinned_adds(kubo: &MockServer, expected: usize) {
+        let calls = kubo.received_requests().await.unwrap();
+        assert_eq!(calls.len(), expected);
+        assert!(calls.iter().all(|r| r.url.path() == "/api/v0/add"
+            && r.url.query_pairs().any(|(k, v)| k == "pin" && v == "true")));
+    }
+
     async fn assert_pin_add_count(kubo: &MockServer, cid: &str, expected: usize) {
-        let expected_query = format!("arg={cid}");
         let requests = kubo.received_requests().await.unwrap();
         assert_eq!(
             requests
                 .iter()
                 .filter(|request| {
                     request.url.path() == "/api/v0/pin/add"
-                        && request.url.query() == Some(expected_query.as_str())
+                        && request
+                            .url
+                            .query_pairs()
+                            .any(|(k, v)| k == "arg" && v == cid)
                 })
                 .count(),
             expected,
@@ -4045,8 +4025,7 @@ mod tests {
             .unwrap();
         assert_eq!(part.cid, "QmNewPart");
         assert_eq!(part.size, 8);
-        assert_pin_add_count(&kubo, "QmOldPart", 1).await;
-        assert_pin_add_count(&kubo, "QmNewPart", 1).await;
+        assert_pinned_adds(&kubo, 2).await;
         assert_no_pin_removes(&kubo, &["QmOldPart", "QmNewPart"]).await;
     }
 
@@ -4077,7 +4056,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_pin_add_count(&kubo, "QmNewPart", 1).await;
+        assert_pinned_adds(&kubo, 1).await;
         assert_no_pin_removes(&kubo, &["QmNewPart"]).await;
     }
 
@@ -4116,7 +4095,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(part.cid, "QmOldPart");
-        assert_pin_add_count(&kubo, "QmNewPart", 1).await;
+        assert_pinned_adds(&kubo, 1).await;
         assert_no_pin_removes(&kubo, &["QmOldPart", "QmNewPart"]).await;
     }
 
@@ -4293,15 +4272,11 @@ mod tests {
         let kubo = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v0/add"))
+            .and(wiremock::matchers::query_param("pin", "true"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_string("{\"Hash\":\"QmRoot\",\"Size\":\"9\"}\n"),
             )
-            .mount(&kubo)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
             .mount(&kubo)
             .await;
         Mock::given(method("POST"))
@@ -4371,6 +4346,29 @@ mod tests {
             crate::crypto::aes_gcm::decrypt_chunk(&object_key, window)
                 .is_ok_and(|plaintext| plaintext.as_ref() == b"part data")
         }));
+
+        crate::store::multipart::upsert_part(
+            state.store.db(),
+            "upload-1",
+            1,
+            "QmEncryptedPart",
+            10,
+            "QmEncryptedPart",
+        )
+        .await
+        .unwrap();
+        let error =
+            complete_multipart_upload(&state, complete_request("upload-1", "QmEncryptedPart"))
+                .await
+                .unwrap_err();
+        assert_eq!(error.code().as_str(), "InvalidPart");
+        assert_eq!(
+            crate::store::entities::object::Entity::find()
+                .count(state.store.db())
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -4452,7 +4450,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_part_cid_survives_complete() {
-        let kubo = multipart_kubo(&["QmRoot"]).await;
+        let kubo = multipart_kubo(&[]).await;
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"shared bytes"))
@@ -4480,12 +4478,12 @@ mod tests {
             read_object_through_get(&state, "ordinary.txt").await,
             b"shared bytes"
         );
-        assert_no_pin_removes(&kubo, &["QmSharedPart", "QmRoot"]).await;
+        assert_no_pin_removes(&kubo, &["QmSharedPart"]).await;
     }
 
     #[tokio::test]
     async fn complete_single_part_equal_root_keeps_readable_cid() {
-        let kubo = multipart_kubo(&["QmPart"]).await;
+        let kubo = multipart_kubo(&[]).await;
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
@@ -4696,12 +4694,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinning_finalize_delete_trigger_reports_rolled_back_and_keeps_all_pins() {
-        let kubo = multipart_kubo(&["QmRootFirst", "QmRootRetry"]).await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/cat"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
-            .mount(&kubo)
-            .await;
+        let kubo = multipart_kubo(&[]).await;
         let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
         crate::store::object::upsert(
             state.store.db(),
@@ -4775,7 +4768,8 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert_no_pin_removes(&kubo, &["QmRootFirst", "QmPart"]).await;
+        assert_pin_add_count(&kubo, "QmPart", 1).await;
+        assert_no_pin_removes(&kubo, &["QmPart"]).await;
 
         state
             .store
@@ -4816,7 +4810,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_no_pin_removes(&kubo, &["QmRootFirst", "QmRootRetry", "QmPart"]).await;
+        assert_pin_add_count(&kubo, "QmPart", 2).await;
+        assert_no_pin_removes(&kubo, &["QmPart"]).await;
     }
 
     #[tokio::test]
@@ -4915,12 +4910,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_complete_same_upload_uses_distinct_attempt_ids() {
-        let kubo = multipart_kubo(&["QmRoot", "QmRoot"]).await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/cat"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
-            .mount(&kubo)
-            .await;
+        let kubo = multipart_kubo(&[]).await;
         let directory = tempfile::tempdir().unwrap();
         let state =
             file_backed_test_state_with_bucket_and_kubo("test-bucket", kubo.uri(), &directory)
@@ -4972,7 +4962,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(&latest.id, winner_attempt_id);
-        assert_eq!(latest.cid, "QmRoot");
+        assert_eq!(latest.cid, "QmPart");
         assert!(
             crate::store::entities::object::Entity::find_by_id(loser_attempt_id)
                 .one(state.store.db())
@@ -4991,8 +4981,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_pin_add_count(&kubo, "QmRoot", 2).await;
-        assert_no_pin_removes(&kubo, &["QmRoot", "QmPart"]).await;
+        assert_pin_add_count(&kubo, "QmPart", 2).await;
+        assert_no_pin_removes(&kubo, &["QmPart"]).await;
     }
 
     #[tokio::test]
@@ -5312,7 +5302,12 @@ mod tests {
                 .unwrap();
             assert_eq!(part_etag.value(), "QmPart");
             let before = kubo.received_requests().await.unwrap();
-            assert_eq!(before.len(), 2, "zip={zip}");
+            if zip {
+                assert_eq!(before.len(), 2);
+                assert_pin_add_count(&kubo, "QmPart", 1).await;
+            } else {
+                assert_pinned_adds(&kubo, 1).await;
+            }
             assert_eq!(
                 import_destination::Entity::find()
                     .count(state.store.db())
@@ -5861,12 +5856,7 @@ mod tests {
     async fn pinning_complete_atomically_publishes_all_mode_from_commit_time() {
         use crate::store::database_clock::database_now;
 
-        let kubo = multipart_kubo(&[PIN_ROOT_CID]).await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/cat"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
-            .mount(&kubo)
-            .await;
+        let kubo = multipart_kubo(&[]).await;
         let state = pinning_test_state(kubo.uri(), "request", "all", "", false).await;
         let upload_id = create_tagged_upload(
             &state,
@@ -5882,15 +5872,15 @@ mod tests {
             state.store.db(),
             &upload_id,
             1,
-            "QmPart",
+            PIN_ROOT_CID,
             9,
-            "QmPart",
+            PIN_ROOT_CID,
         )
         .await
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let before = database_now(state.store.db()).await.unwrap();
-        complete_multipart_upload(&state, complete_request(&upload_id, "QmPart"))
+        complete_multipart_upload(&state, complete_request(&upload_id, PIN_ROOT_CID))
             .await
             .unwrap();
         let after = database_now(state.store.db()).await.unwrap();
@@ -5937,7 +5927,7 @@ mod tests {
                 .is_empty()
         );
         assert_pin_add_count(&kubo, PIN_ROOT_CID, 1).await;
-        assert_no_pin_removes(&kubo, &[PIN_ROOT_CID, "QmPart"]).await;
+        assert_no_pin_removes(&kubo, &[PIN_ROOT_CID]).await;
     }
 
     #[tokio::test]
@@ -5946,12 +5936,7 @@ mod tests {
             let trigger = format!(
                 "CREATE TRIGGER fail_complete_publication BEFORE INSERT ON {failure} BEGIN SELECT RAISE(FAIL, 'forced pin write failure'); END;"
             );
-            let kubo = multipart_kubo(&[PIN_ROOT_CID]).await;
-            Mock::given(method("POST"))
-                .and(path("/api/v0/cat"))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
-                .mount(&kubo)
-                .await;
+            let kubo = multipart_kubo(&[]).await;
             let state = pinning_test_state(kubo.uri(), "request", "one", "", false).await;
             crate::store::object::upsert(
                 state.store.db(),
@@ -5977,17 +5962,18 @@ mod tests {
                 state.store.db(),
                 &upload_id,
                 1,
-                "QmPart",
+                PIN_ROOT_CID,
                 9,
-                "QmPart",
+                PIN_ROOT_CID,
             )
             .await
             .unwrap();
             state.store.db().execute_unprepared(&trigger).await.unwrap();
 
-            let error = complete_multipart_upload(&state, complete_request(&upload_id, "QmPart"))
-                .await
-                .unwrap_err();
+            let error =
+                complete_multipart_upload(&state, complete_request(&upload_id, PIN_ROOT_CID))
+                    .await
+                    .unwrap_err();
 
             assert_eq!(error.code().as_str(), "InternalError", "{failure}");
             assert_eq!(
@@ -6029,7 +6015,7 @@ mod tests {
                 0,
                 "{failure}"
             );
-            assert_no_pin_removes(&kubo, &[PIN_ROOT_CID, "QmPart"]).await;
+            assert_no_pin_removes(&kubo, &[PIN_ROOT_CID]).await;
         }
     }
 
@@ -6040,12 +6026,7 @@ mod tests {
             PinTargetSpec, PublicationObject, PublicationRequest,
         };
 
-        let kubo = multipart_kubo(&[PIN_ROOT_CID]).await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/cat"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"part data"))
-            .mount(&kubo)
-            .await;
+        let kubo = multipart_kubo(&[]).await;
         let state = pinning_test_state(kubo.uri(), "request", "one", "", false).await;
         let old_tags = vec![crate::pinning::tags::ObjectTag::new("ipfs-s3:pin", "true")];
         let old_policy = state
@@ -6092,14 +6073,14 @@ mod tests {
             state.store.db(),
             &upload_id,
             1,
-            "QmPart",
+            PIN_ROOT_CID,
             9,
-            "QmPart",
+            PIN_ROOT_CID,
         )
         .await
         .unwrap();
 
-        complete_multipart_upload(&state, complete_request(&upload_id, "QmPart"))
+        complete_multipart_upload(&state, complete_request(&upload_id, PIN_ROOT_CID))
             .await
             .unwrap();
 
@@ -6112,6 +6093,6 @@ mod tests {
         assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].cid, PIN_ROOT_CID);
         assert_eq!(pinning_row_counts(&state).await, [1, 1]);
-        assert_no_pin_removes(&kubo, &[PREVIOUS_PIN_CID, PIN_ROOT_CID, "QmPart"]).await;
+        assert_no_pin_removes(&kubo, &[PREVIOUS_PIN_CID, PIN_ROOT_CID]).await;
     }
 }

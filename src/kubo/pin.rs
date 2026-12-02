@@ -143,10 +143,14 @@ pub(crate) async fn pin_primary_root(kubo: &KuboClient, cid: &str) -> AppResult<
         .append_pair("recursive", "true");
     let reply: PinResponse =
         super::verification::bounded_control_json(kubo.http().post(url), "primary pin").await?;
-    if !reply
-        .pins
-        .is_some_and(|pins| pins.iter().any(|pin| pin == cid))
-    {
+    if !reply.pins.is_some_and(|pins| {
+        pins.iter().any(|pin| {
+            pin == cid
+                || cid::Cid::try_from(cid).is_ok_and(|expected| {
+                    cid::Cid::try_from(pin.as_str()).is_ok_and(|reported| reported == expected)
+                })
+        })
+    }) {
         return Err(AppError::kubo_rpc_detail(
             "Kubo pin response omitted requested CID",
         ));

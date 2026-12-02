@@ -288,8 +288,7 @@ async fn rejected_complete_preserves_parts_and_normal_mpu_still_completes() {
     let harness = cors::start_harness().await;
     for (endpoint, response) in [
         ("/api/v0/add", "{\"Hash\":\"QmTestCid\",\"Size\":\"3\"}\n"),
-        ("/api/v0/pin/add", "{\"Pins\":[]}"),
-        ("/api/v0/cat", "abc"),
+        ("/api/v0/pin/add", "{\"Pins\":[\"QmTestCid\"]}"),
     ] {
         Mock::given(method("POST"))
             .and(path(endpoint))

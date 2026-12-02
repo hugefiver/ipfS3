@@ -124,7 +124,7 @@ async fn bucket_quota_applies_to_signed_put_copy_and_selected_multipart_completi
         xml_element_text,
     };
     let harness = start_harness(scripted(
-        &[IMPORT_CID; 6],
+        &[IMPORT_CID; 4],
         vec![(IMPORT_CID, b"x".to_vec())],
     ))
     .await;

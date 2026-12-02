@@ -34,6 +34,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 const BUCKET: &str = "stage5-private-bucket";
 const CUSTOMER_KEY: [u8; 32] = [0x6d; 32];
 const MAX_FIXTURE_BYTES: usize = 4096;
+const MPU_PART: &[u8] = b"short final multipart bytes";
 
 #[derive(Clone, Debug)]
 struct AddedFile {
@@ -129,9 +130,10 @@ impl HttpNode {
                     let mut node = data.lock().unwrap();
                     let json = match request.url.path() {
                         "/api/v0/add" => {
+                            let bytes = multipart_file(request);
                             let mut expected = vec![
                                 ("cid-version", "1"),
-                                ("pin", if target { "true" } else { "false" }),
+                                ("pin", if target || bytes == MPU_PART { "true" } else { "false" }),
                                 ("wrap-with-directory", "false"),
                                 ("progress", if target { "true" } else { "false" }),
                             ];
@@ -143,7 +145,6 @@ impl HttpNode {
                                 ]);
                             }
                             assert_query(&args, &expected);
-                            let bytes = multipart_file(request);
                             let cid = raw_cid(&bytes);
                             // Exercise allocation normalization without rewriting
                             // the source object's public ETag/CID representation.
@@ -166,8 +167,11 @@ impl HttpNode {
                         "/api/v0/pin/add" => {
                             let cid = canonical_resource_cid(&args["arg"]).unwrap();
                             assert!(!target, "the upload itself pins the remote content");
-                            assert_query(&args, &[("arg", args["arg"].as_str())]);
-                            assert!(node.files.contains_key(&cid), "cannot pin bytes never uploaded");
+                            let mut expected = vec![("arg", args["arg"].as_str())];
+                            if node.files[&cid] == MPU_PART {
+                                expected.push(("recursive", "true"));
+                            }
+                            assert_query(&args, &expected);
                             serde_json::json!({"Pins":[cid]})
                         }
                         "/api/v0/files/stat" => {
@@ -615,7 +619,7 @@ async fn sigv4_put_shared_aliases_and_sse_c_transfer_actual_stored_ciphertext() 
 #[tokio::test]
 async fn sigv4_mpu_complete_and_zip_entry_store_acknowledged_remote_handles() {
     let harness = Harness::start().await;
-    let body = b"short final multipart bytes".to_vec();
+    let body = MPU_PART.to_vec();
     let created = harness
         .send(
             reqwest::Method::POST,
@@ -715,16 +719,11 @@ async fn sigv4_mpu_complete_and_zip_entry_store_acknowledged_remote_handles() {
             .iter()
             .map(|added| added.bytes.as_slice())
             .collect::<Vec<_>>(),
-        vec![
-            body.as_slice(),
-            body.as_slice(),
-            archive.as_slice(),
-            b"single entry bytes"
-        ]
+        vec![body.as_slice(), archive.as_slice(), b"single entry bytes"]
     );
-    assert_eq!(mpu.cid, source_adds[1].hash);
-    assert_eq!(source.cid, source_adds[2].hash);
-    assert_eq!(entry.cid, source_adds[3].hash);
+    assert_eq!(mpu.cid, source_adds[0].hash);
+    assert_eq!(source.cid, source_adds[1].hash);
+    assert_eq!(entry.cid, source_adds[2].hash);
     harness.run_worker(2, 2).await;
     harness
         .assert_resources(&[

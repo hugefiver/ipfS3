@@ -20,7 +20,7 @@ use ipfs_s3_gateway::{
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{method, path},
+    matchers::{method, path, query_param},
 };
 
 #[path = "support/pin_rows.rs"]
@@ -268,6 +268,7 @@ async fn accepted_mpu_survives_real_restart_and_uses_current_policy() {
     let pinata = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/v0/add"))
+        .and(query_param("pin", "true"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_string(format!("{{\"Hash\":\"{CID}\",\"Size\":\"7\"}}\n")),
@@ -338,7 +339,7 @@ async fn accepted_mpu_survives_real_restart_and_uses_current_policy() {
     assert_eq!(object::Entity::find().count(&db).await.unwrap(), 0);
     assert!(pin_rows::refs(&db).await.is_empty());
     assert!(pin_rows::resources(&db).await.is_empty());
-    assert_eq!(kubo_counts(&kubo).await, [0, 1, 1]);
+    assert_eq!(kubo_counts(&kubo).await, [0, 1, 0]);
     a.stop();
 
     std::fs::write(&config_file, config(&db_url, &kubo, &pinata, port, "2h")).unwrap();
@@ -357,7 +358,7 @@ async fn accepted_mpu_survives_real_restart_and_uses_current_policy() {
         multipart_upload::Entity::find().count(&db).await.unwrap(),
         0
     );
-    assert_eq!(kubo_counts(&kubo).await, [1, 2, 2]);
+    assert_eq!(kubo_counts(&kubo).await, [0, 1, 1]);
 
     let root = object::Entity::find()
         .filter(object::Column::Key.eq("item"))
@@ -412,7 +413,7 @@ async fn accepted_mpu_survives_real_restart_and_uses_current_policy() {
                 .body
                 .windows(PART.len())
                 .any(|window| window == PART)),
-        "part and reassembled root add must contain the entire payload"
+        "the pinned part must contain the entire payload"
     );
     b.stop();
 }

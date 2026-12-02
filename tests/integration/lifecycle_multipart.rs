@@ -1,7 +1,8 @@
 use super::common::{
-    OwnedTestEndpoint, assert_mpu_s3_error, scripted, signed_complete_multipart, signed_copy,
-    signed_create_multipart_upload_with_tagging, signed_delete_bucket_lifecycle_configuration,
-    signed_get, signed_get_bucket_lifecycle_configuration, signed_put,
+    OwnedTestEndpoint, assert_mpu_s3_error, assert_sync_multipart_pins, scripted,
+    signed_complete_multipart, signed_copy, signed_create_multipart_upload_with_tagging,
+    signed_delete_bucket_lifecycle_configuration, signed_get,
+    signed_get_bucket_lifecycle_configuration, signed_put,
     signed_put_bucket_lifecycle_configuration_xml, signed_put_bucket_versioning,
     signed_upload_part, standard_script, stored_lifecycle_configuration_for, xml_element_values,
 };
@@ -145,8 +146,9 @@ async fn lifecycle_abort_multipart_upload_part_race_cannot_resurrect() {
         let response = if abort_wins {
             let mut block = support::decompress::block_next_kubo_request(
                 &harness.kubo,
-                KuboBlockTarget::PinAdd,
-                wiremock::ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"),
+                KuboBlockTarget::Add,
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string("{\"Hash\":\"QmTestCid\",\"Size\":\"11\"}\n"),
             )
             .await;
             let endpoint = owned_lifecycle_endpoint(&harness);
@@ -177,24 +179,7 @@ async fn lifecycle_abort_multipart_upload_part_race_cannot_resurrect() {
         }
         assert_multipart_absent(&harness, key, &upload).await;
         assert_single_multipart_success(&harness).await;
-        let requests = harness.kubo.received_requests().await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.url.path() == "/api/v0/add")
-                .count(),
-            1
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.url.path() == "/api/v0/pin/add"
-                    && r.url
-                        .query_pairs()
-                        .any(|(k, v)| k == "arg" && v == "QmTestCid"))
-                .count(),
-            1
-        );
+        assert_sync_multipart_pins(&harness.kubo, 1, &[]).await;
         harness.assert_no_pin_removal().await;
         harness.shutdown().await;
     }
@@ -204,11 +189,8 @@ async fn lifecycle_abort_multipart_upload_part_race_cannot_resurrect() {
 async fn lifecycle_abort_multipart_complete_race_has_both_winners() {
     for abort_wins in [true, false] {
         let mut harness = start_lifecycle_harness(scripted(
-            &["QmPart", "QmRoot"],
-            vec![
-                ("QmPart", b"hello world".to_vec()),
-                ("QmRoot", b"hello world".to_vec()),
-            ],
+            &["QmPart"],
+            vec![("QmPart", b"hello world".to_vec())],
         ))
         .await;
         assert_eq!(
@@ -233,9 +215,8 @@ async fn lifecycle_abort_multipart_complete_race_has_both_winners() {
             let claim = harness.claim_one_action().await;
             let mut block = support::decompress::block_next_kubo_request(
                 &harness.kubo,
-                KuboBlockTarget::Add,
-                wiremock::ResponseTemplate::new(200)
-                    .set_body_string("{\"Hash\":\"QmRoot\",\"Size\":\"11\"}\n"),
+                KuboBlockTarget::PinAdd,
+                wiremock::ResponseTemplate::new(200).set_body_string("{\"Pins\":[\"QmPart\"]}"),
             )
             .await;
             let endpoint = owned_lifecycle_endpoint(&harness);
@@ -307,21 +288,7 @@ async fn lifecycle_abort_multipart_complete_race_has_both_winners() {
             assert_eq!(signed_get(&harness, key).await.status(), StatusCode::OK);
         }
         assert_single_multipart_success(&harness).await;
-        let requests = harness.kubo.received_requests().await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|r| r.url.path() == "/api/v0/add")
-                .count(),
-            2
-        );
-        for cid in ["QmPart", "QmRoot"] {
-            assert!(
-                requests.iter().any(|r| r.url.path() == "/api/v0/pin/add"
-                    && r.url.query_pairs().any(|(k, v)| k == "arg" && v == cid)),
-                "accepted CID remains pinned: {cid}"
-            );
-        }
+        assert_sync_multipart_pins(&harness.kubo, 1, &["QmPart"]).await;
         harness.assert_no_pin_removal().await;
         harness.shutdown().await;
     }

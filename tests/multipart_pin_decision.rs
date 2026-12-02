@@ -82,7 +82,7 @@ async fn kubo() -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/v0/pin/add"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[CID]})))
         .mount(&server)
         .await;
     server

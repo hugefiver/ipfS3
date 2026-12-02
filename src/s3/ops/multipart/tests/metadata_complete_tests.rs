@@ -70,6 +70,12 @@ async fn complete_batches_only_selected_parts_and_concatenates_in_client_order()
         .iter()
         .find(|request| request.url.path() == "/api/v0/add")
         .unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        add.url
+            .query_pairs()
+            .any(|(key, value)| key == "pin" && value == "true")
+    );
     assert!(add.body.windows(8).any(|bytes| bytes == b"AAAAend!"));
     assert!(!requests.iter().any(|request| {
         request
@@ -81,6 +87,160 @@ async fn complete_batches_only_selected_parts_and_concatenates_in_client_order()
         crate::store::multipart::get_upload(state.store.db(), "upload-selected").await,
         Err(crate::error::AppError::NoSuchUpload(_))
     ));
+}
+
+#[tokio::test]
+async fn sync_pin_failure_preserves_selected_parts_and_never_publishes() {
+    let kubo = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v0/add"))
+        .and(query_param("pin", "true"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("{\"Hash\":\"QmUnconfirmed\"}\n{\"Message\":\"pin failed\"}\n"),
+        )
+        .expect(2)
+        .mount(&kubo)
+        .await;
+    for (cid, size) in [("QmFirst", 5 * 1024 * 1024), ("QmLast", 4)] {
+        Mock::given(method("POST"))
+            .and(path("/api/v0/cat"))
+            .and(query_param("arg", cid))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0; size]))
+            .expect(1)
+            .mount(&kubo)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/v0/pin/add"))
+        .and(query_param("arg", "QmLast"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins": ["QmOther"]})),
+        )
+        .expect(1)
+        .mount(&kubo)
+        .await;
+    let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
+    seed_selected_parts(&state).await;
+    let db = state.store.db();
+    let before = crate::store::multipart::list_parts(db, "upload-selected")
+        .await
+        .unwrap();
+    assert!(
+        upload_part(&state, upload_part_request("upload-selected", b"replace"))
+            .await
+            .is_err()
+    );
+    for parts in [&[(3, "QmLast")][..], &[(1, "QmFirst"), (3, "QmLast")]] {
+        assert!(
+            complete_multipart_upload(&state, selected_request(parts))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        crate::store::multipart::list_parts(db, "upload-selected")
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(
+        crate::store::multipart::get_upload(db, "upload-selected")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        crate::store::entities::object::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn sync_complete_rejects_short_plaintext_cat_before_publishing() {
+    let kubo = multipart_kubo(&["QmRoot"]).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v0/cat"))
+        .and(query_param("arg", "QmFirst"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"short"))
+        .expect(1)
+        .mount(&kubo)
+        .await;
+    let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
+    seed_selected_parts(&state).await;
+    let error =
+        complete_multipart_upload(&state, selected_request(&[(1, "QmFirst"), (3, "QmLast")]))
+            .await
+            .unwrap_err();
+    assert_eq!(error.code().as_str(), "InvalidPart");
+    assert!(
+        crate::store::multipart::get_upload(state.store.db(), "upload-selected")
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        crate::store::entities::object::Entity::find()
+            .count(state.store.db())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn sync_sse_c_complete_checks_second_cat_size_after_authentication() {
+    let kubo = multipart_kubo(&["QmRoot"]).await;
+    let headers = valid_sse_c_headers();
+    let key = extract_sse_c_key(&headers).unwrap();
+    let responses = Mutex::new(
+        [
+            fixed_encrypted_chunk(&key, 1, b"part"),
+            fixed_encrypted_chunk(&key, 2, b"longer"),
+        ]
+        .into_iter(),
+    );
+    Mock::given(method("POST"))
+        .and(path("/api/v0/cat"))
+        .and(query_param("arg", "QmPart"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_bytes(responses.lock().unwrap().next().unwrap())
+        })
+        .expect(2)
+        .mount(&kubo)
+        .await;
+    let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
+    let mut create = multipart_create_request("test-bucket", "archive.zip");
+    create.headers = headers.clone();
+    let id = create_multipart_upload(&state, create)
+        .await
+        .unwrap()
+        .output
+        .upload_id
+        .unwrap();
+    let db = state.store.db();
+    crate::store::multipart::upsert_part(db, &id, 1, "QmPart", 4, "QmPart")
+        .await
+        .unwrap();
+    let mut complete = complete_request(&id, "QmPart");
+    complete.headers = headers;
+    assert_eq!(
+        complete_multipart_upload(&state, complete)
+            .await
+            .unwrap_err()
+            .code()
+            .as_str(),
+        "InvalidPart"
+    );
+    assert!(crate::store::multipart::get_part(db, &id, 1).await.is_ok());
+    assert_eq!(
+        crate::store::entities::object::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -124,6 +284,12 @@ async fn async_primary_multipart_single_part_reuses_cid_without_cat_pin_or_secon
     let calls = kubo.received_requests().await.unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].url.path(), "/api/v0/add");
+    assert!(
+        calls[0]
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "pin" && v == "false")
+    );
 }
 
 #[tokio::test]

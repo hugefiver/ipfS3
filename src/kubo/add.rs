@@ -99,13 +99,14 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send,
     E: std::error::Error + Send + Sync + 'static,
 {
-    stream_add_inner(kubo, stream, cid_version, Some(progress), cancel).await
+    stream_add_inner(kubo, stream, cid_version, false, Some(progress), cancel).await
 }
 
 async fn stream_add_inner<S, E>(
     kubo: &KuboClient,
     stream: S,
     cid_version: u8,
+    pin: bool,
     progress: Option<ProgressSender>,
     cancel: CancellationToken,
 ) -> Result<AddResult, StreamAddError<E>>
@@ -133,7 +134,7 @@ where
         .expect("application/octet-stream is a valid MIME type");
     let form = multipart::Form::new().part("file", part);
     let url = format!(
-        "{}/api/v0/add?cid-version={cid_version}&pin=false&wrap-with-directory=false&progress={}",
+        "{}/api/v0/add?cid-version={cid_version}&pin={pin}&wrap-with-directory=false&progress={}",
         kubo.base_url(),
         progress.is_some(),
     );
@@ -356,8 +357,29 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send,
     E: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
 {
+    stream_add_with_pin(kubo, stream, cid_version, false).await
+}
+
+pub(crate) async fn stream_add_with_pin<S, E>(
+    kubo: &KuboClient,
+    stream: S,
+    cid_version: u8,
+    pin: bool,
+) -> AppResult<String>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send,
+    E: Into<Box<dyn std::error::Error + Send + Sync>> + Send + 'static,
+{
     let mapped = stream.map(|item| item.map_err(|error| BoxedSourceError(error.into())));
-    let outcome = stream_add_inner(kubo, mapped, cid_version, None, CancellationToken::new()).await;
+    let outcome = stream_add_inner(
+        kubo,
+        mapped,
+        cid_version,
+        pin,
+        None,
+        CancellationToken::new(),
+    )
+    .await;
 
     match outcome {
         Ok(result) => Ok(result.cid),
@@ -494,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_rejects_successful_hash_with_stream_error_header_or_trailer() {
-        for trailer in [false, true] {
+        for (pin, trailer) in [(false, false), (false, true), (true, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let kubo = KuboClient::new(format!("http://{}", listener.local_addr().unwrap()));
             let server = tokio::spawn(async move {
@@ -517,7 +539,7 @@ mod tests {
             });
             let source = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"file"))]);
             assert!(matches!(
-                stream_add(&kubo, source, 1).await,
+                stream_add_with_pin(&kubo, source, 1, pin).await,
                 Err(AppError::KuboRpc { .. })
             ));
             server.await.unwrap();

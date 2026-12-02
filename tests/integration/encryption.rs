@@ -1,8 +1,9 @@
 use super::common::{
     OwnedTestEndpoint, assert_import_state, assert_latest_absent, assert_put_cid_headers,
-    assert_s3_error, assert_signed_body, install_unversioned_content_version, kubo_query_args,
-    scripted, seed_running_import, signed_copy, signed_get, signed_get_with_headers, signed_head,
-    signed_head_with_headers, signed_put, sse_c_headers, sse_c_headers_for, standard_script,
+    assert_s3_error, assert_signed_body, assert_sync_multipart_pins,
+    install_unversioned_content_version, kubo_query_args, scripted, seed_running_import,
+    signed_copy, signed_get, signed_get_with_headers, signed_head, signed_head_with_headers,
+    signed_put, sse_c_headers, sse_c_headers_for, standard_script,
 };
 use crate::support::decompress::{
     AddReply, KuboBlockTarget, KuboScript, TestHarness, abort_multipart, assert_pin_calls,
@@ -262,7 +263,9 @@ async fn legacy_sse_c_upload_part_claims_fingerprint_before_add() {
         upload.sse_c_key_fingerprint.as_deref(),
         Some(expected.as_str())
     );
-    assert_eq!(kubo_call_counts(&harness).await, (1, 0, 1, 0));
+    assert_sync_multipart_pins(&harness.kubo, 1, &[]).await;
+    assert!(kubo_query_args(&harness, "/api/v0/cat").await.is_empty());
+    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmLegacyPart"]).await;
 }
 
 #[tokio::test]
@@ -523,15 +526,29 @@ async fn test_standard_put_sse_c_still_succeeds() {
 
 #[tokio::test]
 async fn test_standard_multipart_signed_still_succeeds() {
-    let completed = b"standard multipart bytes".to_vec();
+    let first = vec![b'a'; 5 * 1024 * 1024];
+    let last = b"last part".to_vec();
+    let completed = [first.as_slice(), last.as_slice()].concat();
     let harness = start_harness(scripted(
-        &["QmPart", "QmRoot"],
-        vec![("QmPart", completed.clone()), ("QmRoot", completed.clone())],
+        &["QmPart1", "QmPart2", "QmRoot"],
+        vec![
+            ("QmPart1", first.clone()),
+            ("QmPart2", last.clone()),
+            ("QmRoot", completed.clone()),
+        ],
     ))
     .await;
     let upload_id = create_multipart(&harness, "multipart.bin", &[]).await;
-    let etag = upload_part(&harness, "multipart.bin", &upload_id, 1, completed.clone()).await;
-    let response = complete_multipart(&harness, "multipart.bin", &upload_id, &[(1, etag)]).await;
+    let first_etag = upload_part(&harness, "multipart.bin", &upload_id, 1, first).await;
+    let last_etag = upload_part(&harness, "multipart.bin", &upload_id, 2, last).await;
+    assert_sync_multipart_pins(&harness.kubo, 2, &[]).await;
+    let response = complete_multipart(
+        &harness,
+        "multipart.bin",
+        &upload_id,
+        &[(1, first_etag), (2, last_etag)],
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.text().await.expect("complete response body");
     assert!(body.contains("<CompleteMultipartUploadResult>"));
@@ -554,21 +571,27 @@ async fn test_standard_multipart_signed_still_succeeds() {
     );
     assert_eq!(
         kubo_query_args(&harness, "/api/v0/cat").await,
-        vec!["QmPart"]
+        vec!["QmPart1", "QmPart2"]
     );
-    assert_pin_calls(&harness, "/api/v0/pin/add", &["QmPart", "QmRoot"], &[]).await;
+    assert_sync_multipart_pins(&harness.kubo, 3, &[]).await;
+    assert_eq!(
+        harness.captured_add_file_bytes().last().unwrap(),
+        &completed
+    );
     assert_signed_body(&harness, "multipart.bin", &completed).await;
-    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmPart", "QmRoot"]).await;
+    assert_pin_calls(
+        &harness,
+        "/api/v0/pin/rm",
+        &[],
+        &["QmPart1", "QmPart2", "QmRoot"],
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn test_standard_multipart_complete_accepts_weak_part_etag_and_checksums() {
     let completed = b"standard multipart bytes".to_vec();
-    let harness = start_harness(scripted(
-        &["QmPart", "QmRoot"],
-        vec![("QmPart", completed.clone()), ("QmRoot", completed.clone())],
-    ))
-    .await;
+    let harness = start_harness(scripted(&["QmPart"], vec![("QmPart", completed.clone())])).await;
     let upload_id = create_multipart(&harness, "multipart-checksums.bin", &[]).await;
     let etag = upload_part(
         &harness,
@@ -597,7 +620,7 @@ async fn test_standard_multipart_complete_accepts_weak_part_etag_and_checksums()
     )
     .await
     .expect("completed multipart latest row");
-    assert_eq!(latest.cid, "QmRoot");
+    assert_eq!(latest.cid, "QmPart");
     assert!(latest.multipart);
     assert!(
         store::multipart::get_upload(harness.state.store.db(), &upload_id)
@@ -610,12 +633,9 @@ async fn test_standard_multipart_complete_accepts_weak_part_etag_and_checksums()
             .expect("removed multipart parts")
             .is_empty()
     );
-    assert_eq!(
-        kubo_query_args(&harness, "/api/v0/cat").await,
-        vec!["QmPart"]
-    );
+    assert!(kubo_query_args(&harness, "/api/v0/cat").await.is_empty());
     assert_signed_body(&harness, "multipart-checksums.bin", &completed).await;
-    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmPart", "QmRoot"]).await;
+    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmPart"]).await;
 }
 
 #[tokio::test]
@@ -1136,11 +1156,7 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
             .is_empty(),
         "completed multipart part rows must be removed"
     );
-    assert_eq!(
-        kubo_call_counts(&harness).await,
-        (2, 3, 2, 0),
-        "SSE-C Complete pre-authenticates its part, cats it again to build the root, then GET cats the root"
-    );
+    assert_sync_multipart_pins(&harness.kubo, 2, &[]).await;
     assert_eq!(
         kubo_query_args(&harness, "/api/v0/cat").await,
         vec![
@@ -1150,7 +1166,6 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
         ],
         "SSE-C multipart must cat its part twice and its root once"
     );
-    assert_pin_calls(&harness, "/api/v0/pin/add", &[part_cid, root_cid], &[]).await;
     assert!(
         kubo_query_args(&harness, "/api/v0/pin/rm").await.is_empty(),
         "SSE-C multipart success must not unpin"
@@ -1788,6 +1803,18 @@ async fn all_object_publication_paths_and_completion_reconciliation_keep_fingerp
         .cloned()
         .expect("multipart publication part ciphertext");
     harness.set_cat_body("QmPartPublication", part_ciphertext);
+    harness
+        .state
+        .store
+        .db()
+        .execute(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "UPDATE multipart_uploads SET sse_c_key_fingerprint = NULL WHERE upload_id = '{upload_id}'"
+            ),
+        ))
+        .await
+        .expect("clear legacy fingerprint");
     let complete = complete_multipart_with_headers(
         &harness,
         "complete-publication.bin",

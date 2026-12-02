@@ -275,9 +275,18 @@ async fn start_kubo_harness_with_blocker(
         let block_target = (pin_path == "/api/v0/pin/add").then_some(KuboBlockTarget::PinAdd);
         Mock::given(method("POST"))
             .and(path(pin_path))
-            .respond_with(move |_: &wiremock::Request| {
-                if let (Some(blocker), Some(target)) = (&blocker, block_target) {
-                    blocker.block_once(target);
+            .respond_with(move |request: &wiremock::Request| {
+                if let Some(target) = block_target {
+                    if let Some(blocker) = &blocker {
+                        blocker.block_once(target);
+                    }
+                    let (_, cid) = request
+                        .url
+                        .query_pairs()
+                        .find(|(name, _)| name == "arg")
+                        .expect("pin/add CID");
+                    return ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"Pins":[cid]}));
                 }
                 ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}")
             })

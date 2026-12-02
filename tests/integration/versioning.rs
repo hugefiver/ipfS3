@@ -1959,14 +1959,11 @@ async fn versioning_publication_path_multipart() {
         [
             "bafkqadsnovwhi2lqmfzhivkcmfzwk",
             "bafkqadsnovwhi2lqmfzhivkqmfzhi",
-            "bafkqadsnovwhi2lqmfzhivksn5xxi",
             "bafkqadsnovwhi2lqmfzhirkcmfzwk",
             "bafkqadsnovwhi2lqmfzhirkqmfzhi",
-            "bafkqadsnovwhi2lqmfzhirksn5xxi",
             "bafkqaecnovwhi2lqmfzhiu2pobqxc5lf",
             "bafkqadsnovwhi2lqmfzhiu2oovwgy",
             "bafkqadsnovwhi2lqmfzhiu2qmfzhi",
-            "bafkqadsnovwhi2lqmfzhiu2sn5xxi",
         ]
         .into_iter()
         .map(AddReply::Ok)
@@ -1991,17 +1988,17 @@ async fn versioning_publication_path_multipart() {
         (
             PublicationMatrixState::Unversioned,
             b"multipart U".as_slice(),
-            "bafkqadsnovwhi2lqmfzhivksn5xxi",
+            "bafkqadsnovwhi2lqmfzhivkqmfzhi",
         ),
         (
             PublicationMatrixState::Enabled,
             b"multipart E".as_slice(),
-            "bafkqadsnovwhi2lqmfzhirksn5xxi",
+            "bafkqadsnovwhi2lqmfzhirkqmfzhi",
         ),
         (
             PublicationMatrixState::Suspended,
             b"multipart S".as_slice(),
-            "bafkqadsnovwhi2lqmfzhiu2sn5xxi",
+            "bafkqadsnovwhi2lqmfzhiu2qmfzhi",
         ),
     ] {
         let key = format!("matrix/{}/multipart.bin", matrix_state.label());

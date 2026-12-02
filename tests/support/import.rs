@@ -1207,9 +1207,17 @@ async fn start_import_kubo_harness(script: KuboScript, streaming_add: bool) -> I
                 let cid = query_arg(request).unwrap_or_default();
                 record_kubo_call(&calls, request.url.path(), Some(cid.clone()));
                 block_matching_pin_response(&pin_gate, &cid);
-                ResponseTemplate::new(200).set_body_string(format!(
-                    "{{\"Progress\":3,\"Bytes\":15}}\n{{\"Pins\":[\"{cid}\"]}}\n"
-                ))
+                if request
+                    .url
+                    .query_pairs()
+                    .any(|(name, value)| name == "progress" && value == "true")
+                {
+                    ResponseTemplate::new(200).set_body_string(format!(
+                        "{{\"Progress\":3,\"Bytes\":15}}\n{{\"Pins\":[\"{cid}\"]}}\n"
+                    ))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[cid]}))
+                }
             }
         })
         .mount(&server)
@@ -1473,7 +1481,7 @@ async fn streaming_kubo_handler(
                     )
                         .into_response()
                 }
-            } else {
+            } else if progress_pin {
                 (
                     http::StatusCode::OK,
                     format!(
@@ -1481,6 +1489,8 @@ async fn streaming_kubo_handler(
                     ),
                 )
                     .into_response()
+            } else {
+                axum::Json(serde_json::json!({"Pins":[cid]})).into_response()
             }
         }
         "/api/v0/pin/rm" => (http::StatusCode::OK, "{\"Pins\":[]}").into_response(),

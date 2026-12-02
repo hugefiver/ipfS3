@@ -136,7 +136,6 @@ async fn signed_zip_upload_part_limits_actual_chunked_bytes_but_not_ordinary_mpu
                 harness.captured_add_file_bytes(),
                 vec![b"123456789".to_vec()]
             );
-            harness.set_cat_body("QmPart", b"123456789".to_vec());
             let response = complete_at(
                 &harness,
                 &server.endpoint,
@@ -149,7 +148,7 @@ async fn signed_zip_upload_part_limits_actual_chunked_bytes_but_not_ordinary_mpu
             assert_eq!(status, StatusCode::OK, "{xml}");
             assert_eq!(
                 harness.captured_add_file_bytes(),
-                vec![b"123456789".to_vec(); 2]
+                vec![b"123456789".to_vec()]
             );
             assert_eq!(count(&harness, "objects").await, 1);
             assert_eq!(count(&harness, "multipart_uploads").await, 0);

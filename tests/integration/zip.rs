@@ -1,7 +1,7 @@
 use super::common::{
     FIRST_ENTRY_BYTES, SECOND_ENTRY_BYTES, assert_latest_absent, assert_s3_error,
-    assert_signed_body, kubo_log, kubo_query_args, listed_db_keys, scripted, signed_put,
-    sse_c_headers,
+    assert_signed_body, assert_sync_multipart_pins, kubo_log, kubo_query_args, listed_db_keys,
+    scripted, signed_put, sse_c_headers,
 };
 use crate::support::decompress::{
     AddReply, KuboScript, abort_multipart, archive_key_collision_zip, assert_no_kubo_calls,
@@ -804,13 +804,9 @@ async fn test_multipart_abort_signed_removes_rows_and_keeps_part_pin() {
 }
 
 #[tokio::test]
-async fn test_multipart_single_part_equal_root_remains_readable() {
+async fn test_multipart_single_plaintext_part_reuses_cid_and_remains_readable() {
     let content = b"standard multipart bytes".to_vec();
-    let harness = start_harness(scripted(
-        &["QmPart", "QmPart"],
-        vec![("QmPart", content.clone())],
-    ))
-    .await;
+    let harness = start_harness(scripted(&["QmPart"], vec![("QmPart", content.clone())])).await;
     let upload_id = create_multipart(&harness, "archive.bin", &[]).await;
     let etag = upload_part(&harness, "archive.bin", &upload_id, 1, content.clone()).await;
     let response = complete_multipart(&harness, "archive.bin", &upload_id, &[(1, etag)]).await;
@@ -824,6 +820,8 @@ async fn test_multipart_single_part_equal_root_remains_readable() {
             .cid,
         "QmPart"
     );
+    assert_sync_multipart_pins(&harness.kubo, 1, &["QmPart"]).await;
+    assert!(kubo_query_args(&harness, "/api/v0/cat").await.is_empty());
     assert_signed_body(&harness, "archive.bin", &content).await;
     assert!(
         store::multipart::get_upload(harness.state.store.db(), &upload_id)
@@ -849,13 +847,8 @@ async fn test_multipart_shared_part_cid_survives_replace_abort_and_complete() {
             "QmReplacement",
             "QmSharedPart",
             "QmSharedPart",
-            "QmRoot",
         ],
-        vec![
-            ("QmSharedPart", shared.clone()),
-            ("QmReplacement", b"replacement bytes".to_vec()),
-            ("QmRoot", shared.clone()),
-        ],
+        vec![("QmSharedPart", shared.clone())],
     ))
     .await;
     let put = signed_put(
@@ -946,6 +939,6 @@ async fn test_upload_part_db_failure_keeps_new_pin_and_old_record() {
             .cid,
         "QmOldPart"
     );
-    assert_pin_calls(&harness, "/api/v0/pin/add", &["QmNewPart"], &[]).await;
+    assert_sync_multipart_pins(&harness.kubo, 2, &[]).await;
     assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmOldPart", "QmNewPart"]).await;
 }

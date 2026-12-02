@@ -145,7 +145,7 @@ async fn anonymous_multipart_uses_current_bucket_grant_at_each_stage() {
     let cid = "QmAclUploadBody";
     let harness = start_harness(KuboScript::repeated_add(
         cid,
-        2,
+        1,
         HashMap::from([(cid.to_owned(), b"part".to_vec())]),
     ))
     .await;

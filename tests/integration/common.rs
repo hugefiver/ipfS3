@@ -720,6 +720,50 @@ pub(super) async fn kubo_log(harness: &TestHarness) -> Vec<String> {
         .collect()
 }
 
+pub(super) async fn assert_sync_multipart_pins(
+    kubo: &wiremock::MockServer,
+    pinned_adds: usize,
+    explicit_pins: &[&str],
+) {
+    let requests = kubo.received_requests().await.expect("Kubo request log");
+    let mut adds = 0;
+    let mut pins = Vec::new();
+    for request in &requests {
+        match request.url.path() {
+            "/api/v0/add" => {
+                assert!(
+                    request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "pin" && v == "true"),
+                    "{}",
+                    request.url
+                );
+                adds += 1;
+            }
+            "/api/v0/pin/add" => {
+                assert!(
+                    request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "recursive" && v == "true"),
+                    "{}",
+                    request.url
+                );
+                let (_, cid) = request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "arg")
+                    .expect("pin/add CID");
+                pins.push(cid);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(adds, pinned_adds);
+    assert_eq!(pins, explicit_pins);
+}
+
 pub(super) async fn kubo_query_args(harness: &TestHarness, path: &str) -> Vec<String> {
     harness
         .kubo

@@ -11,8 +11,8 @@ use super::common::{
 use crate::support;
 use crate::support::decompress::{
     AddReply, KuboBlockTarget, KuboScript, TestHarness, abort_multipart, assert_no_kubo_calls,
-    complete_multipart, create_multipart, legal_single_entry_zip, legal_two_entry_zip,
-    start_blocking_harness, start_harness, upload_part,
+    block_next_kubo_request, complete_multipart, create_multipart, legal_single_entry_zip,
+    legal_two_entry_zip, start_blocking_harness, start_harness, upload_part,
 };
 use crate::support::import::{
     ImportHarness, ImportHarnessConfig, ImportPublicationBlockControl, TestHttpsReply,
@@ -134,14 +134,7 @@ async fn standard_content_mutations_supersede_import() {
     assert_import_state(&batch, "delete-batch-a-import", "superseded").await;
     assert_import_state(&batch, "delete-batch-b-import", "superseded").await;
 
-    let (multipart, mut multipart_block) = start_blocking_harness(
-        scripted(
-            &["QmTask5Part", "QmTask5Root"],
-            vec![("QmTask5Part", b"multipart body".to_vec())],
-        ),
-        KuboBlockTarget::Cat,
-    )
-    .await;
+    let multipart = start_harness(scripted(&["QmTask5Part"], vec![])).await;
     let upload_id = create_multipart(&multipart, "multipart.txt", &[]).await;
     let etag = upload_part(
         &multipart,
@@ -156,6 +149,13 @@ async fn standard_content_mutations_supersede_import() {
         "multipart-complete-import",
         "multipart.txt",
         None,
+    )
+    .await;
+    let mut multipart_block = block_next_kubo_request(
+        &multipart.kubo,
+        KuboBlockTarget::PinAdd,
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"Pins":["QmTask5Part"]})),
     )
     .await;
     let multipart_endpoint = OwnedTestEndpoint::from(&multipart);
@@ -1534,7 +1534,7 @@ async fn test_put_copy_delete_and_complete_supersede_blocked_import() {
         worker_concurrency: 1,
         lease_duration_secs: 20,
         kubo_script: KuboScript {
-            add_replies: vec![AddReply::Ok(IMPORT_CID), AddReply::Ok(IMPORT_CID)],
+            add_replies: vec![AddReply::Ok(IMPORT_CID)],
             cat_bodies: HashMap::from([(IMPORT_CID.to_owned(), part_body.clone())]),
         },
         ..Default::default()
@@ -1576,7 +1576,7 @@ async fn test_put_copy_delete_and_complete_supersede_blocked_import() {
     .await;
     assert_eq!(
         complete_harness.captured_add_file_bytes(),
-        vec![part_body.clone(), part_body.clone()]
+        vec![part_body.clone()]
     );
     assert_eq!(
         store::object::get_latest(
