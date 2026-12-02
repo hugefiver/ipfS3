@@ -103,6 +103,8 @@ Measured sequentially on a single-host Docker bridge network with `minio/warp 1.
 | STAT 1K objects (`C=16`) | 1,489.5 obj/s (P50 10.4 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.16× / 0.15× |
 | LIST 1K objects (`C=8`) | 42,797 obj/s (P50 23.0 ms) | 32,655 obj/s (P50 29.8 ms) | 52,871 obj/s (P50 18.8 ms) | **1.31×** / 0.81× |
 
+A 60-second Warp rerun of the 64 KiB PUT workload at concurrency 16 with the two-transaction write path and synchronous primary pinning measured **35.1 obj/s and 621.3 ms P50** (58 s analyzed; 2,100 objects stored). The original comparison above measured 51.3 obj/s and 325.2 ms P50. The shorter transaction chain did not improve end-to-end performance in this run; the runs were not a controlled A/B test.
+
 Takeaways:
 - **Streaming throughput & footprint** — At 4 MiB, ipfS3 reaches 71% of RustFS on PUT (`169.6 MiB/s`) and 59% on GET (`492.8 MiB/s`) while the gateway process stays around `46.5 MiB` RSS. Enabling SSE-S3 (`AES-256-GCM`) yields `414.8 MiB/s` on 4 MiB GET (-15.8%) and `93.2 MiB/s` on PUT (-45.0%).
 - **Fast indexed `LIST`** — PostgreSQL 18 B-tree indexing puts `LIST 1K` at `42,797 obj/s`, outperforming MinIO by 31%.
