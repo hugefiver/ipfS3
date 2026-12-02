@@ -21,6 +21,7 @@
 - Streaming ZIP extraction for PUT, multipart completion and import, with durable batch results, optional source publication in v2, UnixFS directory roots and opt-in automatic pinning for published outputs.
 - SQLite and PostgreSQL metadata storage; a two-gateway profile with a shared PostgreSQL and Kubo backend and [Nginx upstream keepalive](deploy/nginx/multi-gateway.conf); a separate same-host IPFS Cluster replication profile with a private Kubo swarm.
 
+- [Bucket quotas](docs/bucket-quota.md) are enforced by atomically applying the net logical byte change to `buckets.used_bytes` in the publication transaction. Quota admission does not count the bucket's objects.
 - An optional Prometheus listener exposes S3 request and background pin timing and outcome metrics.
 - An uncontended ordinary `PUT` that finishes before lease renewal uses two explicit write transactions: admission before upload and publication after the primary Kubo pin succeeds. Publication releases the lease in the same transaction. Each gateway's PostgreSQL pool allows up to 16 connections.
 
