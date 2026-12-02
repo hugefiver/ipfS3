@@ -90,6 +90,26 @@ CLI helpers: `--config-explain` prints the effective non-secret config; `--ready
 
 ## Benchmarks
 
+### ipfS3 `34a1f3a`
+
+Warp 1.3.1 ran each workload once, sequentially, over signed plaintext HTTP on a single Docker bridge. The gateway used PostgreSQL 18.7, Kubo 0.43.2 and default synchronous primary pins. Warp analyzed 57 s of the 60 s small PUT run and 27 s of each completed 30 s run. MinIO and RustFS were not remeasured.
+
+| Workload | Concurrency | Operations/s | MiB/s | Request P50 |
+| --- | ---: | ---: | ---: | ---: |
+| PUT 64 KiB | 16 | 23.97 | 1.50 | 763.7 ms |
+| PUT 4 MiB | 8 | 39.81 | 159.22 | 182.6 ms |
+| GET 4 MiB (64 objects) | 8 | 101.60 | 406.41 | 70.2 ms |
+| STAT (1,000 configured objects, 1 KiB) | 16 | 2,480.58 | — | 5.2 ms |
+| Mixed 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE) | 16 | 341.29 | 51.19 | — |
+
+Three workloads produced no valid throughput figure:
+
+- **GET 64 KiB, concurrency 16:** Warp was still waiting for a response body more than 20 minutes into a 60 s run and was stopped.
+- **LIST, 1,000 keys:** Warp reported 74,736 errors with `--noprefix --max-keys 1000`. A separate signed `ListObjectsV2` returned all 1,000 keys in one response; this was an object listing, not `ListMultipartUploads`.
+- **Multipart, 4 × 5 MiB:** Warp expected a 5 MiB part but received the full 20 MiB object. A separate `GetObject` with `partNumber=1` confirmed the response size. This run does not measure multipart upload throughput.
+
+### Earlier cross-store comparison
+
 Measured sequentially on a single-host Docker bridge network with `minio/warp 1.3.1` (plaintext HTTP, SigV4, 0 errors across all runs), comparing **ipfS3** ([`docker-compose.postgres.yml`](docker-compose.postgres.yml): PostgreSQL 18.7 + Kubo 0.43.2) against single-node **MinIO** (`RELEASE.2026-11-23`) and **RustFS** (`1.0.7`).
 
 ![S3 Benchmark Comparison: ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
@@ -107,10 +127,7 @@ Measured sequentially on a single-host Docker bridge network with `minio/warp 1.
 
 A 60-second Warp rerun of the 64 KiB PUT workload at concurrency 16 with the two-transaction write path and synchronous primary pinning measured **35.1 obj/s and 621.3 ms P50** (58 s analyzed; 2,100 objects stored). The original comparison above measured 51.3 obj/s and 325.2 ms P50. The shorter transaction chain did not improve end-to-end performance in this run; the runs were not a controlled A/B test.
 
-Takeaways:
-- **Streaming throughput & footprint** — At 4 MiB, ipfS3 reaches 71% of RustFS on PUT (`169.6 MiB/s`) and 59% on GET (`492.8 MiB/s`) while the gateway process stays around `46.5 MiB` RSS. Enabling SSE-S3 (`AES-256-GCM`) yields `414.8 MiB/s` on 4 MiB GET (-15.8%) and `93.2 MiB/s` on PUT (-45.0%).
-- **Fast indexed `LIST`** — PostgreSQL 18 B-tree indexing puts `LIST 1K` at `42,797 obj/s`, outperforming MinIO by 31%.
-- **Small-object write overhead** — Each `PUT` runs Kubo UnixFS chunking/hashing (`add`), synchronous `pin/add`, and PostgreSQL transactions, making small-object write IOPS much lower than direct-disk object stores.
+In the earlier comparison, gateway RSS was about 46.5 MiB. With SSE-S3 enabled, 4 MiB GET reached 414.8 MiB/s and PUT reached 93.2 MiB/s.
 
 ## Documentation
 

@@ -88,6 +88,26 @@ Komandliniaj helpiloj: `--config-explain` montras la efektivan sensekretan agord
 
 ## Efikeco-Komparo
 
+### ipfS3 `34a1f3a`
+
+Warp 1.3.1 mezuris ĉiun laborkvanton unufoje, sinsekve, per HTTP kun SigV4 en unu Docker-ponta reto. La kluzo uzis PostgreSQL 18.7, Kubo 0.43.2 kaj la defaŭltan sinkronan pingladon. Warp analizis 57 s el la 60 s por PUT de 64 KiB kaj 27 s el ĉiu finita 30-sekunda testo. MinIO kaj RustFS ne estis remezuritaj.
+
+| Laborkvanto | Samtempaj petoj | Operacioj/s | MiB/s | P50 de peto |
+| --- | ---: | ---: | ---: | ---: |
+| PUT 64 KiB | 16 | 23.97 | 1.50 | 763.7 ms |
+| PUT 4 MiB | 8 | 39.81 | 159.22 | 182.6 ms |
+| GET 4 MiB (64 objektoj) | 8 | 101.60 | 406.41 | 70.2 ms |
+| STAT (agordo: 1 000 objektoj de 1 KiB) | 16 | 2,480.58 | — | 5.2 ms |
+| Miksa 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE) | 16 | 341.29 | 51.19 | — |
+
+Tri testoj ne donis validan trafluon:
+
+- **GET 64 KiB, 16 samtempaj petoj:** post pli ol 20 minutoj Warp ankoraŭ atendis la finon de respondkorpo en 60-sekunda testo kaj estis haltigita.
+- **LIST, 1 000 ŝlosiloj:** kun `--noprefix --max-keys 1000` Warp raportis 74 736 erarojn. Aparta subskribita peto `ListObjectsV2` redonis ĉiujn 1 000 ŝlosilojn en unu respondo. Tio listigas objektojn, ne nefinitajn alŝutojn (`ListMultipartUploads`).
+- **Plurparta objekto, 4 × 5 MiB:** Warp atendis parton de 5 MiB sed ricevis la tutan objekton de 20 MiB. Aparta peto `GetObject` kun `partNumber=1` konfirmis la grandecon. La testo ne mezuris la alŝutan trafluon.
+
+### Antaŭa komparo inter konservejoj
+
 Mezurita sinsekve en unu-gastiga Docker-ponta reto per `minio/warp 1.3.1` (neĉifrita HTTP, SigV4, 0 eraroj en ĉiuj testoj), komparante **ipfS3** ([`docker-compose.postgres.yml`](docker-compose.postgres.yml): PostgreSQL 18.7 + Kubo 0.43.2) kun unu-noda **MinIO** (`RELEASE.2026-11-23`) kaj **RustFS** (`1.0.7`).
 
 ![Komparo de S3-efikeco: ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
@@ -103,10 +123,7 @@ Mezurita sinsekve en unu-gastiga Docker-ponta reto per `minio/warp 1.3.1` (neĉi
 | STAT 1K objektoj (`C=16`) | 1,489.5 obj/s (P50 10.4 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.16× / 0.15× |
 | LIST 1K objektoj (`C=8`) | 42,797 obj/s (P50 23.0 ms) | 32,655 obj/s (P50 29.8 ms) | 52,871 obj/s (P50 18.8 ms) | **1.31×** / 0.81× |
 
-Ĉefaj konkludoj:
-- **Flua trafluo kaj malalta memoro** — Ĉe 4 MiB, ipfS3 atingas 71% de RustFS en PUT (`169.6 MiB/s`) kaj 59% en GET (`492.8 MiB/s`), dum la kluzo uzas nur ĉirkaŭ `46.5 MiB` da RSS-memoro. Kun SSE-S3 (`AES-256-GCM`), 4 MiB GET atingas `414.8 MiB/s` (-15.8%) kaj PUT `93.2 MiB/s` (-45.0%).
-- **Rapida indeksita `LIST`** — Danke al B-arba indeksado en PostgreSQL 18, `LIST 1K` atingas `42,797 obj/s`, kio estas 31% pli rapida ol MinIO.
-- **Superkosto de etaj skriboj** — Ĉiu `PUT` plenumas Kubo UnixFS-pecigon/haketon (`add`), sinkronan `pin/add` kaj PostgreSQL-transakciojn, do la skribrapido por etaj objektoj estas konsiderinde pli malalta ol ĉe rekte-diskaj konservejoj kiel MinIO kaj RustFS.
+En la antaŭa komparo la RSS de la kluzo estis ĉirkaŭ 46.5 MiB. Kun SSE-S3, GET de 4 MiB atingis 414.8 MiB/s kaj PUT atingis 93.2 MiB/s.
 
 ## Dokumentaro
 

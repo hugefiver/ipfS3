@@ -88,6 +88,26 @@ S3 端口自带健康检查接口：
 
 ## 性能基准
 
+### ipfS3 `34a1f3a`
+
+Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名的明文 HTTP 串行测试，每种负载运行一次。网关使用 PostgreSQL 18.7、Kubo 0.43.2 和默认的同步主节点 pin。64 KiB PUT 运行 60 秒，Warp 分析其中 57 秒；其余取得有效结果的场景运行 30 秒，分析其中 27 秒。本轮未重测 MinIO 或 RustFS。
+
+| 负载 | 并发 | 操作/秒 | MiB/s | 请求 P50 |
+| --- | ---: | ---: | ---: | ---: |
+| PUT 64 KiB | 16 | 23.97 | 1.50 | 763.7 ms |
+| PUT 4 MiB | 8 | 39.81 | 159.22 | 182.6 ms |
+| GET 4 MiB（64 个对象） | 8 | 101.60 | 406.41 | 70.2 ms |
+| STAT（配置 1,000 个 1 KiB 对象） | 16 | 2,480.58 | — | 5.2 ms |
+| 混合 256 KiB（45% GET、30% STAT、15% PUT、10% DELETE） | 16 | 341.29 | 51.19 | — |
+
+以下三项没有有效吞吐结果：
+
+- **64 KiB GET，并发 16**：目标时长 60 秒，超过 20 分钟后 Warp 仍在等待读完响应体，测试被终止。
+- **列举 1,000 个对象**：Warp 使用 `--noprefix --max-keys 1000` 时报告 74,736 次错误。另一次签名 `ListObjectsV2` 请求一次返回了全部 1,000 个键。这里测的是对象列表，不是 `ListMultipartUploads`。
+- **Multipart，4 × 5 MiB**：Warp 期待读取一个 5 MiB 分片，却收到了完整的 20 MiB 对象。独立的 `GetObject` 请求指定 `partNumber=1` 后也收到 20 MiB，因此不能用这次运行评价分片上传吞吐。
+
+### 此前的跨存储对照
+
 在同一宿主机 Docker 桥接网络下，使用 `minio/warp 1.3.1` 串行独占测得（明文 HTTP、SigV4 鉴权、全场景 0 错误），对比 **ipfS3**（[`docker-compose.postgres.yml`](docker-compose.postgres.yml)：PostgreSQL 18.7 + Kubo 0.43.2）与单节点 **MinIO**（`RELEASE.2026-11-23`）、**RustFS**（`1.0.7`）。
 
 ![S3 性能基准对比：ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
@@ -103,10 +123,7 @@ S3 端口自带健康检查接口：
 | STAT 1K 对象（`C=16`） | 1,489.5 obj/s（P50 10.4 ms） | 9,116.6 obj/s（P50 1.5 ms） | 9,969.5 obj/s（P50 1.4 ms） | 0.16× / 0.15× |
 | LIST 1K 对象（`C=8`） | 42,797 obj/s（P50 23.0 ms） | 32,655 obj/s（P50 29.8 ms） | 52,871 obj/s（P50 18.8 ms） | **1.31×** / 0.81× |
 
-关键结论：
-- **中大对象流式吞吐与低内存** — 4 MiB 场景下，ipfS3 写入达到 RustFS 的 71%（`169.6 MiB/s`）、读取达到 59%（`492.8 MiB/s`），网关进程常驻内存仅约 `46.5 MiB`。开启 SSE-S3（`AES-256-GCM`）后，4 MiB 读取为 `414.8 MiB/s`（-15.8%），写入为 `93.2 MiB/s`（-45.0%）。
-- **数据库索引加速 `LIST`** — 依托 PostgreSQL 18 B-Tree 索引，`LIST 1K` 达到 `42,797 obj/s`，反超 MinIO 31%。
-- **小对象写入开销** — 每次 `PUT` 需经过 Kubo UnixFS 分块哈希（`add`）、同步 `pin/add` 落盘及 PostgreSQL 事务，因此高频小对象写入显著低于直写本地磁盘的 MinIO 与 RustFS。
+在此前的对照中，网关进程的 RSS 约为 46.5 MiB。开启 SSE-S3 后，4 MiB GET 达到 414.8 MiB/s，PUT 达到 93.2 MiB/s。
 
 ## 相关文档
 
