@@ -1,4 +1,5 @@
 pub mod decompress_zip;
+mod direct_zip;
 pub mod gateway;
 pub mod import_object;
 

@@ -18,6 +18,7 @@ An S3-compatible object storage gateway backed by IPFS (Kubo). Upload and manage
 - **[Asynchronous primary pins](docs/async-primary-pins.md)** — Opt-in PUT and multipart uploads finish on the Kubo CID and metadata commit. Only the final root is queued; plaintext multipart completion links the parts without re-uploading their bytes. Keep primary Kubo GC disabled in this mode.
 - **Lifecycle & tiering** — Expiration, incomplete multipart cleanup, and `STANDARD` → `STANDARD_IA` transitions to an optional cold Kubo node.
 - **Imports, ZIP extraction & directory CIDs** — Async CID or allowlisted HTTPS imports, server-side ZIP extraction with optional UnixFS directory roots, and on-demand UnixFS directory CIDs from `ListObjectsV2`.
+- **[Direct ZIP and CID reuse](docs/direct-zip.md)** — Stream a ZIP directly to its output files without storing or pinning the archive. A signed manifest preflight lets clients upload only missing files and reuse readable, hot content from the same bucket.
 - **Static Pastebin** — Includes a zero-backend static web UI in [`pastebin/`](pastebin/README.md) for publishing text, files, encrypted shares (client-side E2EE), and ZIP directories.
 
 ## Quick Start

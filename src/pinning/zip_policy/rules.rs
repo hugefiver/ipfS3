@@ -342,6 +342,26 @@ impl ValidatedZipOutputRules {
         super::select::compatibility_plan(self, targets, source, extracted)
     }
 
+    pub(crate) fn direct_output_intent(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> anyhow::Result<Option<LeaseIntent>> {
+        let Some(policy) = self
+            .choose(bucket, key)
+            .0
+            .filter(|policy| policy.policy.trigger == PolicyTrigger::Always && policy.available())
+        else {
+            return Ok(None);
+        };
+        policy.ensure_durable()?;
+        Ok(Some(
+            policy
+                .planned(crate::pinning::policy::LeaseSource::Automatic)
+                .intent,
+        ))
+    }
+
     pub(super) fn choose(
         &self,
         bucket: &str,

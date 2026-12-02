@@ -19,6 +19,7 @@
 - Asynchronous remote backups with Pinata, Filebase, independent Kubo RPC and IPFS Cluster. Signed S3 requests manage expiring per-file/version references and query status; references share one remote resource per provider allocation domain and canonical CID. Submit and cleanup finish on the provider's acknowledgment. See [remote pin operations](docs/pinning-recovery.md).
 - Durable, signed `ipfs3-import` from a CID or allowlisted HTTPS URL, with persisted progress, lease recovery, optional idempotency and ownership-fenced publication. `202 Accepted` acknowledges the job, before object publication or remote pin submission.
 - Streaming ZIP extraction for PUT, multipart completion and import, with durable batch results, optional source publication in v2, UnixFS directory roots and opt-in automatic pinning for published outputs.
+- [Stateless direct ZIP and CID reuse](docs/direct-zip.md): signed uploads can publish just the extracted files, or preflight a complete manifest and upload only missing files. A bodyless signed PUT can reuse a readable plaintext hot object from the same bucket.
 - SQLite and PostgreSQL metadata storage; a two-gateway profile with a shared PostgreSQL and Kubo backend and [Nginx upstream keepalive](deploy/nginx/multi-gateway.conf); a separate same-host IPFS Cluster replication profile with a private Kubo swarm.
 
 - [Bucket quotas](docs/bucket-quota.md) are enforced by atomically applying the net logical byte change to `buckets.used_bytes` in the publication transaction. Quota admission does not count the bucket's objects.
@@ -32,7 +33,7 @@
 
 - S3 Select and tag-based search. Search can be eventually consistent and is separate from authorization.
 - Static website hosting via IPFS Gateway and DNSLink.
-- Client CID preflight on `PUT` and `decompress-zip`: allow clients to supply candidate CIDs on `PUT` and reuse content directly when already retrievable on the primary Kubo or IPFS network; for `decompress-zip`, allow preflighting the full file manifest so clients upload only files whose CIDs are missing, then either skip storing the archive ZIP or reconstruct it on the backend.
+- Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source. Optional archive reconstruction from a manifest remains planned.
 
 ### Storage and lifecycle
 

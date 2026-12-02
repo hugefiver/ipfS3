@@ -26,7 +26,7 @@ use crate::{
 
 const SQL_PARAMS: usize = 900;
 
-struct NewObject<'a> {
+pub(super) struct NewObject<'a> {
     object: &'a PublicationObject,
     row_id: String,
     public_id: Option<String>,
@@ -44,12 +44,72 @@ pub(super) async fn publish_objects(
     Vec<VersionBinding>,
     Vec<ZipSelectedLease>,
 )> {
-    let ordered = super::objects(request);
-    let existing = existing_keys(tx, request.capture.bucket(), &ordered, maintenance).await?;
+    let rows = write_set(
+        tx,
+        request.capture.bucket(),
+        super::objects(request),
+        &request.manifest,
+        state,
+        now,
+        maintenance,
+    )
+    .await?;
+    let WrittenSet {
+        fresh,
+        results,
+        bindings,
+        source,
+        outputs,
+    } = rows;
+    let selected = select_zip_intents(selection, &request.manifest, source.as_ref(), &outputs)
+        .map_err(|error| invalid_publication(&error.to_string()))?;
+    let snapshots = source.into_iter().zip(selected.source_decision).chain(
+        selected
+            .output_decisions
+            .into_iter()
+            .map(|(bound, mut decision)| {
+                decision.control_revision = Uuid::new_v4().to_string();
+                (bound, decision)
+            }),
+    );
+    finish_set(tx, &fresh, snapshots, now, maintenance).await?;
+    if let Some(source) = &request.source
+        && !request.source_tags.is_empty()
+    {
+        object_tag::Entity::insert_many(request.source_tags.iter().map(|tag| {
+            object_tag::ActiveModel {
+                object_id: Set(source.id.clone()),
+                key: Set(tag.key.clone()),
+                value: Set(tag.value.clone()),
+            }
+        }))
+        .exec_without_returning(tx)
+        .await?;
+    }
+    Ok((results, bindings, selected.leases))
+}
+
+pub(super) struct WrittenSet<'a> {
+    pub(super) fresh: Vec<NewObject<'a>>,
+    pub(super) results: Vec<(String, PublicationResult)>,
+    bindings: Vec<VersionBinding>,
+    source: Option<ZipBoundOutput>,
+    pub(super) outputs: Vec<ZipBoundOutput>,
+}
+
+pub(super) async fn write_set<'a>(
+    tx: &DatabaseTransaction,
+    bucket: &str,
+    ordered: Vec<&'a PublicationObject>,
+    manifest: &crate::zip::batch::FinalZipManifest,
+    state: BucketVersioningState,
+    now: DateTime<Utc>,
+    maintenance: &mut PublicationLease<'_>,
+) -> AppResult<WrittenSet<'a>> {
+    let existing = existing_keys(tx, bucket, &ordered, maintenance).await?;
     prepare_hot_physical(tx, &ordered, now, maintenance).await?;
 
-    let paths: HashMap<_, _> = request
-        .manifest
+    let paths: HashMap<_, _> = manifest
         .successful
         .iter()
         .map(|entry| (entry.object_key.as_str(), entry.relative_path.as_str()))
@@ -116,21 +176,27 @@ pub(super) async fn publish_objects(
 
     crate::store::bucket::settle_usage(
         tx,
-        request.capture.bucket(),
+        bucket,
         net_bytes.try_into().map_err(|_| AppError::QuotaExceeded)?,
     )
     .await?;
-    let selected = select_zip_intents(selection, &request.manifest, source.as_ref(), &outputs)
-        .map_err(|error| invalid_publication(&error.to_string()))?;
-    let snapshots = source.into_iter().zip(selected.source_decision).chain(
-        selected
-            .output_decisions
-            .into_iter()
-            .map(|(bound, mut decision)| {
-                decision.control_revision = Uuid::new_v4().to_string();
-                (bound, decision)
-            }),
-    );
+    Ok(WrittenSet {
+        fresh,
+        results,
+        bindings,
+        source,
+        outputs,
+    })
+}
+
+pub(super) async fn finish_set(
+    tx: &DatabaseTransaction,
+    fresh: &[NewObject<'_>],
+    snapshots: impl Iterator<Item = (ZipBoundOutput, crate::pinning::decision::ExtensionDecision)>
+    + Send,
+    now: DateTime<Utc>,
+    maintenance: &mut PublicationLease<'_>,
+) -> AppResult<()> {
     let mut decisions = snapshots
         .map(|(bound, decision)| {
             let snapshot = serde_json::to_string(&decision).map_err(|_| {
@@ -140,22 +206,8 @@ pub(super) async fn publish_objects(
         })
         .collect::<AppResult<HashMap<_, _>>>()?;
 
-    insert_new_objects(tx, &fresh, &mut decisions, now, maintenance).await?;
-    update_replaced_decisions(tx, decisions, maintenance).await?;
-    if let Some(source) = &request.source
-        && !request.source_tags.is_empty()
-    {
-        object_tag::Entity::insert_many(request.source_tags.iter().map(|tag| {
-            object_tag::ActiveModel {
-                object_id: Set(source.id.clone()),
-                key: Set(tag.key.clone()),
-                value: Set(tag.value.clone()),
-            }
-        }))
-        .exec_without_returning(tx)
-        .await?;
-    }
-    Ok((results, bindings, selected.leases))
+    insert_new_objects(tx, fresh, &mut decisions, now, maintenance).await?;
+    update_replaced_decisions(tx, decisions, maintenance).await
 }
 
 async fn existing_keys(

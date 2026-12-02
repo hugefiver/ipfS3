@@ -25,6 +25,12 @@ mod bucket_acl;
 #[path = "integration/common.rs"]
 mod common;
 
+#[path = "integration/direct_zip.rs"]
+mod direct_zip;
+
+#[path = "integration/direct_zip_edges.rs"]
+mod direct_zip_edges;
+
 #[path = "integration/directory_cid.rs"]
 mod directory_cid;
 

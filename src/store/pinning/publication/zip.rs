@@ -15,6 +15,7 @@ use crate::{
 };
 
 mod capture;
+pub(crate) mod direct;
 mod execution;
 mod input;
 mod legacy;

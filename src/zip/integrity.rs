@@ -13,7 +13,7 @@ pub(super) async fn finish_entry<'a, R>(
     descriptor: bool,
     compressed_start: u64,
     size: u64,
-) -> async_zip::error::Result<(ZipFileReader<Ready<R>>, bool)>
+) -> async_zip::error::Result<(ZipFileReader<Ready<R>>, bool, u32)>
 where
     R: futures_io::AsyncBufRead + Unpin + 'a,
 {
@@ -29,5 +29,5 @@ where
     }
     let ready = reader.done().await?;
     let valid = valid && (!descriptor || probe.descriptor_matches(crc, compressed, size));
-    Ok((ready, valid))
+    Ok((ready, valid, crc))
 }

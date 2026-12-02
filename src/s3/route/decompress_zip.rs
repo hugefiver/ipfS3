@@ -49,7 +49,7 @@ fn invalid_pinning_argument(message: &str) -> s3s::S3Error {
     crate::error::AppError::InvalidPinningRequest(message.to_owned()).into()
 }
 
-fn parse_publication_tags(headers: &HeaderMap) -> S3Result<Vec<ObjectTag>> {
+pub(super) fn parse_publication_tags(headers: &HeaderMap) -> S3Result<Vec<ObjectTag>> {
     let mut values = headers.get_all("x-amz-tagging").iter();
     let Some(header) = values.next() else {
         return Ok(Vec::new());
@@ -63,7 +63,7 @@ fn parse_publication_tags(headers: &HeaderMap) -> S3Result<Vec<ObjectTag>> {
     crate::zip::options::parse_authenticated_zip_tagging(value, true)
 }
 
-fn insert_version_id_header(headers: &mut HeaderMap, version_id: Option<&str>) -> S3Result<()> {
+pub(super) fn insert_version_id_header(headers: &mut HeaderMap, version_id: Option<&str>) -> S3Result<()> {
     if let Some(version_id) = version_id {
         headers.insert(
             "x-amz-version-id",
@@ -1518,7 +1518,7 @@ struct ParsedDecompressPut {
     return_result_xml: bool,
 }
 
-fn parse_path_bucket_key(uri: &Uri) -> S3Result<(String, String)> {
+pub(super) fn parse_path_bucket_key(uri: &Uri) -> S3Result<(String, String)> {
     let path = uri.path().trim_start_matches('/');
     let (bucket, key) = path
         .split_once('/')

@@ -24,6 +24,7 @@ struct ProbeState {
     armed: bool,
     header: Vec<u8>,
     descriptor: bool,
+    variable_header: Option<Vec<u8>>,
     position: u64,
     entries_left: u64,
     metadata_left: u64,
@@ -37,6 +38,7 @@ impl ProbeState {
             armed: false,
             header: Vec::with_capacity(LOCAL_HEADER_LEN),
             descriptor: false,
+            variable_header: None,
             position: 0,
             entries_left: super::extract::MAX_ARCHIVE_ENTRIES,
             metadata_left: super::extract::MAX_ARCHIVE_METADATA_BYTES,
@@ -86,6 +88,32 @@ impl LocalHeaderProbe {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .limit_exceeded
+    }
+
+    pub(super) fn begin_direct(&self) {
+        self.begin();
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .variable_header = Some(Vec::new());
+    }
+
+    pub(super) fn take_name_and_extra(&self) -> (usize, Vec<u8>) {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let name_len = u16::from_le_bytes([state.header[26], state.header[27]]);
+        (
+            usize::from(name_len),
+            state
+                .variable_header
+                .take()
+                .expect("direct ZIP tracks variable headers"),
+        )
+    }
+
+    pub(super) fn saw_central_signature(&self) -> bool {
+        let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = false;
+        state.header.as_slice() == b"PK\x01\x02"
     }
 
     pub(super) fn position(&self) -> u64 {
@@ -175,7 +203,15 @@ fn observe_consumed(shared: &Arc<Mutex<ProbeState>>, bytes: &[u8]) -> io::Result
     } else {
         LOCAL_HEADER_LEN
     };
-    if !state.armed || state.header.len() == length {
+    if !state.armed {
+        return Ok(());
+    }
+    if state.header.len() == length {
+        if !state.descriptor
+            && let Some(fields) = &mut state.variable_header
+        {
+            fields.extend_from_slice(bytes);
+        }
         return Ok(());
     }
     let length = bytes.len().min(length - state.header.len());

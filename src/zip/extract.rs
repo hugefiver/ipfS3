@@ -878,7 +878,7 @@ where
                 )
                 .await
                 {
-                    Ok((ready, valid)) => {
+                    Ok((ready, valid, _)) => {
                         if !valid {
                             record_failure(
                                 observer,
@@ -985,7 +985,7 @@ where
                 )
                 .await
                 {
-                    Ok((ready, valid)) => {
+                    Ok((ready, valid, _)) => {
                         if !valid {
                             record_failure(
                                 observer,
@@ -1046,7 +1046,7 @@ where
         )
         .await
         {
-            Ok((ready, valid)) => {
+            Ok((ready, valid, _)) => {
                 if !valid {
                     record_failure(
                         observer,

@@ -111,6 +111,59 @@ impl KuboClient {
         Ok(())
     }
 
+    /// Reuse requires a completely local DAG, including roots still waiting for a primary pin.
+    pub(crate) async fn has_local_reuse_file(&self, cid: &str, size: i64) -> AppResult<bool> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/v0/files/stat", self.base_url()))
+            .map_err(|_| AppError::kubo_rpc_detail("invalid Kubo RPC URL"))?;
+        url.query_pairs_mut()
+            .append_pair("arg", &format!("/ipfs/{cid}"))
+            .append_pair("with-local", "true")
+            .append_pair("offline", "true");
+        let response = self.http().post(url).send().await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            #[derive(Deserialize)]
+            struct RpcError {
+                #[serde(rename = "Message")]
+                message: String,
+            }
+            if status.is_server_error() {
+                let error: RpcError = bounded_response_json(response).await?;
+                let message = error.message.to_ascii_lowercase();
+                if message.contains("not found")
+                    || message.contains("could not find")
+                    || message.contains("no link named")
+                {
+                    return Ok(false);
+                }
+            }
+            return Err(AppError::kubo_rpc_status(status));
+        }
+        #[derive(Deserialize)]
+        struct FileStat {
+            #[serde(flatten)]
+            locality: LocalStatResponse,
+            #[serde(rename = "Type")]
+            kind: String,
+            #[serde(rename = "Size")]
+            size: i64,
+        }
+        let stat: FileStat = bounded_response_json(response).await?;
+        if crate::pinning::provider::canonical_cid(&stat.locality.hash)
+            .ok()
+            .as_deref()
+            != Some(cid)
+            || stat.locality.with_locality != Some(true)
+        {
+            return Err(AppError::kubo_rpc_detail("invalid local DAG stat response"));
+        }
+        // Kubo omits Local when some child blocks are unavailable.
+        Ok(stat.locality.local == Some(true) && stat.kind == "file" && stat.size == size)
+    }
+
     pub(super) async fn verify_complete_local_dag(
         &self,
         expected_cid: &cid::Cid,
@@ -154,6 +207,10 @@ pub(crate) async fn bounded_control_json<T: DeserializeOwned>(
         tracing::warn!(operation, status = status.as_u16(), "kubo rpc call failed");
         return Err(AppError::kubo_rpc_status(status));
     }
+    bounded_response_json(response).await
+}
+
+async fn bounded_response_json<T: DeserializeOwned>(response: reqwest::Response) -> AppResult<T> {
     if response.headers().contains_key("x-stream-error") {
         return Err(AppError::kubo_rpc_detail(
             "Kubo local verification stream reported failure",

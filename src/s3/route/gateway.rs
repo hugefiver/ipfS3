@@ -43,7 +43,8 @@ impl S3Route for GatewayRoute {
         headers: &HeaderMap,
         extensions: &mut http::Extensions,
     ) -> bool {
-        crate::s3::ops::tagging::status::matches(uri)
+        super::direct_zip::matches(uri)
+            || crate::s3::ops::tagging::status::matches(uri)
             || self.imports.is_match(method, uri, headers, extensions)
             || self.decompress.is_match(method, uri, headers, extensions)
     }
@@ -53,6 +54,9 @@ impl S3Route for GatewayRoute {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+        if super::direct_zip::matches(&req.uri) {
+            return super::direct_zip::call(&self.state, req).await;
+        }
         if crate::s3::ops::tagging::status::matches(&req.uri) {
             return crate::s3::ops::tagging::status::get(&self.state, req).await;
         }
