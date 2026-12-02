@@ -31,6 +31,9 @@ mod direct_zip;
 #[path = "integration/direct_zip_edges.rs"]
 mod direct_zip_edges;
 
+#[path = "integration/direct_zip_rebuild.rs"]
+mod direct_zip_rebuild;
+
 #[path = "integration/directory_cid.rs"]
 mod directory_cid;
 

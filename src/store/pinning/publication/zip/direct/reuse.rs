@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::{StreamExt, TryStreamExt};
 use sea_orm::{
-    AccessMode, ConnectionTrait, DatabaseBackend, IsolationLevel, Statement, TransactionTrait,
-    Value,
+    AccessMode, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, IsolationLevel,
+    QueryFilter, Statement, TransactionTrait, Value,
 };
 
 use crate::{
     error::{AppError, AppResult},
     iam::{Action, Context, Decision, Resource, Scope},
+    pinning::tags::ObjectTag,
     state::AppState,
-    store::pinning::tags,
+    store::entities::object_tag,
 };
 
 #[derive(PartialEq, Eq)]
@@ -153,7 +154,8 @@ async fn authorized(
                 ))
                 .await?;
             let count = rows.len();
-            for row in rows {
+            let mut page_tags = None;
+            for row in &rows {
                 cursor = row.try_get("", "id")?;
                 let spelling: String = row.try_get("", "cid")?;
                 let cid = aliases[&spelling];
@@ -174,10 +176,16 @@ async fn authorized(
                 let allowed = match scope.decision(&context) {
                     Decision::Allow => true,
                     Decision::Deny => false,
-                    Decision::NeedsExistingTags => scope.allows(&Context {
-                        existing_tags: Some(&tags::list_object_tags(db, &cursor).await?),
-                        ..context
-                    }),
+                    Decision::NeedsExistingTags => {
+                        let by_id = match &page_tags {
+                            Some(tags) => tags,
+                            None => page_tags.insert(source_page_tags(db, &rows).await?),
+                        };
+                        scope.allows(&Context {
+                            existing_tags: Some(by_id.get(&cursor).map_or(&[], Vec::as_slice)),
+                            ..context
+                        })
+                    }
                 };
                 if allowed {
                     let verified: String = row.try_get("", "verification_state")?;
@@ -200,4 +208,26 @@ async fn authorized(
         }
     }
     Ok(hits)
+}
+
+async fn source_page_tags(
+    db: &impl ConnectionTrait,
+    page: &[sea_orm::QueryResult],
+) -> AppResult<BTreeMap<String, Vec<ObjectTag>>> {
+    let ids = page
+        .iter()
+        .map(|r| r.try_get::<String>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    for tag in object_tag::Entity::find()
+        .filter(object_tag::Column::ObjectId.is_in(ids))
+        .all(db)
+        .await?
+    {
+        grouped
+            .entry(tag.object_id)
+            .or_default()
+            .push(ObjectTag::new(tag.key, tag.value));
+    }
+    Ok(grouped)
 }

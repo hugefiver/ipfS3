@@ -36,6 +36,19 @@ curl.exe --aws-sigv4 "aws:amz:us-east-1:s3" --header "x-amz-content-sha256: $dig
 
 For temporary credentials include the normal `x-amz-security-token` in the signed request. Use HTTPS for remote endpoints. These selectors accept ordinary SigV4 uploads and presigned URLs. HTTP transfer chunking can stream an ordinary request; AWS `aws-chunked` payload framing, `STREAMING-*` signing and declared AWS trailers are not supported.
 
+### Download a ZIP from a manifest
+
+Send a signed `POST /<bucket>/<download-name>?ipfs3-zip-rebuild` with the complete UTF-8 JSON manifest from step 1 as the entire body (no length prefix). Use the rebuild selector alone. The download name is just a URL path: it need not exist and the request does not read or replace an object at that key. For example:
+
+```powershell
+$digest = (Get-FileHash manifest.json -Algorithm SHA256).Hash.ToLowerInvariant()
+curl.exe --fail --aws-sigv4 "aws:amz:us-east-1:s3" --header "x-amz-content-sha256: $digest" --user "${env:AWS_ACCESS_KEY_ID}:${env:AWS_SECRET_ACCESS_KEY}" --header "Content-Type: application/json" --data-binary "@manifest.json" --output album.zip "http://localhost:9000/photos/album.zip?ipfs3-zip-rebuild"
+```
+
+The gateway checks every file using the same source permissions, tag conditions, size and hot-local availability rules as preflight. If any source is missing, inaccessible or the wrong size, it returns `404 NoSuchKey` before sending ZIP bytes. `{"files":[]}` returns an empty ZIP for an existing bucket.
+
+A successful response is `200 application/zip`: entries appear in manifest order, with their relative names and uncompressed contents, using Deflate compression. Original ZIP bytes, timestamps and signatures are not reproduced. The caller's proxy-download limit applies to the final ZIP stream. Nothing is published, staged or pinned. If a source fails during transfer, the stream fails without a ZIP end record. Discard the incomplete download and retry the POST.
+
 ### Single-object reuse
 
 Send `PUT /<bucket>/<destination-key>?ipfs3-reuse-cid=<cid>` with an **empty** body. The same source rules apply. Success returns `200` with the quoted CID in `ETag`, `x-amz-meta-ipfs-cid`, `x-amz-meta-ipfs-url` (`ipfs://<cid>`), and `x-amz-version-id` when versioning applies. Standard destination tags, user metadata and `Content-Type` on this request describe the new object; source metadata is not copied. A missing or unauthorized source returns the same `404 NoSuchKey`. Upload normally without the selector on a miss. A denied destination write returns `403`.

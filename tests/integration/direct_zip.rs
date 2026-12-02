@@ -31,7 +31,7 @@ fn envelope(manifest: &[u8], zip: &[u8]) -> Vec<u8> {
     body
 }
 
-async fn mock_local_file(kubo: &wiremock::MockServer, cid: &str, size: usize) {
+pub(super) async fn mock_local_file(kubo: &wiremock::MockServer, cid: &str, size: usize) {
     wiremock::Mock::given(wiremock::matchers::path("/api/v0/files/stat"))
         .and(wiremock::matchers::query_param("arg", format!("/ipfs/{cid}")))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
@@ -282,6 +282,18 @@ existing_tags = {{ hidden = 'yes' }}
     )
     .await;
     assert_eq!(successful_json(response).await["missing"], json!(["leak"]));
+    let rebuild = crate::support::sigv4::send_sigv4(
+        http::Method::POST,
+        &target.endpoint,
+        &target.bucket,
+        "download.zip",
+        &[("ipfs3-zip-rebuild", "")],
+        manifest.clone(),
+        HeaderMap::new(),
+        "test",
+    )
+    .await;
+    assert_eq!(rebuild.status(), StatusCode::NOT_FOUND);
     let denied_reuse = put(
         "archive.zip",
         &[

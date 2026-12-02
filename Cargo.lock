@@ -1841,6 +1841,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cid",
+ "flate2",
  "futures-io",
  "futures-util",
  "glob",

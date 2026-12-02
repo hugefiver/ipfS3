@@ -1,6 +1,8 @@
 use http::Uri;
 use s3s::S3Result;
 
+pub(crate) const ZIP_REBUILD: &str = "ipfs3-zip-rebuild";
+
 fn decode_component(raw: &str) -> S3Result<String> {
     percent_encoding::percent_decode_str(&raw.replace('+', " "))
         .decode_utf8()

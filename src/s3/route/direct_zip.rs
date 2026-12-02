@@ -24,18 +24,17 @@ use crate::{
 };
 
 mod manifest;
+mod rebuild;
 use manifest::{File, Manifest};
 
 pub(super) fn matches(uri: &Uri) -> bool {
-    query::query_key_is_present(uri, "ipfs3-zip-direct")
+    query::query_key_is_present(uri, query::ZIP_REBUILD)
+        || query::query_key_is_present(uri, "ipfs3-zip-direct")
         || query::query_key_is_present(uri, "ipfs3-reuse-cid")
 }
 
 fn invalid() -> s3s::S3Error {
-    s3s::s3_error!(
-        InvalidRequest,
-        "invalid or conflicting direct upload controls"
-    )
+    s3s::s3_error!(InvalidRequest, "invalid or conflicting direct ZIP controls")
 }
 
 fn json(value: &impl serde::Serialize) -> S3Result<S3Response<Body>> {
@@ -49,7 +48,8 @@ fn json(value: &impl serde::Serialize) -> S3Result<S3Response<Body>> {
 }
 
 pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3Response<Body>> {
-    if req.method != Method::PUT {
+    let rebuild = query::query_key_is_present(&req.uri, query::ZIP_REBUILD);
+    if req.method != if rebuild { Method::POST } else { Method::PUT } {
         return Err(s3s::s3_error!(MethodNotAllowed));
     }
     // s3s sets the credential region only for SigV4. SigV2 does not sign custom selectors.
@@ -75,7 +75,7 @@ pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3R
     {
         return Err(s3s::s3_error!(
             InvalidRequest,
-            "direct uploads do not support AWS chunked signing or trailers"
+            "direct ZIP requests do not support AWS chunked signing or trailers"
         ));
     }
     let user = object::principal_id(state, &req)?;
@@ -88,6 +88,9 @@ pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3R
             || h.as_str().starts_with("x-amz-copy-source")
     }) {
         return Err(invalid());
+    }
+    if rebuild {
+        return rebuild::call(state, req, &bucket, &user).await;
     }
     let (mut mode, mut prefix, mut reuse_cid) = (None, None, None);
     let mut seen = BTreeSet::new();

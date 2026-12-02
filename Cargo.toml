@@ -40,6 +40,7 @@ uuid = { version = "1", features = ["v4"] }
 bytes = "1"
 futures-util = "0.3"
 async_zip = { version = "0.0.18", features = ["tokio", "deflate"] }
+flate2 = "1"
 tokio-util = { version = "0.7", features = ["io", "compat", "rt"] }
 futures-io = "0.3"
 http-body-util = "0.1"

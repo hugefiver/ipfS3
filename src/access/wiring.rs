@@ -108,7 +108,11 @@ pub(crate) fn bind_custom<T>(state: &AppState, req: &mut S3Request<T>) -> S3Resu
     let principal = session_principal(&state.credentials, credentials, &req.headers, &req.uri)?;
     if let Some((limiter, peer)) = request_limiter(&req.extensions) {
         let user = verified_user(principal.as_ref(), credentials);
-        limiter.admit(user, peer, false)?;
+        let zip_download = req.method == http::Method::POST
+            && crate::s3::query::query_key_is_present(&req.uri, crate::s3::query::ZIP_REBUILD);
+        if let Some(budget) = limiter.admit(user, peer, zip_download)? {
+            req.extensions.insert(budget);
+        }
     }
     if let Some(principal) = principal {
         req.extensions.insert(principal);
