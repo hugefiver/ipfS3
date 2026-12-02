@@ -97,10 +97,14 @@ async fn expire_references(
 ) {
     const PAGE: u32 = 128;
     loop {
+        let expire = async {
+            let _writer = store.repo_writer().await;
+            resources::expire(store.db(), Utc::now(), PAGE).await
+        };
         let result = tokio::select! {
             biased;
             _ = stop.cancelled() => return,
-            result = resources::expire(store.db(), Utc::now(), PAGE) => result,
+            result = expire => result,
         };
         match result {
             Ok(count) if count > 0 => {

@@ -1,7 +1,9 @@
 pub mod bucket;
 pub mod cors_config;
 pub mod database_clock;
+pub(crate) mod directory_roots;
 pub mod entities;
+pub mod hot_unpin;
 pub mod import;
 pub mod initialization;
 pub mod lifecycle_action;
@@ -55,6 +57,7 @@ pub async fn connect_database(database_url: &str) -> Result<DatabaseConnection, 
 #[derive(Clone)]
 pub struct Store {
     db: DatabaseConnection,
+    participant: Option<std::sync::Arc<crate::maintenance::Participant>>,
     pub(crate) cors_absence: std::sync::Arc<crate::cors::absence::AbsenceCache>,
 }
 
@@ -62,8 +65,33 @@ impl Store {
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
             db,
+            participant: None,
             cors_absence: Default::default(),
         }
+    }
+
+    pub async fn join_repo(
+        &mut self,
+    ) -> crate::error::AppResult<std::sync::Arc<crate::maintenance::Participant>> {
+        let participant = crate::maintenance::Participant::join(self.db.clone()).await?;
+        self.participant = Some(participant.clone());
+        Ok(participant)
+    }
+
+    pub async fn repo_writer(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        match &self.participant {
+            Some(p) => Some(p.writer().await),
+            None => None,
+        }
+    }
+
+    pub(crate) fn try_repo_writer(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, tokio::sync::TryLockError> {
+        self.participant
+            .as_ref()
+            .map(|p| p.try_writer())
+            .transpose()
     }
 
     pub(crate) async fn open(db: DatabaseConnection) -> Result<Self, sea_orm::DbErr> {

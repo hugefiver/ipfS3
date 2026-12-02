@@ -140,9 +140,11 @@ async fn process_one<V: ResidencyVerifier>(
     cancellation: &CancellationToken,
     settings: &WorkerSettings,
 ) -> AppResult<ProcessOutcome> {
-    if cancellation.is_cancelled() {
-        return Ok(ProcessOutcome::Cancelled);
-    }
+    let _writer = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Ok(ProcessOutcome::Cancelled),
+        writer = store.repo_writer() => writer,
+    };
     let Some(claim) =
         claim_residency_backfill(store.db(), &settings.worker_id, settings.claim_lease).await?
     else {

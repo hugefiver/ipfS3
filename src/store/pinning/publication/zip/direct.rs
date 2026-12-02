@@ -254,13 +254,8 @@ async fn write(
     }
     resources::attach_many(tx, &leases, state.pinning.provider_limits(), now).await?;
     if state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Async {
-        for cid in files
-            .iter()
-            .map(|f| f.cid.as_str())
-            .collect::<BTreeSet<_>>()
-        {
-            crate::store::primary_pins::enqueue(tx, cid).await?;
-        }
+        let roots: Vec<_> = files.iter().map(|file| file.cid.as_str()).collect();
+        crate::store::primary_pins::enqueue(tx, &roots).await?;
     }
     if dest.zip_prefix.is_some() {
         let keys: Vec<_> = keys.into_iter().collect();

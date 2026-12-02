@@ -23,6 +23,7 @@ pub(super) async fn run(
     let db = store.db();
     loop {
         let work = async {
+            let _writer = store.repo_writer().await;
             let claims = primary_pins::claim(db, limit as i64, Utc::now().timestamp()).await?;
             let full_page = claims.len() == limit;
             stream::iter(claims)

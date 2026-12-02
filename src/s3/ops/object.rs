@@ -1714,7 +1714,7 @@ pub async fn copy_object(
 
 use crate::store::object::ListingObject;
 
-mod directory_cid;
+pub(crate) mod directory_cid;
 
 struct ListingRequest<'a> {
     bucket: &'a str,
@@ -2003,7 +2003,12 @@ pub async fn list_objects_v2(
     if let Some(files) = manifest {
         response.headers.insert(
             "x-ipfs3-directory-cid",
-            directory_cid::build_header(&state.kubo, &files).await?,
+            http::HeaderValue::from_str(
+                &directory_cid::build_cid(&state.kubo, &files)
+                    .await?
+                    .to_string(),
+            )
+            .expect("CID is an ASCII header value"),
         );
     }
     Ok(response)

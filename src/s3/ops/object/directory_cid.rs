@@ -173,11 +173,37 @@ async fn authorize_files(
     Ok(())
 }
 
-pub(super) async fn build_header(
+pub(crate) fn authorize_retention(scope: &Scope<'_>, prefix: &str) -> S3Result<()> {
+    access::authorize_scope(scope, Action::ManageDirectoryRoot, Resource::Prefix(prefix))?;
+    access::authorize_scope(scope, Action::ListObjectsV2, Resource::Prefix(prefix))
+}
+
+pub(crate) async fn retention_manifest(
+    state: &AppState,
+    req: &S3Request<s3s::Body>,
+    bucket: &str,
+    prefix: &str,
+) -> S3Result<Vec<DirectoryFile>> {
+    let txn = crate::s3::ops::storage_class::begin_read_snapshot(state.store.db()).await?;
+    let (scope, _) = access::existing_bucket_scope(state, &txn, req, bucket).await?;
+    authorize_retention(&scope, prefix)?;
+    let request = ListingRequest {
+        bucket,
+        prefix,
+        delimiter: None,
+        cursor: None,
+        max_keys: 1,
+    };
+    let (_, files, _) = snapshot(&txn, request, &scope).await?;
+    txn.commit().await.map_err(AppError::from)?;
+    Ok(files)
+}
+
+pub(crate) async fn build_cid(
     kubo: &crate::kubo::KuboClient,
     files: &[DirectoryFile],
-) -> S3Result<http::HeaderValue> {
-    let root = build_unpinned_directory(kubo, files)
+) -> S3Result<cid::Cid> {
+    build_unpinned_directory(kubo, files)
         .await
         .map_err(|err| match err {
             DirectoryBuildError::PathConflict
@@ -189,6 +215,5 @@ pub(super) async fn build_header(
             ),
             DirectoryBuildError::Kubo(err) => err.into(),
             _ => s3s::s3_error!(ServiceUnavailable, "directory build did not complete"),
-        })?;
-    Ok(http::HeaderValue::from_str(&root.to_string()).expect("CID is an ASCII header value"))
+        })
 }

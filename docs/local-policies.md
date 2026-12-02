@@ -73,6 +73,7 @@ All conditions on a rule must match. Tag condition tables must contain at least 
 ## Operations spanning multiple resources
 
 - Copy checks `GetObject` on the source and `CopyObject` on the destination. Only replacement tags explicitly supplied with `REPLACE` count as `CopyObject` request tags; tags inherited from the source do not.
+- [Saving or releasing a directory root](directory-cid.md#save-or-release-a-directory-root) requires `ManageDirectoryRoot` and `ListObjectsV2` on the entire prefix. Saving also requires `GetObject` on each current object with its existing tags.
 - Multi-object delete evaluates `DeleteObject` independently for each key and version. An authorized mutation can supersede a pending import that owns the same destination. This finishes that import as a whole; it does not delete published objects at its other destinations.
 - Multipart completion uses the tags captured at upload creation. A completion request cannot supply a replacement tag set.
 - Import and ZIP decompression check the archive or destination key and any extraction prefix the operation writes. Status actions `GetImportStatus` and `GetDecompressZipStatus` also cover the extraction prefix when their response exposes that subtree.

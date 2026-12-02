@@ -127,6 +127,12 @@ pub(super) async fn run(
         if ready.is_empty() || stop.is_cancelled() {
             continue;
         }
+        // Acquire before issuing leases and keep the batch admitted through settlement.
+        let writer = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            writer = store.repo_writer() => writer.map(Arc::new),
+        };
         let offer = Offer::take(&mut lanes, &ready, free, &mut cursor);
         let now = Utc::now();
         let BatchClaims {
@@ -176,7 +182,11 @@ pub(super) async fn run(
                 claim,
                 lane.metrics.clone(),
             );
-            tasks.spawn(async move { (i, request.await) });
+            let writer = writer.clone();
+            tasks.spawn(async move {
+                let _writer = writer;
+                (i, request.await)
+            });
             lane.eligible_at = Instant::now() + lane.interval;
         }
         let mut used_rows = vec![false; offer.rows.len()];

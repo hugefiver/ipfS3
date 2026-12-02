@@ -73,10 +73,17 @@ pub fn start_worker(store: Store, kubo: KuboClient, parent: CancellationToken) -
                 }
             }
             for id in pending.by_ref().take(MAX_IN_FLIGHT - roots.len()) {
-                let db = store.db().clone();
+                let store = store.clone();
                 let kubo = kubo.clone();
                 let cancel = worker_cancel.clone();
-                roots.spawn(async move { recover_one(&db, &kubo, &cancel, id).await });
+                roots.spawn(async move {
+                    let _writer = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return false,
+                        writer = store.repo_writer() => writer,
+                    };
+                    recover_one(store.db(), &kubo, &cancel, id).await
+                });
             }
         }
         // Let builders retain known candidates under their original claims.

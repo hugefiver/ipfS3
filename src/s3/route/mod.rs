@@ -1,5 +1,6 @@
 pub mod decompress_zip;
 mod direct_zip;
+mod directory_root;
 pub mod gateway;
 pub mod import_object;
 

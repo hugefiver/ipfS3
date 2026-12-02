@@ -149,7 +149,12 @@ fn gateway_app_with_root_default(
         builder.build()
     };
 
-    let app = Router::new().fallback_service(HandleError::new(s3_service, handle_s3_error));
+    let app = Router::new()
+        .fallback_service(HandleError::new(s3_service, handle_s3_error))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ipfs_s3_gateway::maintenance::admit_http,
+        ));
     let app = if let Some(limiter) = RateLimiter::new(rate_limits) {
         app.layer(Extension(Arc::new(limiter)))
     } else {
@@ -185,7 +190,8 @@ async fn run_gateway() -> anyhow::Result<()> {
     let lifecycle_config = cfg.lifecycle.validate()?;
     tracing::info!(bind = %cfg.server.bind, "starting ipfs-s3-gateway");
 
-    let state = AppState::new(&cfg).await?;
+    cfg.repo_maintenance.validate()?;
+    let mut state = AppState::new(&cfg).await?;
     tracing::info!(
         build_version = env!("CARGO_PKG_VERSION"),
         pinning_providers = cfg.pinning.providers.len(),
@@ -207,6 +213,13 @@ async fn run_gateway() -> anyhow::Result<()> {
         None
     };
     let metrics = exporter.as_ref().map(|(_, metrics)| Arc::clone(metrics));
+    let signal = shutdown::ShutdownSignal::install()?;
+    let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
+    let participant = Arc::get_mut(&mut state)
+        .expect("unshared gateway state")
+        .store
+        .join_repo()
+        .await?;
     let app = gateway_app_with_root_default(
         state.clone(),
         imports.clone(),
@@ -216,10 +229,15 @@ async fn run_gateway() -> anyhow::Result<()> {
         cfg.rate_limits,
     );
 
-    let signal = shutdown::ShutdownSignal::install()?;
-    let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
     tracing::info!("listening on {}", cfg.server.bind);
     let shutdown = tokio_util::sync::CancellationToken::new();
+    let maintenance = ipfs_s3_gateway::maintenance::start(
+        participant.clone(),
+        state.store.db().clone(),
+        state.kubo.clone(),
+        cfg.repo_maintenance,
+        shutdown.child_token(),
+    );
     let pinning_worker =
         state
             .pinning
@@ -268,6 +286,9 @@ async fn run_gateway() -> anyhow::Result<()> {
             residency_backfill_worker.shutdown(shutdown::WORKER_GRACE),
             zip_root_worker.shutdown(shutdown::WORKER_GRACE)
         );
+        if let Err(error) = maintenance.await {
+            tracing::error!(%error, "repository maintenance worker stopped unexpectedly");
+        }
     };
     let result = shutdown::drain(
         servers,
@@ -287,6 +308,7 @@ async fn run_gateway() -> anyhow::Result<()> {
         std::process::exit(1);
     }
     result?;
+    participant.leave().await?;
 
     Ok(())
 }

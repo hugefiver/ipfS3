@@ -2,6 +2,8 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement};
 
 mod baseline;
 mod history;
+mod hot_events;
+mod hot_reprotect;
 mod remove_legacy;
 
 #[cfg(any(test, feature = "historical-fixtures"))]
@@ -15,7 +17,8 @@ pub use fixtures::*;
 const FILE_PIN_VERSION: &str = "m20261120_000001_file_pins";
 const BUCKET_ACL_VERSION: &str = "m20261121_000001_bucket_acl";
 const BUCKET_QUOTA_VERSION: &str = "m20261122_000001_bucket_quota";
-pub const VERSION: &str = "m20261202_000001_primary_pins";
+const PRIMARY_PIN_VERSION: &str = "m20261202_000001_primary_pins";
+pub const VERSION: &str = "m20261203_000001_repo_maintenance";
 pub(super) const CREATE_LEDGER: &str = "CREATE TABLE IF NOT EXISTS seaql_migrations (version VARCHAR NOT NULL PRIMARY KEY, applied_at BIGINT NOT NULL)";
 
 async fn index_file_pins<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
@@ -60,6 +63,14 @@ async fn install_primary_pins<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
              WHERE state IN ('pending','claimed')",
     )
     .await?;
+    install_hot_storage(db).await
+}
+
+async fn install_hot_storage<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
+    db.execute_unprepared(include_str!("hot_storage.sql"))
+        .await?;
+    hot_events::install(db).await?;
+    hot_reprotect::install(db).await?;
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
         "INSERT INTO seaql_migrations(version,applied_at) VALUES ($1,$2)",
@@ -91,6 +102,7 @@ pub(super) async fn upgrade<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
     let version = versions.last().map(String::as_str);
     match version {
         Some(VERSION) => return Ok(()),
+        Some(PRIMARY_PIN_VERSION) => return install_hot_storage(db).await,
         Some(BUCKET_QUOTA_VERSION) => return install_primary_pins(db).await,
         Some(FILE_PIN_VERSION | BUCKET_ACL_VERSION) => {}
         _ if history::supported(&versions) => {

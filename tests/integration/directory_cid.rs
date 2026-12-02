@@ -6,6 +6,9 @@ use wiremock::{
     matchers::{path, query_param},
 };
 
+#[path = "directory_cid/root.rs"]
+mod root;
+
 const LEAF: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 const ROOT: &str = "bafybeib4r26s6xrk5uqyy6k5lkwxmrsfecmfxluvlz44b2qnt3rottiw3u";
 const FLAG: (&str, &str) = ("ipfs3-directory-cid", "true");

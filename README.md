@@ -15,7 +15,7 @@ An S3-compatible object storage gateway backed by IPFS (Kubo). Upload and manage
 - **Access control & limits** — Bucket ACLs (`private`, `authenticated-read`, `public-read`, `public-read-write`), local user/bucket/anonymous policies, offline temporary session credentials, bucket storage quotas, and per-caller rate limits.
 - **IPFS gateway redirects** — Optionally answer `GetObject` with `307 Temporary Redirect` to an IPFS HTTP gateway, matched by bucket, prefix, filename glob, user, or anonymous caller. Clients can override with `X-IPFS3-Download-Gateway: prefer | require | proxy`.
 - **Remote pinning** — Async backup pinning to Pinata, Filebase, remote Kubo RPC, or IPFS Cluster with per-policy or per-tag TTLs (`ipfs-s3:pin`, `ipfs-s3:duration`, `ipfs-s3:retain-until`).
-- **[Asynchronous primary pins](docs/async-primary-pins.md)** — Opt-in PUT and multipart uploads finish on the Kubo CID and metadata commit. Only the final root is queued; plaintext multipart completion links the parts without re-uploading their bytes. Keep primary Kubo GC disabled in this mode.
+- **[Asynchronous primary pins](docs/async-primary-pins.md)** — Opt-in PUT and multipart uploads finish on the Kubo CID and metadata commit. Only the final root is queued; plaintext multipart completion links the parts without re-uploading their bytes. Keep periodic daemon GC disabled; use [coordinated repository maintenance](docs/repository-maintenance.md) for online reclamation.
 - **Lifecycle & tiering** — Expiration, incomplete multipart cleanup, and `STANDARD` → `STANDARD_IA` transitions to an optional cold Kubo node.
 - **Imports, ZIP extraction & directory CIDs** — Async CID or allowlisted HTTPS imports, server-side ZIP extraction with optional UnixFS directory roots, and on-demand UnixFS directory CIDs from `ListObjectsV2`.
 - **[Direct ZIP and CID reuse](docs/direct-zip.md)** — Stream a ZIP directly to its output files without storing or pinning the archive. A signed manifest preflight lets clients upload only missing files and reuse readable, hot content from the same bucket.
@@ -84,9 +84,9 @@ CLI helpers: `--config-explain` prints the effective non-secret config; `--ready
 
 - **ETag = CID** — `ETag` is the IPFS CID rather than MD5. Clients that strictly check MD5 ETags may need that check disabled (see [client compatibility](docs/client-compatibility.md)).
 - **Metadata in DB, bytes in Kubo** — Strong S3 consistency comes from SQLite/PostgreSQL transactions while Kubo stores content-addressed blocks.
-- **S3 delete keeps Kubo pins** — Because multiple keys or versions can share a CID, deleting an S3 object does not unpin it from the primary Kubo node yet (planned in [`ROADMAP.md`](ROADMAP.md)).
+- **Primary retention** — Deleting an object keeps its pin by default. Buckets on a dedicated repository can opt into [batch unpin and coordinated idle GC](docs/repository-maintenance.md). References in other buckets and versions still protect shared CIDs.
 - **Fixed master key** — Keep `IPFS_S3_MASTER_KEY` unchanged for the lifetime of any encrypted objects; key rotation is not implemented.
-- **Multipart completion** — Parts are concatenated and re-added as one UnixFS file on completion so the final object gets a single root CID.
+- **Multipart completion** — Synchronous plaintext uploads use the same root CID as adding the whole file. [Async plaintext uploads](docs/async-primary-pins.md) can link part CIDs without reading the data again. Encrypted completion authenticates and re-encrypts the selected parts.
 
 ## Benchmarks
 

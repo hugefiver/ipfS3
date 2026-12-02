@@ -106,7 +106,7 @@ pub(crate) fn start_worker(
             tokio::select! {
                 biased;
                 _ = task_shutdown.cancelled() => (),
-                _ = clean_terminal_jobs(state.store.db(), retention) => (),
+                _ = clean_terminal_jobs(&state.store, retention) => (),
             }
         };
         tokio::join!(biased; cleanup, run_worker(coordinator, state.clone(), task_shutdown.clone()));
@@ -147,6 +147,14 @@ async fn run_worker(
             _ = poll.tick(), if imports_enabled => {
                 let available = config.worker_concurrency
                     .saturating_sub(jobs_in_flight.len() + v2_in_flight.len());
+                if available == 0 {
+                    continue;
+                }
+                let writer = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    writer = state.store.repo_writer() => writer.map(Arc::new),
+                };
                 // Share all slots, alternating successful claims. An empty
                 // queue lends its slot rather than reserving unused capacity;
                 // at W=1 the peer gets first refusal on the next released slot.
@@ -160,7 +168,9 @@ async fn run_worker(
                                         let coordinator = coordinator.clone();
                                         let state = state.clone();
                                         let shutdown = shutdown.clone();
+                                        let writer = writer.clone();
                                         v2_in_flight.spawn(async move {
+                                            let _writer = writer;
                                             v2_worker::execute_with_heartbeat(coordinator, state, claim, shutdown, v2_lease).await;
                                         });
                                         claimed_slot = true;
@@ -177,7 +187,9 @@ async fn run_worker(
                                         let coordinator = coordinator.clone();
                                         let state = state.clone();
                                         let shutdown = shutdown.clone();
+                                        let writer = writer.clone();
                                         jobs_in_flight.spawn(async move {
+                                            let _writer = writer;
                                             execute_claimed_job(coordinator, state, claimed_job, shutdown).await;
                                         });
                                         claimed_slot = true;
@@ -608,15 +620,16 @@ fn lease_delta(lease_duration_secs: u64) -> TimeDelta {
     TimeDelta::seconds(lease_duration_secs.min(i64::MAX as u64) as i64)
 }
 
-async fn clean_terminal_jobs(db: &DatabaseConnection, retention_secs: u64) {
+async fn clean_terminal_jobs(store: &crate::store::Store, retention_secs: u64) {
     let interval = Duration::from_secs(retention_secs.max(1)).min(MAX_RETENTION_CLEANUP_INTERVAL);
     loop {
+        let writer = store.repo_writer().await;
         let cutoff = Utc::now()
             .checked_sub_signed(retention_delta(retention_secs))
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
         match tokio::time::timeout(
             RETENTION_CLEANUP_TIMEOUT,
-            jobs::delete_terminal_before(db, cutoff),
+            jobs::delete_terminal_before(store.db(), cutoff),
         )
         .await
         {
@@ -627,6 +640,7 @@ async fn clean_terminal_jobs(db: &DatabaseConnection, retention_secs: u64) {
             Ok(Err(error)) => tracing::error!(%error, "failed to clean up terminal import jobs"),
             Err(_) => tracing::warn!("terminal import job cleanup timed out"),
         }
+        drop(writer);
         tokio::time::sleep(interval).await;
     }
 }

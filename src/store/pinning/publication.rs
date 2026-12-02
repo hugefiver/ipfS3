@@ -1611,7 +1611,7 @@ async fn publication_attempt(
             )
             .await?;
             if let Some(root) = root {
-                crate::store::primary_pins::enqueue(txn, &root).await?;
+                crate::store::primary_pins::enqueue(txn, &[&root]).await?;
             }
             Ok(publication)
         })

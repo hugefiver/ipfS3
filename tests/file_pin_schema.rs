@@ -1,4 +1,6 @@
-use ipfs_s3_gateway::store::{initialization, run_migrations};
+use ipfs_s3_gateway::store::{
+    initialization, migrations::install_file_pin_fixture, run_migrations,
+};
 use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement};
 
 #[path = "support/baseline_postgres.rs"]
@@ -6,18 +8,20 @@ mod postgres;
 
 async fn upgrade(db: &DatabaseConnection) {
     let backend = db.get_database_backend();
-    db.execute_unprepared("CREATE TABLE seaql_migrations(version TEXT PRIMARY KEY,applied_at BIGINT NOT NULL);
+    install_file_pin_fixture(db).await.unwrap();
+    db.execute_unprepared("DELETE FROM seaql_migrations; DROP TABLE pin_refs; DROP TABLE pin_resources;
+        DROP INDEX object_versions_pin_revision; ALTER TABLE object_versions DROP COLUMN pin_decision;
         INSERT INTO seaql_migrations VALUES ('m20261027_000001_schema_baseline',0),('m20261108_000001_current_pinning_config',0),('m20261109_000001_pin_cid_comparisons',0),('m20261110_000001_requeue_retained',0);
-        CREATE TABLE buckets(name TEXT PRIMARY KEY, owner TEXT);
-        INSERT INTO buckets VALUES ('legacy','owner');
-        CREATE TABLE objects(id TEXT PRIMARY KEY, size BIGINT NOT NULL);
-        INSERT INTO objects VALUES ('file',3);
-        CREATE TABLE object_versions(id TEXT PRIMARY KEY, bucket TEXT NOT NULL, kind TEXT NOT NULL, object_id TEXT);
-        INSERT INTO object_versions VALUES ('v1','legacy','object','file');
-        CREATE TABLE object_tags(object_id TEXT, key TEXT, value TEXT);
+        INSERT INTO buckets(name,owner) VALUES ('legacy','owner');
+        INSERT INTO objects(id,bucket,key,cid,size,etag) VALUES ('file','legacy','k','cid',3,'etag');
+        INSERT INTO object_versions(id,bucket,key,kind,object_id,sequence,is_latest,lifecycle_age_started_at,created_at,updated_at)
+          VALUES ('v1','legacy','k','object','file',1,TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
         INSERT INTO object_tags VALUES ('file','env','production');
-        CREATE TABLE import_job_requests(job_id TEXT PRIMARY KEY, metadata_json TEXT);
-        INSERT INTO import_job_requests VALUES ('import','original');
+        INSERT INTO import_jobs(id,bucket,key,source_type,request_fingerprint,state,phase,attempts,next_attempt_at,
+          providers_observed,pin_nodes_processed,pin_bytes_processed,downloaded_bytes,ipfs_add_bytes,entries_processed,
+          entries_succeeded,entries_failed,decompressed_bytes,created_at,updated_at)
+          VALUES ('import','legacy','k','cid','fp','queued','queued',0,CURRENT_TIMESTAMP,0,0,0,0,0,0,0,0,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+        INSERT INTO import_job_requests(job_id,source_value,metadata_json,tags_json) VALUES ('import','cid','original','[]');
         CREATE TABLE pin_management_revision(id TEXT);
         CREATE TABLE pin_jobs(id TEXT);
         INSERT INTO pin_jobs VALUES ('old-job');
@@ -107,13 +111,8 @@ async fn upgrade(db: &DatabaseConnection) {
 }
 
 async fn upgrade_file_pin_bucket_acl(db: &DatabaseConnection) {
-    run_migrations(db).await.unwrap();
-    db.execute_unprepared("DROP TABLE primary_pins;
-        ALTER TABLE buckets DROP COLUMN quota_bytes;
-        ALTER TABLE buckets DROP COLUMN used_bytes;
-        ALTER TABLE buckets DROP COLUMN canned_acl;
-        UPDATE seaql_migrations SET version='m20261120_000001_file_pins';
-        INSERT INTO buckets(name, owner) VALUES ('photos','alice');
+    install_file_pin_fixture(db).await.unwrap();
+    db.execute_unprepared("INSERT INTO buckets(name, owner) VALUES ('photos','alice');
         INSERT INTO multipart_uploads(upload_id,object_id,bucket,key) VALUES ('upload','pending','photos','video');
         INSERT INTO multipart_parts(upload_id,part_number,cid,size,etag) VALUES ('upload',1,'part-cid',5,'part-etag');
         INSERT INTO pin_resources(provider,cid,logical_size,status,handle) VALUES ('remote','pinned-cid',5,'accepted','handle');
@@ -142,10 +141,8 @@ async fn upgrade_file_pin_bucket_acl(db: &DatabaseConnection) {
 }
 
 async fn upgrade_bucket_quota(db: &DatabaseConnection) {
-    run_migrations(db).await.unwrap();
-    db.execute_unprepared("DROP TABLE primary_pins;
-        ALTER TABLE buckets DROP COLUMN quota_bytes;
-        ALTER TABLE buckets DROP COLUMN used_bytes;
+    install_file_pin_fixture(db).await.unwrap();
+    db.execute_unprepared("ALTER TABLE buckets ADD COLUMN canned_acl TEXT;
         UPDATE seaql_migrations SET version='m20261121_000001_bucket_acl';
         INSERT INTO buckets(name,canned_acl) VALUES ('files','public-read'),('empty',NULL);
         INSERT INTO objects(id,bucket,key,cid,size,etag,is_latest) VALUES
@@ -184,9 +181,23 @@ async fn upgrade_bucket_quota(db: &DatabaseConnection) {
         assert_eq!(row.try_get::<Option<i64>>("", "quota_bytes").unwrap(), None);
         assert_eq!(row.try_get::<i64>("", "used_bytes").unwrap(), used);
     }
-    db.execute_unprepared("DROP TABLE primary_pins;
-        UPDATE seaql_migrations SET version='m20261122_000001_bucket_quota' WHERE version=(SELECT MAX(version) FROM seaql_migrations);
-        UPDATE buckets SET quota_bytes=7000000000 WHERE name='files'").await.unwrap();
+}
+
+async fn upgrade_saved_quota(db: &DatabaseConnection, with_primary_pin: bool) {
+    install_file_pin_fixture(db).await.unwrap();
+    db.execute_unprepared(
+        "ALTER TABLE buckets ADD COLUMN canned_acl TEXT;
+        ALTER TABLE buckets ADD COLUMN used_bytes BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE buckets ADD COLUMN quota_bytes BIGINT;
+        UPDATE seaql_migrations SET version='m20261122_000001_bucket_quota';
+        INSERT INTO buckets(name,used_bytes,quota_bytes) VALUES ('files',5000000022,7000000000)",
+    )
+    .await
+    .unwrap();
+    if with_primary_pin {
+        db.execute_unprepared("CREATE TABLE primary_pins(cid TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 0, available_at BIGINT NOT NULL DEFAULT 0);
+            INSERT INTO primary_pins(cid) VALUES ('pending-root'); UPDATE seaql_migrations SET version='m20261202_000001_primary_pins'").await.unwrap();
+    }
     assert!(run_migrations(db).await.is_err());
     initialization::upgrade_existing(db).await.unwrap();
     let row = db.query_one(Statement::from_string(db.get_database_backend(),
@@ -197,19 +208,39 @@ async fn upgrade_bucket_quota(db: &DatabaseConnection) {
         7_000_000_000
     );
     assert_eq!(row.try_get::<i64>("", "used_bytes").unwrap(), 5_000_000_022);
-    assert_eq!(row.try_get::<i64>("", "jobs").unwrap(), 0);
+    assert_eq!(
+        row.try_get::<i64>("", "jobs").unwrap(),
+        i64::from(with_primary_pin)
+    );
+    let enabled = db
+        .query_one(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT COUNT(*) AS enabled FROM hot_unpin_buckets",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(enabled.try_get::<i64>("", "enabled").unwrap(), 0);
 }
 
 #[tokio::test]
 async fn sqlite_upgrade_backfills_bucket_usage_for_addressable_versions() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     upgrade_bucket_quota(&db).await;
+    for with_primary_pin in [false, true] {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        upgrade_saved_quota(&db, with_primary_pin).await;
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_upgrade_backfills_bucket_usage_for_addressable_versions() {
     postgres::with_schema(|db| async move { upgrade_bucket_quota(&db).await }).await;
+    for with_primary_pin in [false, true] {
+        postgres::with_schema(|db| async move { upgrade_saved_quota(&db, with_primary_pin).await })
+            .await;
+    }
 }
 
 #[tokio::test]

@@ -26,6 +26,10 @@
 - An optional Prometheus listener exposes S3 request and background pin timing and outcome metrics.
 - An uncontended ordinary `PUT` that finishes before lease renewal uses two explicit write transactions: admission before upload and publication after the primary Kubo add. Publication releases the lease in the same transaction. Each gateway's PostgreSQL pool allows up to 16 connections.
 - Primary pinning is synchronous by default. In [async mode](docs/async-primary-pins.md), publication queues only the final root CID. Plaintext multipart completion links the selected part CIDs as a UnixFS file without transferring the part bodies again.
+- [Manifest ZIP downloads](docs/direct-zip.md) stream a new archive of authorized current hot files without storing or pinning the archive.
+- [Explicit directory retention](docs/directory-cid.md) supports a replaceable latest root and independently retained versions. Ordinary directory-CID queries still create no pin.
+- [Primary repository maintenance](docs/repository-maintenance.md) captures release events for opted-in buckets, batches unpins across eligible CIDs, and runs repository GC in coordinated idle windows under storage pressure. Open multipart uploads and unprotected published data block GC.
+- GET/HEAD load version, metadata, residency and any required tags in one SQL snapshot. No-Origin requests can reuse a short-lived negative CORS lookup. Plaintext GET streams directly into length and EOF validation. Ordinary synchronous multipart combines add and pin in one Kubo RPC, keeping the whole-file ETag and authenticated encryption contracts.
 
 ## Planned
 
@@ -33,9 +37,8 @@
 
 - S3 Select and tag-based search. Search can be eventually consistent and is separate from authorization.
 - Static website hosting via IPFS Gateway and DNSLink.
-- Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source. Optional archive reconstruction from a manifest remains planned.
+- Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source.
 
-### Storage and lifecycle
+### Performance
 
-- Per-bucket primary Kubo GC/unpin policies to unpin CIDs from the primary Kubo node once their lifecycle has ended and no active database references remain.
-- Versioned UnixFS directory root (`rootfs`) pin options allowing clients to choose between retaining only the latest version or keeping multiple versions, defaulting to latest-only (regenerating a root CID for the same directory updates the existing database record in place and unpins the previous root).
+- Continue reducing the [small-object PUT latency gap](README.md#benchmarks). Synchronous multi-part completion still reads the selected parts to preserve its whole-file CID; encrypted completion must authenticate part data and produce fresh ciphertext.

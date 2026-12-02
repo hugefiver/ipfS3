@@ -270,6 +270,11 @@ async fn scan_one_page(
     config: &ValidatedLifecycleConfig,
     cancellation: &CancellationToken,
 ) -> bool {
+    let _writer = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return false,
+        writer = store.repo_writer() => writer,
+    };
     let claim = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return false,
@@ -350,6 +355,11 @@ async fn claim_and_start_actions(
     if available == 0 {
         return true;
     }
+    let writer = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return false,
+        writer = store.repo_writer() => writer.map(Arc::new),
+    };
     let limit = u64::try_from(available).expect("validated lifecycle worker concurrency fits u64");
     let claims = tokio::select! {
         biased;
@@ -381,7 +391,9 @@ async fn claim_and_start_actions(
         let config = config.clone();
         let tiers = tiers.cloned();
         let action_cancellation = cancellation.child_token();
+        let writer = writer.clone();
         actions.spawn(async move {
+            let _writer = writer;
             pause_before_action_execution_for_test().await;
             if execute_claimed_action(
                 store.db(),

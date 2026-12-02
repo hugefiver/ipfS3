@@ -210,7 +210,9 @@ pub(crate) async fn bounded_control_json<T: DeserializeOwned>(
     bounded_response_json(response).await
 }
 
-async fn bounded_response_json<T: DeserializeOwned>(response: reqwest::Response) -> AppResult<T> {
+pub(super) async fn bounded_response_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> AppResult<T> {
     if response.headers().contains_key("x-stream-error") {
         return Err(AppError::kubo_rpc_detail(
             "Kubo local verification stream reported failure",

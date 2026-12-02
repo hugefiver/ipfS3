@@ -60,6 +60,9 @@ pub struct Config {
     pub imports: ImportConfig,
 
     #[serde(default)]
+    pub repo_maintenance: crate::maintenance::MaintenanceConfig,
+
+    #[serde(default)]
     pub lifecycle: LifecycleWorkerConfig,
 
     #[serde(default)]
@@ -505,6 +508,7 @@ impl Config {
             pinning_identity: PinningIdentityConfig::default(),
             pinning_rpc: crate::pinning::ipfs_rpc::RpcProviderRegistry::default(),
             imports: ImportConfig::default(),
+            repo_maintenance: Default::default(),
             lifecycle: default_lifecycle_config(),
             decompress_zip: DecompressZipConfig::default(),
             download_redirect: None,

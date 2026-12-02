@@ -6,9 +6,7 @@ async fn async_primary_queue_deduplicates_claims_and_fences_late_pin_results() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     crate::store::run_migrations(&db).await.unwrap();
     let tx = db.begin().await.unwrap();
-    enqueue(&tx, "a").await.unwrap();
-    enqueue(&tx, "a").await.unwrap();
-    enqueue(&tx, "b").await.unwrap();
+    enqueue(&tx, &["a", "a", "b"]).await.unwrap();
     tx.commit().await.unwrap();
     let mut now = 100;
     let first = claim(&db, 1, now).await.unwrap().pop().unwrap();
@@ -33,8 +31,7 @@ async fn async_primary_queue_deduplicates_claims_and_fences_late_pin_results() {
     assert_eq!(exhausted.state, "failed");
     assert!(claim(&db, 1, now).await.unwrap().is_empty());
     let tx = db.begin().await.unwrap();
-    enqueue(&tx, "a").await.unwrap();
-    enqueue(&tx, "b").await.unwrap();
+    enqueue(&tx, &["a", "b"]).await.unwrap();
     tx.commit().await.unwrap();
     let retried = claim(&db, 2, now).await.unwrap();
     assert_eq!(retried.len(), 1);
@@ -42,7 +39,7 @@ async fn async_primary_queue_deduplicates_claims_and_fences_late_pin_results() {
     assert!(retried[0].generation > next.generation);
     settle(&db, &retried[0], true, now).await.unwrap();
     let tx = db.begin().await.unwrap();
-    enqueue(&tx, "c").await.unwrap();
+    enqueue(&tx, &["c"]).await.unwrap();
     tx.rollback().await.unwrap();
     assert!(claim(&db, 2, now + LEASE_SECONDS).await.unwrap().is_empty());
 }

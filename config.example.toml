@@ -44,9 +44,15 @@ rpc_url = "http://127.0.0.1:5001"
 # rpc_url = "http://cold:5001"
 
 [storage]
-# Async requires GC disabled on the primary Kubo. See docs/async-primary-pins.md.
+# Keep periodic daemon GC disabled. See docs/async-primary-pins.md.
 primary_pin_mode = "sync"
 database_url = "sqlite:///data/ipfs-s3.db?mode=rwc"
+
+# Enable individual buckets in the shared DB; see docs/repository-maintenance.md.
+# [repo_maintenance]
+# poll_interval_secs = 30
+# gc_min_interval_secs = 3600
+# gc_pressure_percent = 90  # RepoSize / StorageMax on the primary daemon
 
 # Static credentials keep their existing access unless a user or bucket policy
 # applies. See docs/local-policies.md. For offline sessions, supply a shared

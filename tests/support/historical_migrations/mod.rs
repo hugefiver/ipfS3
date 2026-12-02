@@ -1,5 +1,18 @@
 //! Predecessor schema fixtures for shared storage migrations.
 use crate::store::migrations::bridge;
+
+/// The common deployed file-pin layout, before the ACL, quota and primary-pin upgrades.
+pub async fn install_file_pin_fixture(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::ConnectionTrait;
+    db.execute_unprepared(super::CREATE_LEDGER).await?;
+    super::baseline::install(db).await?;
+    super::index_file_pins(db).await?;
+    db.execute_unprepared("INSERT INTO seaql_migrations VALUES ('m20261120_000001_file_pins',0)")
+        .await?;
+    Ok(())
+}
 pub mod m20250701_000001_init;
 pub mod m20260707_000001_decompress_zip;
 pub mod m20260720_000001_sse_c_key_fingerprint;

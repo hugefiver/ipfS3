@@ -1,0 +1,37 @@
+CREATE TABLE hot_unpin_buckets (bucket TEXT PRIMARY KEY NOT NULL);
+CREATE TABLE hot_unpin_candidates (
+    bucket TEXT NOT NULL REFERENCES hot_unpin_buckets(bucket) ON DELETE CASCADE,
+    cid TEXT NOT NULL,
+    available_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY(bucket,cid)
+);
+CREATE INDEX hot_unpin_due ON hot_unpin_candidates(available_at,cid);
+CREATE INDEX hot_unpin_by_cid ON hot_unpin_candidates(cid);
+-- Dispatched operations outlive the bucket policy that authorized them.
+CREATE TABLE hot_unpin_receipts (cid TEXT PRIMARY KEY NOT NULL, attempts INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL CHECK (state IN ('dispatched','retry','restoring','failed')));
+CREATE TABLE directory_roots (
+    bucket TEXT NOT NULL REFERENCES buckets(name) ON DELETE CASCADE,
+    prefix TEXT NOT NULL, version TEXT NOT NULL, cid TEXT NOT NULL,
+    PRIMARY KEY(bucket,prefix,version)
+);
+CREATE INDEX directory_roots_cid ON directory_roots(cid);
+CREATE TABLE directory_root_updates (
+    bucket TEXT NOT NULL REFERENCES buckets(name) ON DELETE CASCADE,
+    prefix TEXT NOT NULL, token TEXT NOT NULL, PRIMARY KEY(bucket,prefix)
+);
+CREATE TABLE repo_maintenance (id INTEGER PRIMARY KEY, owner TEXT, last_gc BIGINT NOT NULL DEFAULT 0);
+INSERT INTO repo_maintenance(id) VALUES (1);
+CREATE TABLE repo_gateways (instance TEXT PRIMARY KEY NOT NULL, parked TEXT);
+
+CREATE INDEX hot_objects ON objects(cid);
+CREATE INDEX hot_object_versions ON object_versions(object_id);
+CREATE INDEX hot_pin_source ON pin_resources(source_cid);
+CREATE INDEX hot_parts ON multipart_parts(cid);
+CREATE INDEX hot_manifest ON zip_manifest_entries(cid);
+CREATE INDEX hot_v2_manifest ON zip_v2_manifest(cid);
+CREATE INDEX hot_v2_artifact ON zip_v2_executions(input_art_cid);
+CREATE INDEX hot_v2_import_source ON zip_v2_import_requests(source_descriptor);
+CREATE INDEX hot_mpu_archive ON zip_mpu_replays(prepared_archive_cid);
+CREATE INDEX hot_zip_root ON zip_root_references(tier,cid) WHERE logical_released_at IS NULL;
+CREATE INDEX hot_import_source ON import_job_requests(source_value);
+CREATE INDEX hot_transition_source ON lifecycle_transitions(source_tier,source_cid) WHERE settlement_kind IS NULL;

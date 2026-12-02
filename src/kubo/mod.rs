@@ -7,6 +7,7 @@ pub mod health;
 pub mod pin;
 pub mod routing;
 pub mod tier_copy;
+pub(crate) mod unpin_batch;
 pub mod verification;
 
 pub use client::KuboClient;

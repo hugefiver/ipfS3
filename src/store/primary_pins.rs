@@ -8,12 +8,28 @@ const MAX_ATTEMPTS: i32 = 8;
 // The Kubo control request has a five-minute deadline.
 const LEASE_SECONDS: i64 = 330;
 
-pub(crate) async fn enqueue(txn: &DatabaseTransaction, cid: &str) -> AppResult<()> {
+pub(crate) async fn enqueue(txn: &DatabaseTransaction, cids: &[&str]) -> AppResult<()> {
+    let backend = txn.get_database_backend();
+    let (source, value) = match cids {
+        [] => return Ok(()),
+        [cid] => ("VALUES ($1)", (*cid).to_owned()),
+        many => {
+            let source = if backend == DatabaseBackend::Postgres {
+                "SELECT DISTINCT value FROM jsonb_array_elements_text($1::text::jsonb) ORDER BY value"
+            } else {
+                "SELECT DISTINCT value FROM json_each($1) WHERE TRUE ORDER BY value"
+            };
+            (
+                source,
+                serde_json::to_string(many).expect("CID strings serialize"),
+            )
+        }
+    };
     txn.execute(Statement::from_sql_and_values(
-        txn.get_database_backend(),
-        "INSERT INTO primary_pins(cid) VALUES ($1) ON CONFLICT (cid) DO UPDATE
-         SET state='pending', attempts=0, available_at=0 WHERE primary_pins.state='failed'",
-        [cid.into()],
+        backend,
+        format!("INSERT INTO primary_pins(cid) {source} ON CONFLICT (cid) DO UPDATE
+         SET state='pending', attempts=0, available_at=0 WHERE primary_pins.state IN ('released','failed')"),
+        [value.into()],
     ))
     .await?;
     Ok(())

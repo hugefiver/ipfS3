@@ -1,6 +1,6 @@
 # Asynchronous primary pins
 
-By default, ordinary S3 PUT and multipart requests wait for the primary Kubo pin. A synchronous pin failure fails the request. To acknowledge the upload before pinning, disable periodic and manual garbage collection on the primary Kubo, then configure every gateway sharing that database and Kubo repository:
+By default, ordinary S3 PUT and multipart requests wait for the primary Kubo pin. A synchronous pin failure fails the request. To acknowledge the upload before pinning, keep the primary daemon's periodic GC disabled and configure every gateway sharing the database and repository:
 
 ```toml
 [storage]
@@ -16,7 +16,7 @@ primary_pin_mode = "async"
 - SSE-S3 and SSE-C retain their normal key checks and authenticated encryption. Encrypted Complete decrypts the selected parts and re-encrypts a single object stream; its CID identifies ciphertext.
 - Only the published final root is queued for recursive pinning. Matching CIDs share one job. Overwrite and abort do not unpin shared part CIDs. Copy, imports, legacy ZIP and remote backup policy keep their existing behavior.
 
-**Keep primary Kubo GC disabled while unpinned data is needed.** This includes open multipart uploads, publication in progress, and roots pending, claimed, retrying or failed. An empty queue alone does not establish that GC is safe. Switching back to `sync` does not pin parts left by earlier uploads: finish or abort those uploads and drain outstanding work before enabling GC.
+Keep `ipfs daemon --enable-gc=false` and do not run manual GC on a live repository. The optional [gateway maintenance scheduler](repository-maintenance.md) coordinates repository-wide GC across writers and skips open multipart uploads and unconfirmed roots, including failed jobs. Switching back to `sync` does not pin parts left by earlier uploads; finish or abort those uploads normally.
 
 ## Inspect and recover jobs
 
