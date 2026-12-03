@@ -463,22 +463,19 @@ function readZipResult(source, key, prefix, rootStatus) {
     });
   }
 
-  const archiveCid = readCid(text(root, 'ArchiveCid'));
-  if (!archiveCid) throw invalid;
-  const sourceKey = text(root, 'SourceKey');
-  const extractPrefix = text(root, 'Prefix');
-  if (sourceKey !== key || extractPrefix !== prefix) throw invalid;
+  const archiveCid = readCid(text(root, 'ArchiveETag'));
+  if (!archiveCid || text(root, 'ArchiveKey') !== key) throw invalid;
   size(root, 'ArchiveSize');
   const extractedCount = size(root, 'ExtractedCount');
   const failedCount = size(root, 'FailedCount');
   const entries = list('Entries', 'Entry', entry => {
     const entryKey = text(entry, 'Key');
-    const cid = readCid(text(entry, 'Cid'));
+    const cid = readCid(text(entry, 'ETag'));
     if (!entryKey.startsWith(prefix) || !cid) throw invalid;
     return { key: entryKey, cid, size: size(entry, 'Size') };
   });
   const failures = list('Failures', 'Failure', failure => ({
-    name: text(failure, 'Name'),
+    name: text(failure, 'EntryName'),
     code: text(failure, 'Code'),
     message: text(failure, 'Message'),
   }));
