@@ -57,13 +57,18 @@ S3Impl (impl S3 trait) ── holds Arc<AppState>
 ## Conventions
 
 - **Rust edition 2024, MSRV 1.92.**
-- **TDD:** write failing test first, then minimal implementation.
+- **Testing:** prefer test-first for deterministic behavior changes when it improves confidence. Otherwise use focused behavior checks; documentation-only edits do not require tests. Reuse relevant passing evidence instead of repeating verification as a ritual.
 - **Streaming:** never `.collect()` an entire request body. Use `wrap_stream` / `from_stream` patterns.
 - **Errors:** return `AppResult<T>` from store/kubo/crypto layers. Convert to `S3Error` at the S3 handler boundary via `Into`.
 - **Commits:** semantic style (`feat:`, `fix:`, `chore:`, `test:`, `docs:`).
 - **File boundaries:** one responsibility per file. If a file exceeds ~250 LOC, consider splitting.
 
 ## Testing
+
+- Extend the existing test that owns the behavior. Add a separate case only for an uncovered regression in a supported workflow, failure path, or public contract.
+- Verify each behavior at the lowest layer that can observe it. Use integration or end-to-end coverage for interactions that a unit test cannot exercise; avoid duplicating the same assertions at each layer.
+- Organize tests by behavior, not development stages or review rounds. Do not add a runner, fixture, production hook, or integration target just to repeat an existing check. Keep manual benchmarks separate from regression tests.
+- When behavior is removed, remove its dedicated tests and unused fixtures. Preserve coverage for supported migrations, protocol compatibility, authorization, and data integrity. Do not pin incidental wording or file contents.
 
 ### Unit tests
 
