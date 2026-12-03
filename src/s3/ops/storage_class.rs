@@ -182,7 +182,10 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
             .await?;
         for physical in rows {
             let location = (physical.tier.clone(), physical.cid.clone());
-            if physical_by_location.insert(location, physical).is_some() {
+            if physical_by_location
+                .insert(location, (physical, false))
+                .is_some()
+            {
                 return Err(corrupt("duplicate physical residency"));
             }
         }
@@ -225,10 +228,13 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
         {
             return Err(corrupt("invalid primary residency"));
         }
-        let physical = physical_by_location
-            .get(&(residency.primary_tier.clone(), residency.cid.clone()))
+        let (physical, validated) = physical_by_location
+            .get_mut(&(residency.primary_tier.clone(), residency.cid.clone()))
             .ok_or_else(|| corrupt("primary physical residency is missing"))?;
-        validate_physical(physical, tier)?;
+        if !*validated {
+            validate_physical(physical, tier)?;
+            *validated = true;
+        }
         classes.insert(object_id, storage_class);
     }
     Ok(classes)
@@ -417,14 +423,43 @@ mod tests {
     async fn same_cid_can_have_different_classes_by_immutable_object_id() {
         let db = setup().await;
         let cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-        let hot = insert_object(&db, "hot-object", "hot", cid, true).await;
+        let hot = insert_object(&db, "a-hot-object", "hot", cid, true).await;
         let cold = insert_object(&db, "cold-object", "cold", cid, true).await;
-        insert_residency(&db, "hot-object", "hot", "STANDARD", cid, "verified").await;
+        let mut shared = insert_object(&db, "cold-shared", "shared", cid, true).await;
+        insert_residency(&db, "a-hot-object", "hot", "STANDARD", cid, "verified").await;
         insert_residency(&db, "cold-object", "cold", "STANDARD_IA", cid, "verified").await;
+        db.execute_unprepared(&format!(
+            "INSERT INTO version_residencies \
+             (version_row_id, object_id, primary_tier, storage_class, cid, revision, \
+              created_at, updated_at) \
+             VALUES ('version-cold-shared', 'cold-shared', 'cold', 'STANDARD_IA', '{cid}', 1, \
+                     CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+        .await
+        .unwrap();
 
-        let classes = classes_for_objects(&db, &[&hot, &cold]).await.unwrap();
-        assert_eq!(classes["hot-object"], ResidencyStorageClass::Standard);
+        let classes = classes_for_objects(&db, &[&hot, &cold, &shared])
+            .await
+            .unwrap();
+        assert_eq!(classes["a-hot-object"], ResidencyStorageClass::Standard);
         assert_eq!(classes["cold-object"], ResidencyStorageClass::StandardIa);
+        assert_eq!(classes["cold-shared"], ResidencyStorageClass::StandardIa);
+
+        shared.cid = "different-cid".to_owned();
+        assert_internal(classes_for_objects(&db, &[&hot, &cold, &shared]).await);
+
+        db.execute_unprepared(&format!(
+            "UPDATE physical_residencies SET node_identity = 'replacement-node' \
+             WHERE tier = 'cold' AND cid = '{cid}'"
+        ))
+        .await
+        .unwrap();
+        assert!(matches!(
+            classes_for_objects(&db, &[&hot, &cold]).await,
+            Err(AppError::Tier(
+                crate::error::TierError::NodeIdentityMismatch
+            ))
+        ));
     }
 
     #[tokio::test]
