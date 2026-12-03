@@ -258,8 +258,6 @@ pub(super) async fn settle(
                 .exec(tx)
                 .await?;
         }
-        #[cfg(test)]
-        super::super::pause_before_import_completion_for_test(&guard.job_id).await;
         ownership::complete_publication_in_transaction(
             tx,
             guard,

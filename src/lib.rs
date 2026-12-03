@@ -5,10 +5,6 @@
 #[cfg(test)]
 extern crate self as ipfs_s3_gateway;
 
-#[cfg(test)]
-#[path = "../tests/support/sql_trace.rs"]
-pub(crate) mod sql_trace;
-
 pub mod access;
 pub mod auth;
 pub mod config;

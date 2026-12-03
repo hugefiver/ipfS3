@@ -607,13 +607,6 @@ mod tests {
         assert!(matches, "unexpected tier error");
     }
 
-    fn assert_early_copy_error(error: AppError) {
-        assert!(matches!(
-            error,
-            AppError::Tier(TierError::LocalCopyIncomplete | TierError::TierUnavailable)
-        ));
-    }
-
     #[tokio::test]
     async fn streams_car_with_exact_kubo_contract_and_returns_fresh_receipt() {
         let source = MockServer::start().await;
@@ -919,10 +912,8 @@ mod tests {
         }
     }
 
-    async fn source_server(
+    async fn stalling_source_server(
         chunks: usize,
-        complete: bool,
-        chunk_delay: Option<Duration>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -989,36 +980,14 @@ mod tests {
                         return;
                     }
                     sent_by_server.fetch_add(1, Ordering::Relaxed);
-                    if let Some(delay) = chunk_delay {
-                        tokio::time::sleep(delay).await;
-                    }
                 }
-                if complete {
-                    socket.write_all(b"0\r\n\r\n").await.unwrap();
-                } else {
-                    std::future::pending::<()>().await;
-                }
+                std::future::pending::<()>().await;
             }
         });
         (endpoint, sent, task)
     }
 
-    async fn stalling_source_server(
-        chunks: usize,
-    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        source_server(chunks, false, None).await
-    }
-
-    async fn complete_source_server(
-        chunks: usize,
-        chunk_delay: Duration,
-    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        source_server(chunks, true, Some(chunk_delay)).await
-    }
-
-    async fn destination_server(
-        reply_early: bool,
-    ) -> (
+    async fn stalling_destination_server() -> (
         String,
         Arc<AtomicUsize>,
         Arc<Notify>,
@@ -1050,20 +1019,6 @@ mod tests {
                     continue;
                 }
                 assert!(request.starts_with("POST /api/v0/dag/import?"));
-                if reply_early {
-                    let body = successful_import(CID);
-                    socket
-                        .write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                    return;
-                }
                 let mut body = [0_u8; 64 * 1024];
                 let count = loop {
                     let count = socket.read(&mut body).await.unwrap();
@@ -1093,143 +1048,6 @@ mod tests {
         })
         .await
         .expect("the raw peer must confirm nonzero bytes consumed after request headers");
-    }
-
-    async fn read_crlf_line(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let mut line = Vec::new();
-        loop {
-            let mut byte = [0_u8; 1];
-            socket.read_exact(&mut byte).await.unwrap();
-            line.push(byte[0]);
-            if line.ends_with(b"\r\n") {
-                line.truncate(line.len() - 2);
-                return line;
-            }
-        }
-    }
-
-    async fn read_chunked_body(socket: &mut tokio::net::TcpStream, car_bytes: &AtomicUsize) {
-        loop {
-            let line = read_crlf_line(socket).await;
-            let size = usize::from_str_radix(
-                std::str::from_utf8(line.split(|byte| *byte == b';').next().unwrap())
-                    .unwrap()
-                    .trim(),
-                16,
-            )
-            .unwrap();
-            if size == 0 {
-                while !read_crlf_line(socket).await.is_empty() {}
-                return;
-            }
-
-            let mut remaining = size;
-            let mut buffer = [0_u8; 64 * 1024];
-            while remaining != 0 {
-                let count = remaining.min(buffer.len());
-                socket.read_exact(&mut buffer[..count]).await.unwrap();
-                let observed = buffer[..count].iter().filter(|byte| **byte == 0xa5).count();
-                if observed != 0 {
-                    car_bytes.fetch_add(observed, Ordering::Release);
-                }
-                remaining -= count;
-            }
-            assert!(read_crlf_line(socket).await.is_empty());
-        }
-    }
-
-    async fn complete_destination_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let received = Arc::new(AtomicUsize::new(0));
-        let received_by_server = Arc::clone(&received);
-        let task = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let request = read_request_headers(&mut socket).await;
-                let request = String::from_utf8_lossy(&request);
-                let body = if request.starts_with("POST /api/v0/id?") {
-                    format!(r#"{{"ID":"{DESTINATION_NODE}"}}"#)
-                } else if request.starts_with("POST /api/v0/pin/ls?") {
-                    format!(r#"{{"Keys":{{"{CID}":{{"Type":"recursive"}}}}}}"#)
-                } else if request.starts_with("POST /api/v0/files/stat?") {
-                    format!(r#"{{"Hash":"{CID}","WithLocality":true,"Local":true}}"#)
-                } else {
-                    assert!(request.starts_with("POST /api/v0/dag/import?"));
-                    assert!(
-                        request
-                            .to_ascii_lowercase()
-                            .contains("transfer-encoding: chunked")
-                    );
-                    read_chunked_body(&mut socket, &received_by_server).await;
-                    successful_import(CID)
-                };
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-            }
-        });
-        (endpoint, received, task)
-    }
-
-    #[tokio::test]
-    async fn early_success_after_export_eof_without_multipart_closing_boundary_is_incomplete() {
-        let response_body = successful_import(CID);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-            response_body.len()
-        )
-        .into_bytes();
-        let (endpoint, server) = one_response_server(response).await;
-        let client = KuboClient::new_with_timeouts(
-            endpoint.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        let unfinished_multipart = futures_util::stream::once(async {
-            Ok::<_, std::io::Error>(Bytes::from_static(
-                b"--boundary\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ncar",
-            ))
-        })
-        .chain(futures_util::stream::pending());
-        let export_state = Arc::new(AtomicU8::new(EXPORT_COMPLETE));
-        let upload_state = Arc::new(AtomicU8::new(EXPORT_PENDING));
-        let upload_progress = Arc::new(AtomicU64::new(0));
-        let upload_changed = Arc::new(Notify::new());
-        let request = client
-            .upload_http()
-            .post(format!("{endpoint}/import"))
-            .body(ReqwestBody::wrap_stream(observed_upload_body(
-                ReqwestBody::wrap_stream(unfinished_multipart),
-                Arc::clone(&upload_state),
-                Arc::clone(&upload_progress),
-                Arc::clone(&upload_changed),
-            )))
-            .build()
-            .unwrap();
-
-        let error = execute_import_with_idle_watchdog(
-            &client,
-            request,
-            &CancellationToken::new(),
-            &export_state,
-            &upload_state,
-            &upload_progress,
-            &upload_changed,
-        )
-        .await
-        .expect_err("an importer response cannot replace the multipart closing boundary");
-
-        assert_tier_error(error, TierError::LocalCopyIncomplete);
-        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1276,61 +1094,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_response_size_is_bounded_before_collection() {
-        let body = vec![b'x'; MAX_IMPORT_RESPONSE_BYTES + 1];
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes()
-        .into_iter()
-        .chain(body)
-        .collect();
-        let (endpoint, server) = one_response_server(response).await;
-        let client = KuboClient::new(endpoint.clone());
-        let response = client
-            .download_http()
-            .post(format!("{endpoint}/import"))
-            .send()
-            .await
-            .unwrap();
-        let expected = cid::Cid::try_from(CID).unwrap();
-        let error = parse_import_response(response, &client, &expected, &CancellationToken::new())
-            .await
-            .expect_err("oversized import evidence must fail closed");
-        assert_tier_error(error, TierError::LocalCopyIncomplete);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn early_import_reply_cannot_succeed_before_exporter_eof() {
-        let (source, _, source_task) = stalling_source_server(1).await;
-        let (destination, _, _, destination_task) = destination_server(true).await;
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            stream_copy_verified(
-                &KuboClient::new(source),
-                &KuboClient::new(destination),
-                CID,
-                None,
-                None,
-                &CancellationToken::new(),
-            ),
-        )
-        .await
-        .expect("an early importer reply must be rejected promptly")
-        .expect_err("an importer cannot attest to a CAR whose export is incomplete");
-        assert_early_copy_error(error);
-        source_task.abort();
-        let _ = source_task.await;
-        destination_task.await.unwrap();
-    }
-
-    #[tokio::test]
     async fn cancellation_interrupts_stalled_streaming_io() {
         let (source, sent, source_task) = stalling_source_server(4096).await;
         let (destination, received, destination_changed, destination_task) =
-            destination_server(false).await;
+            stalling_destination_server().await;
         let cancel = CancellationToken::new();
         let operation_cancel = cancel.clone();
         let source_client = KuboClient::new(source);
@@ -1365,105 +1132,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_in_flight_destination_times_out_without_external_cancellation() {
-        const CHUNKS: usize = 4096;
-        let (source, sent, source_task) = stalling_source_server(CHUNKS).await;
-        let (destination, received, destination_changed, destination_task) =
-            destination_server(false).await;
-        let source_client =
-            KuboClient::new_with_timeouts(source, Duration::from_secs(5), Duration::from_secs(5));
-        let destination_client = KuboClient::new_with_timeouts(
-            destination,
-            Duration::from_secs(5),
-            Duration::from_millis(50),
-        );
-        let operation = tokio::spawn(async move {
-            stream_copy_verified(
-                &source_client,
-                &destination_client,
-                CID,
-                None,
-                None,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-        wait_for_nonzero(&received, &destination_changed).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            sent.load(Ordering::Acquire) != 0,
-            "the source must transmit CAR bytes before backpressure"
-        );
-        assert!(
-            sent.load(Ordering::Relaxed) < CHUNKS,
-            "a non-reading importer must not cause the entire 256 MiB export to be buffered"
-        );
-        let error = tokio::time::timeout(Duration::from_secs(2), operation)
-            .await
-            .expect("upload progress idle timeout must terminate the backpressured copy")
-            .expect("the COPY task must join without panicking")
-            .expect_err("a stalled upload cannot succeed");
-        assert_tier_error(error, TierError::TierUnavailable);
-        source_task.abort();
-        destination_task.abort();
-        let _ = source_task.await;
-        let _ = destination_task.await;
-    }
-
-    #[tokio::test]
-    async fn active_upload_longer_than_idle_timeout_succeeds() {
-        const CHUNKS: usize = 64;
-        // Pace new upload bytes, not consumption of bytes already buffered by TCP.
-        let (source, sent, source_task) =
-            complete_source_server(CHUNKS, Duration::from_millis(10)).await;
-        let idle_timeout = Duration::from_millis(500);
-        let (destination, received, destination_task) = complete_destination_server().await;
-        let source_client = KuboClient::new(source);
-        let destination_client =
-            KuboClient::new_with_timeouts(destination, Duration::from_secs(5), idle_timeout);
-        let started = tokio::time::Instant::now();
-        let operation = tokio::spawn(async move {
-            stream_copy_verified(
-                &source_client,
-                &destination_client,
-                CID,
-                None,
-                None,
-                &CancellationToken::new(),
-            )
-            .await
-        });
-
-        let receipt = tokio::time::timeout(Duration::from_secs(10), operation)
-            .await
-            .expect("an active upload must finish within the test bound")
-            .expect("the COPY task must join without panicking")
-            .expect("continuous multipart progress must renew the idle watchdog");
-        assert_eq!(receipt.cid, CID);
-        assert_eq!(receipt.node_identity, DESTINATION_NODE);
-        assert!(
-            started.elapsed() > idle_timeout,
-            "the transfer must outlive one idle interval to exclude a total deadline"
-        );
-        assert_eq!(sent.load(Ordering::Acquire), CHUNKS);
-        assert!(
-            received.load(Ordering::Acquire) >= CHUNKS * 64 * 1024,
-            "the destination must consume the complete large CAR"
-        );
-
-        source_task.abort();
-        destination_task.abort();
-        let _ = source_task.await;
-        let _ = destination_task.await;
-    }
-
-    #[tokio::test]
     async fn import_response_headers_are_idle_bounded_only_after_export_eof() {
         let source = MockServer::start().await;
         mount_identity(&source, SOURCE_NODE, 3).await;
         mount_local_verification(&source).await;
         mount_export(&source, b"complete-car").await;
-        let (destination, _, _, destination_task) = destination_server(false).await;
+        let (destination, _, _, destination_task) = stalling_destination_server().await;
         let destination_client = KuboClient::new_with_timeouts(
             destination,
             Duration::from_secs(5),

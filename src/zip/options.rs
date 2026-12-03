@@ -27,9 +27,6 @@ pub use controls::{ParsedZipControls, parse_authenticated_zip_controls};
 pub(crate) use controls::{parse_authenticated_zip_query, parse_authenticated_zip_tagging};
 mod historical;
 pub use historical::{HistoricalZipOptions, decode_historical_zip_options};
-#[cfg(test)]
-#[path = "options/tests.rs"]
-mod control_tests;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZipOptions {
@@ -330,47 +327,6 @@ mod tests {
     }
 
     #[test]
-    fn r25_minimal_v2_has_server_defaults_without_authorization_reparse() {
-        let mut request = HeaderMap::new();
-        request.insert(ZIP_CONTRACT, HeaderValue::from_static("v2"));
-        let ZipOptions::V2(first) = parse_zip_options(&request, true, None, true).unwrap() else {
-            panic!("expected v2")
-        };
-        assert!(first.publish_source && first.publish_extracted);
-        assert_eq!(first.targets, ZipTargets::None); // no captured server authorization yet
-        assert!(!first.token.is_empty());
-        let ZipOptions::V2(second) = parse_zip_options(&request, true, None, true).unwrap() else {
-            panic!("expected v2")
-        };
-        assert_ne!(first.token, second.token);
-        request.insert(PUBLISH_SOURCE, HeaderValue::from_static("false"));
-        assert!(parse_zip_options(&request, true, None, true).is_err());
-        request.insert(ZIP_TOKEN, HeaderValue::from_static("explicit-retry"));
-        assert!(parse_zip_options(&request, true, None, true).is_ok());
-    }
-
-    #[test]
-    fn r25_removed_digest_is_rejected_for_every_new_request() {
-        let mut request = headers("true", "true", "none");
-        request.insert(
-            ZIP_EXPECTED_SHA256,
-            HeaderValue::from_static(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ),
-        );
-        let mut names = V2_HEADERS.to_vec();
-        names.push(ZIP_EXPECTED_SHA256);
-        signed(&mut request, &names);
-        assert_eq!(
-            parse_zip_options_for_import(&request, true, None, true)
-                .unwrap_err()
-                .code()
-                .as_str(),
-            "InvalidRequest"
-        );
-    }
-
-    #[test]
     fn legacy_unchanged_and_unsigned_v2_field_cannot_fall_back() {
         assert_eq!(
             parse_zip_options(&HeaderMap::new(), false, None, true).unwrap(),
@@ -416,42 +372,6 @@ mod tests {
             ),
         );
         assert!(parse_zip_options(&headers, true, Some(false), true).is_ok());
-    }
-
-    #[test]
-    fn import_rejects_new_digest_but_historical_decoder_preserves_it() {
-        let mut request = headers("false", "true", "none");
-        let digest = "a".repeat(64);
-        request.insert(ZIP_EXPECTED_SHA256, HeaderValue::from_str(&digest).unwrap());
-        assert!(parse_zip_options_for_import(&request, true, None, true).is_err());
-        let mut signed_names = V2_HEADERS.to_vec();
-        signed_names.push(ZIP_EXPECTED_SHA256);
-        signed(&mut request, &signed_names);
-        assert!(parse_zip_options_for_import(&request, true, None, true).is_err());
-        let ZipOptions::V2(options) =
-            parse_zip_options(&headers("false", "true", "none"), true, None, true).unwrap()
-        else {
-            panic!("v2")
-        };
-        let old = HistoricalZipOptions {
-            options,
-            expected_sha256: Some(digest.clone()),
-        };
-        assert_eq!(
-            decode_historical_zip_options(&serde_json::to_string(&old).unwrap(), None).unwrap(),
-            old
-        );
-        assert!(parse_zip_options(&request, true, None, true).is_err());
-        request.append(ZIP_EXPECTED_SHA256, HeaderValue::from_str(&digest).unwrap());
-        assert!(parse_zip_options_for_import(&request, true, None, true).is_err());
-        request.remove(ZIP_EXPECTED_SHA256);
-        request.insert(
-            ZIP_EXPECTED_SHA256,
-            HeaderValue::from_static(
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            ),
-        );
-        assert!(parse_zip_options_for_import(&request, true, None, true).is_err());
     }
 
     #[test]

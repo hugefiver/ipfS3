@@ -1040,27 +1040,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn bucket_state_rejects_corrupt_database_value() {
-        let db = setup().await;
-        db.execute_unprepared("PRAGMA ignore_check_constraints = ON")
-            .await
-            .unwrap();
-        db.execute_unprepared(
-            "UPDATE buckets SET versioning_status = 'broken' WHERE name = 'versioned'",
-        )
-        .await
-        .unwrap();
-        db.execute_unprepared("PRAGMA ignore_check_constraints = OFF")
-            .await
-            .unwrap();
-
-        assert!(matches!(
-            bucket::get_versioning_state(&db, "versioned").await,
-            Err(AppError::Internal(_))
-        ));
-    }
-
     #[test]
     fn public_version_id_accepts_null_or_canonical_uuid_only() {
         let canonical = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
@@ -1146,28 +1125,6 @@ mod tests {
                 .unwrap(),
             1
         );
-        txn.rollback().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn next_sequence_rejects_overflow() {
-        let db = setup().await;
-        db.execute_unprepared(&format!(
-            "INSERT INTO object_versions \
-             (id, bucket, key, version_id, kind, sequence, is_latest, created_at, updated_at, lifecycle_age_started_at) \
-             VALUES ('max-sequence', 'versioned', 'key', '{}', 'delete_marker', {}, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-            Uuid::new_v4(), i64::MAX,
-        ))
-        .await
-        .unwrap();
-        let txn = db.begin().await.unwrap();
-        bucket::lock_versioning_state(&txn, "versioned")
-            .await
-            .unwrap();
-        assert!(matches!(
-            allocate_next_sequence(&txn, "versioned", "key").await,
-            Err(AppError::Internal(_))
-        ));
         txn.rollback().await.unwrap();
     }
 

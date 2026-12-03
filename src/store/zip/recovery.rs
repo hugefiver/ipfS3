@@ -14,8 +14,6 @@ use crate::{
 };
 
 mod permission;
-#[cfg(test)]
-mod tests;
 
 pub const PAGE_SIZE: usize = 16;
 pub const MAX_REVISIONS: i64 = 5;

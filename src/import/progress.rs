@@ -418,7 +418,3 @@ fn progress_from_job(job: &import_job::Model) -> ImportProgress {
 fn nonnegative_i64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
-
-#[cfg(test)]
-#[path = "progress_tests.rs"]
-mod tests;

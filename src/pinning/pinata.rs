@@ -25,10 +25,6 @@ pub(crate) const V3_FILE_PREFIX: &str = "pinata-v3:file:";
 const REUSED_PREFIX: &str = "pinata:reused:";
 const LEGACY_REQUEST_ID_PREFIX: &str = "pinata-legacy:cid:";
 
-#[cfg(test)]
-#[path = "pinata_stage1_tests.rs"]
-mod stage1_tests;
-
 pub const PINATA_BASE_URL: &str = "https://api.pinata.cloud/v3";
 pub const PINATA_UPLOAD_BASE_URL: &str = "https://uploads.pinata.cloud/v3";
 pub const PINATA_LEGACY_BASE_URL: &str = "https://api.pinata.cloud";

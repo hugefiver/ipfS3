@@ -41,11 +41,6 @@ impl PsaClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn base_url(&self) -> &str {
-        self.base_url.as_ref().map(Url::as_str).unwrap_or_default()
-    }
-
     fn validated_base_url(&self) -> Result<&Url, ProviderError> {
         self.base_url
             .as_ref()

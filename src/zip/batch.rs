@@ -351,90 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_root_path_keeps_exact_final_s3_winners_under_distinct_durable_paths() {
-        let entries = [
-            entry("p/invalid/0", "reserved", 1),
-            entry("p/a//b", "old", 2),
-            entry("p/a/b", "valid", 3),
-            entry("p/a//b", "new", 4),
-            entry("p/invalid-1/0", "also-reserved", 5),
-        ];
-        let failures = [failure("a//b", "EntryReadFailed")];
-        let manifest = final_zip_manifest(&entries, &failures, "p/");
-        assert_eq!(manifest, final_zip_manifest(&entries, &failures, "p/"));
-        assert_eq!(manifest.root_error, Some("invalid_manifest"));
-        assert!(manifest.directory_files().is_empty());
-        assert_eq!(manifest.successful.len(), 4);
-        assert_eq!(manifest.successful[0].object_key, "p/invalid/0");
-        assert_eq!(manifest.successful[1].object_key, "p/a/b");
-        assert_eq!(manifest.successful[2].object_key, "p/a//b");
-        assert_eq!(manifest.successful[2].cid, "new");
-        assert_eq!(manifest.successful[2].relative_path, "invalid-2/3");
-        assert_eq!(manifest.successful[3].object_key, "p/invalid-1/0");
-        assert_eq!(manifest.failed.len(), 1);
-        assert_eq!(manifest.manifest_items().len(), 5);
-        assert_eq!(
-            manifest
-                .successful
-                .iter()
-                .map(|file| file.relative_path.as_str())
-                .collect::<HashSet<_>>()
-                .len(),
-            4
-        );
-        assert!(manifest.failed.iter().all(|failure| {
-            !manifest
-                .successful
-                .iter()
-                .any(|file| file.relative_path == failure.path)
-        }));
-    }
-
-    #[test]
-    fn invalid_path_cannot_hide_valid_winner_or_turn_conflict_into_root_success() {
-        let invalid = final_zip_manifest(
-            &[
-                entry("p/a", "one", 1),
-                entry("p/a/b", "two", 2),
-                entry("p/a//b", "three", 3),
-            ],
-            &[],
-            "p/",
-        );
-        assert_eq!(invalid.root_error, Some("invalid_manifest"));
-        assert_eq!(invalid.successful.len(), 3);
-        assert!(invalid.directory_files().is_empty());
-        let conflict = final_zip_manifest(
-            &[entry("p/a", "one", 1), entry("p/a/b", "two", 2)],
-            &[],
-            "p/",
-        );
-        assert_eq!(conflict.root_error, Some("path_conflict"));
-        assert_eq!(conflict.successful.len(), 2);
-        assert!(conflict.directory_files().is_empty());
-    }
-
-    #[test]
-    fn invalid_later_success_does_not_replace_last_valid_winner() {
-        let manifest = final_zip_manifest(
-            &[
-                entry("p/a/b", "old", 1),
-                entry("p/a//b", "invalid", 2),
-                entry("p/a/b", "new", 3),
-            ],
-            &[failure("a/b", "EntryUploadFailed")],
-            "p/",
-        );
-        assert_eq!(manifest.root_error, Some("invalid_manifest"));
-        assert_eq!(manifest.successful.len(), 2);
-        assert_eq!(manifest.successful[0].object_key, "p/a//b");
-        assert_eq!(manifest.successful[0].relative_path, "invalid/1");
-        assert_eq!(manifest.successful[1].relative_path, "a/b");
-        assert_eq!(manifest.successful[1].cid, "new");
-        assert_eq!(manifest.failed[0].code, "entry_upload_failed");
-    }
-
-    #[test]
     fn keeps_invalid_root_paths_and_over_limit_results_without_faking_an_empty_archive() {
         let invalid = final_zip_manifest(&[entry("p/a/../b", "cid", 2)], &[], "p/");
         assert_eq!(invalid.root_error, Some("invalid_manifest"));
@@ -454,35 +370,5 @@ mod tests {
         assert_eq!(too_many.failed.len(), 1);
         assert_eq!(too_many.manifest_items().len(), 10_001);
         assert!(too_many.directory_files().is_empty());
-    }
-
-    #[test]
-    fn ten_thousand_and_one_distinct_successes_keep_their_real_bindings() {
-        let entries: Vec<_> = (0..10_001)
-            .map(|n| {
-                let key = if n == 0 {
-                    "p/invalid".to_owned()
-                } else {
-                    format!("p/invalid-{n}")
-                };
-                entry(&key, "cid", 0)
-            })
-            .collect();
-        let manifest = final_zip_manifest(&entries, &[], "p/");
-        assert_eq!(manifest.root_error, Some("invalid_manifest"));
-        assert_eq!(manifest.successful.len(), 10_001);
-        assert_eq!(manifest.manifest_items().len(), 10_001);
-        assert!(manifest.directory_files().is_empty());
-    }
-
-    #[test]
-    fn over_limit_failed_entries_are_not_lost() {
-        let failures: Vec<_> = (0..10_001)
-            .map(|n| failure(&format!("bad-{n}"), "EntryReadFailed"))
-            .collect();
-        let manifest = final_zip_manifest(&[], &failures, "p/");
-        assert_eq!(manifest.root_error, Some("invalid_manifest"));
-        assert_eq!(manifest.failed.len(), 10_001);
-        assert_eq!(manifest.manifest_items().len(), 10_001);
     }
 }

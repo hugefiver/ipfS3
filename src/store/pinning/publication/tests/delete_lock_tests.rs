@@ -1,11 +1,10 @@
-use std::{collections::BTreeMap, sync::Mutex, time::Instant};
+use std::{collections::BTreeMap, sync::Mutex};
 
 use super::*;
 
 #[derive(Default)]
 struct SqlWork {
     count: usize,
-    elapsed: Duration,
     statements: BTreeMap<String, usize>,
 }
 
@@ -19,7 +18,6 @@ impl QueryMeter {
         db.set_metric_callback(move |info| {
             if let Some(work) = state.lock().unwrap().as_mut() {
                 work.count += 1;
-                work.elapsed += info.elapsed;
                 *work
                     .statements
                     .entry(info.statement.sql.clone())
@@ -167,69 +165,4 @@ async fn delete_attempt_waits_for_versioning_update_and_reads_committed_state() 
     assert!(versions[0].version_id.is_none());
     assert_eq!(versions[0].kind, "delete_marker");
     assert!(versions[0].is_latest);
-}
-
-#[tokio::test]
-#[ignore = "file-backed SQLite delete-attempt cost measurement"]
-async fn delete_attempt_file_sqlite_cost() {
-    for item_count in [1, 1_000] {
-        for sample in 0..5 {
-            let (_directory, mut db) = setup_file_backed("delete-cost.sqlite").await;
-            for index in 0..item_count {
-                publish_object(
-                    &db,
-                    request(
-                        object(
-                            &format!("object-{index}"),
-                            &format!("key-{index}"),
-                            "bafy-cost",
-                            7,
-                        ),
-                        vec![],
-                        vec![],
-                    ),
-                    &limits(),
-                )
-                .await
-                .unwrap();
-            }
-            let meter = QueryMeter::install(&mut db);
-            let fence_sql = ownership_fence_sql(&db, &meter).await;
-            let mut work = SqlWork::default();
-            let mut wall = Duration::ZERO;
-            for index in 0..item_count {
-                let key = format!("key-{index}");
-                let now = Utc::now();
-                let guard = admit_content_mutation(
-                    &db,
-                    "bucket",
-                    &key,
-                    None,
-                    SupersedeReason::DeleteObject,
-                    now,
-                )
-                .await
-                .unwrap();
-                meter.begin();
-                let started = Instant::now();
-                delete_version_attempt(&db, "bucket", &key, VersionSelector::Current, guard, now)
-                    .await
-                    .unwrap();
-                wall += started.elapsed();
-                let item = meter.finish();
-                work.count += item.count;
-                work.elapsed += item.elapsed;
-                for (sql, count) in item.statements {
-                    *work.statements.entry(sql).or_default() += count;
-                }
-            }
-            eprintln!(
-                "delete_attempt_sqlite items={item_count} sample={sample} completed_transactions={item_count} statements={} bucket_fences={} sql_us={} wall_us={}",
-                work.count,
-                work.statements.get(&fence_sql).copied().unwrap_or_default(),
-                work.elapsed.as_micros(),
-                wall.as_micros(),
-            );
-        }
-    }
 }

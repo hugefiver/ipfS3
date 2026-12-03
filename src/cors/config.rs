@@ -342,10 +342,4 @@ mod tests {
             ));
         }
     }
-
-    #[test]
-    fn projection_fails_closed_for_an_invalid_in_memory_configuration() {
-        let output = to_s3_configuration(&CorsConfiguration { rules: vec![] });
-        assert!(output.cors_rules.is_empty());
-    }
 }

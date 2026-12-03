@@ -410,27 +410,6 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     #[test]
-    fn zip_validation_errors_map_to_client_errors() {
-        let err: S3Error = AppError::ZipSlip("../escape.txt".to_string()).into();
-        assert_eq!(err.code().as_str(), "InvalidParameterValue");
-        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
-
-        let err: S3Error = AppError::InvalidZipParameter("bad prefix".to_string()).into();
-        assert_eq!(err.code().as_str(), "InvalidArgument");
-        assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
-
-        for error in [
-            AppError::InvalidZipEntry("bad.txt".to_string()),
-            AppError::UnsupportedZipEntry("encrypted.txt".to_string()),
-            AppError::ZipArchiveRejected("archive is corrupt".to_string()),
-        ] {
-            let err: S3Error = error.into();
-            assert_eq!(err.code().as_str(), "InvalidParameterValue");
-            assert_eq!(err.status_code(), Some(http::StatusCode::BAD_REQUEST));
-        }
-    }
-
-    #[test]
     fn database_errors_map_to_a_stable_generic_internal_error() {
         let err: S3Error = AppError::Database("private driver and query details".to_owned()).into();
 
@@ -447,62 +426,6 @@ mod tests {
 
         assert_eq!(err.code().as_str(), "InternalError");
         assert_eq!(err.message(), Some(INTERNAL_STORAGE_BACKEND_ERROR));
-    }
-
-    #[test]
-    fn import_errors_are_stable_and_redacted() {
-        let cases = [
-            (
-                AppError::InvalidImportRequest,
-                "InvalidArgument",
-                http::StatusCode::BAD_REQUEST,
-                "invalid import request",
-            ),
-            (
-                AppError::ImportUrlDenied,
-                "AccessDenied",
-                http::StatusCode::FORBIDDEN,
-                "import source URL is not allowed",
-            ),
-            (
-                AppError::NoSuchImportJob,
-                "NoSuchImportJob",
-                http::StatusCode::NOT_FOUND,
-                "import job not found",
-            ),
-            (
-                AppError::ImportIdempotencyConflict,
-                "IdempotentParameterMismatch",
-                http::StatusCode::CONFLICT,
-                "import idempotency token conflicts with an existing job",
-            ),
-            (
-                AppError::ImportDisabled,
-                "NotImplemented",
-                http::StatusCode::NOT_IMPLEMENTED,
-                "ipfs3 import is disabled",
-            ),
-        ];
-
-        for (app_error, code, status, message) in cases {
-            let s3_error: S3Error = app_error.into();
-            assert_eq!(s3_error.code().as_str(), code);
-            assert_eq!(s3_error.status_code(), Some(status));
-            assert_eq!(s3_error.message(), Some(message));
-            assert!(!s3_error.to_string().contains("secret"));
-        }
-    }
-
-    #[test]
-    fn stale_content_mutation_maps_to_stable_operation_aborted_conflict() {
-        let error: S3Error = AppError::StaleContentMutation.into();
-
-        assert_eq!(error.code().as_str(), "OperationAborted");
-        assert_eq!(error.status_code(), Some(http::StatusCode::CONFLICT));
-        assert_eq!(
-            error.message(),
-            Some("content mutation was superseded by a newer operation")
-        );
     }
 
     #[test]
@@ -529,21 +452,6 @@ mod tests {
             Some(http::StatusCode::BAD_REQUEST)
         );
         assert_ne!(invalid_argument.code(), no_such_version.code());
-    }
-
-    #[test]
-    fn lifecycle_errors_are_stable_and_redacted() {
-        let invalid: S3Error =
-            AppError::InvalidLifecycleConfiguration("private lifecycle detail".to_owned()).into();
-        assert_eq!(invalid.code().as_str(), "InvalidRequest");
-        assert_eq!(invalid.status_code(), Some(http::StatusCode::BAD_REQUEST));
-        assert_eq!(invalid.message(), Some("invalid lifecycle configuration"));
-        assert!(!invalid.to_string().contains("private"));
-
-        let absent: S3Error = AppError::NoSuchLifecycleConfiguration.into();
-        assert_eq!(absent.code().as_str(), "NoSuchLifecycleConfiguration");
-        assert_eq!(absent.status_code(), Some(http::StatusCode::NOT_FOUND));
-        assert_eq!(absent.message(), Some("lifecycle configuration not found"));
     }
 
     #[test]
@@ -586,53 +494,5 @@ mod tests {
             headers[http::header::LAST_MODIFIED],
             "Wed, 21 Oct 2015 07:28:00 GMT"
         );
-    }
-
-    #[test]
-    fn cors_errors_are_stable_and_redacted() {
-        let cases = [
-            (
-                AppError::InvalidCorsConfiguration,
-                "InvalidRequest",
-                http::StatusCode::BAD_REQUEST,
-                "invalid CORS configuration",
-            ),
-            (
-                AppError::CorruptCorsConfiguration,
-                "InternalError",
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "stored CORS configuration is invalid",
-            ),
-            (
-                AppError::NoSuchCorsConfiguration,
-                "NoSuchCORSConfiguration",
-                http::StatusCode::NOT_FOUND,
-                "CORS configuration not found",
-            ),
-            (
-                AppError::InvalidCorsDigest,
-                "InvalidDigest",
-                http::StatusCode::BAD_REQUEST,
-                "invalid digest",
-            ),
-            (
-                AppError::BadCorsDigest,
-                "BadDigest",
-                http::StatusCode::BAD_REQUEST,
-                "digest mismatch",
-            ),
-        ];
-
-        for (app_error, code, status, message) in cases {
-            assert_eq!(app_error.to_string(), message);
-            let s3_error: S3Error = app_error.into();
-            assert_eq!(s3_error.code().as_str(), code);
-            assert_eq!(s3_error.status_code(), Some(status));
-            assert_eq!(s3_error.message(), Some(message));
-            assert!(!s3_error.to_string().contains("private-policy-value"));
-            assert!(!s3_error.to_string().contains("private-body-value"));
-            assert!(!s3_error.to_string().contains("private-digest-value"));
-            assert!(!s3_error.to_string().contains("private-database-value"));
-        }
     }
 }

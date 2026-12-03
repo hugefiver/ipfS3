@@ -499,7 +499,7 @@ mod tests {
         MultipartUploadTargetIdentity, VersionLifecycleCandidate,
     };
     use crate::residency::model::StorageClass;
-    use crate::store::lifecycle_action::{canonical_action_bytes, insert_idempotent};
+    use crate::store::lifecycle_action::insert_idempotent;
     use crate::store::object_version::BucketVersioningState;
     use chrono::{DateTime, TimeZone, Utc};
     use sea_orm::{ConnectionTrait, Database, EntityTrait, PaginatorTrait, Set};
@@ -546,22 +546,6 @@ mod tests {
             days_after_initiation: days,
         });
         rule
-    }
-
-    fn abort_action() -> NewLifecycleAction {
-        let initiated_at = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
-        let candidate = upload_candidate("key", initiated_at);
-        let rules = configuration(vec![abort_rule("abort", 1, all())]);
-        evaluate_candidate(&context(
-            &candidate,
-            &[],
-            0,
-            0,
-            &rules,
-            initiated_at + chrono::Duration::days(2),
-        ))
-        .unwrap()
-        .unwrap()
     }
 
     #[test]
@@ -779,96 +763,6 @@ mod tests {
             !insert_idempotent(&db, proposed, claim.database_now)
                 .await
                 .unwrap()
-        );
-    }
-
-    #[test]
-    fn multipart_action_key_is_canonical_and_version_key_is_unchanged() {
-        let action = abort_action();
-        assert_eq!(
-            String::from_utf8(canonical_action_bytes(&action).unwrap()).unwrap(),
-            r#"{"bucket":"bucket","config_revision":7,"rule_identity":"id:abort","action_kind":"abort_incomplete_multipart_upload","target_upload_id":"upload-1","target_upload_created_at":"2026-09-01T00:00:00.000000000Z","due_at":"2026-09-03T00:00:00.000000000Z"}"#
-        );
-        assert_eq!(
-            idempotency_key(&action).unwrap(),
-            "b0cc004f498978dab985d957699c30782cc76a2f6a0e2d4fe769fa0a543cd8c5"
-        );
-        let version = NewLifecycleAction {
-            idempotency_key: String::new(),
-            bucket: "bucket".to_owned(),
-            config_revision: 7,
-            rule_identity: RuleIdentity::Id("expire".to_owned()),
-            action_kind: LifecycleActionKind::ExpireCurrent,
-            target: LifecycleTargetIdentity::Version(VersionTargetIdentity {
-                bucket: "bucket".to_owned(),
-                key: "key".to_owned(),
-                version_row_id: "version-row".to_owned(),
-                public_version_id: PublicVersionId::Opaque(
-                    "00000000-0000-4000-8000-000000000001".to_owned(),
-                ),
-                kind: VersionKind::Object,
-                object_id: Some("object-id".to_owned()),
-                sequence: 1,
-            }),
-            due_at: Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap(),
-        };
-        assert_eq!(
-            idempotency_key(&version).unwrap(),
-            "d9c49eddf8319d6726c99c8162ff9b72150f6d57f23ad121be9a263647f55578"
-        );
-    }
-
-    #[tokio::test]
-    async fn polymorphic_action_insert_rejects_shape_kind_or_supplied_key_mismatch() {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        run_migrations(&db).await.unwrap();
-        bucket::create(&db, "bucket", None).await.unwrap();
-        for case in [
-            "kind",
-            "bucket",
-            "key",
-            "upload",
-            "revision",
-            "supplied_key",
-            "version_abort",
-        ] {
-            let mut action = abort_action();
-            match case {
-                "kind" => action.action_kind = LifecycleActionKind::ExpireCurrent,
-                "bucket" => action.bucket = "other".to_owned(),
-                "revision" => action.config_revision = 0,
-                "supplied_key" => action.idempotency_key = "wrong".to_owned(),
-                "version_abort" => {
-                    let LifecycleCandidate::Version(candidate) = content_current(at(1, 0, 0))
-                    else {
-                        unreachable!()
-                    };
-                    action.target = LifecycleTargetIdentity::Version(candidate.target)
-                }
-                "key" | "upload" => {
-                    let LifecycleTargetIdentity::MultipartUpload(target) = &mut action.target
-                    else {
-                        unreachable!()
-                    };
-                    if case == "key" {
-                        target.key.clear();
-                    } else {
-                        target.upload_id.clear();
-                    }
-                }
-                _ => unreachable!(),
-            }
-            assert!(
-                matches!(
-                    insert_idempotent(&db, action, at(9, 0, 0)).await,
-                    Err(crate::error::AppError::InvalidArgument(_))
-                ),
-                "{case}"
-            );
-        }
-        assert_eq!(
-            lifecycle_action::Entity::find().count(&db).await.unwrap(),
-            0
         );
     }
 

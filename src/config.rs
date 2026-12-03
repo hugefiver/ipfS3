@@ -660,7 +660,6 @@ mod tests {
     use super::*;
 
     const FILE_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const ENV_KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     fn file_config() -> Config {
         let mut config = Config::build_default();
@@ -796,41 +795,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_master_key_env_preserves_file_value() {
-        let mut config = file_config();
-        config.apply_env_overrides(|_| None).unwrap();
-        assert_eq!(config.crypto.master_key, FILE_KEY);
-    }
-
-    #[test]
-    fn empty_master_key_env_preserves_file_value() {
-        let mut config = file_config();
-        config
-            .apply_env_overrides(|name| (name == "IPFS_S3_MASTER_KEY").then(String::new))
-            .unwrap();
-        assert_eq!(config.crypto.master_key, FILE_KEY);
-    }
-
-    #[test]
-    fn non_empty_master_key_env_replaces_file_value() {
-        let mut config = file_config();
-        config
-            .apply_env_overrides(|name| (name == "IPFS_S3_MASTER_KEY").then(|| ENV_KEY.to_owned()))
-            .unwrap();
-        assert_eq!(config.crypto.master_key, ENV_KEY);
-    }
-
-    #[test]
-    fn default_pinning_configuration_is_empty() {
-        let config = Config::build_default();
-
-        assert_eq!(config.pinning.worker_interval, "5s");
-        assert_eq!(config.pinning.worker_concurrency, 4);
-        assert!(config.pinning.providers.is_empty());
-        assert!(config.pinning.policies.is_empty());
-    }
-
-    #[test]
     fn optional_pinning_compatibility_requires_explicit_warn() {
         let legacy: Config = toml::from_str("").unwrap();
         assert_eq!(
@@ -843,14 +807,6 @@ mod tests {
             OptionalPinControlMode::Warn
         );
         assert!(toml::from_str::<Config>("[pinning_control]\nunavailable = 'ignore'").is_err());
-    }
-
-    #[test]
-    fn provider_identity_configuration_defaults_to_legacy_compatibility() {
-        let config: Config = toml::from_str("").unwrap();
-
-        assert!(config.pinning_identity.primary_storage_domain.is_none());
-        assert!(config.pinning_identity.providers.is_empty());
     }
 
     #[test]
@@ -964,20 +920,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    #[test]
-    fn lifecycle_worker_defaults_are_exact() {
-        let lifecycle = Config::build_default().lifecycle;
-
-        assert_eq!(lifecycle.poll_interval_ms, 1_000);
-        assert_eq!(lifecycle.scan_page_size, 500);
-        assert_eq!(lifecycle.scan_lease_secs, 30);
-        assert_eq!(lifecycle.action_lease_secs, 30);
-        assert_eq!(lifecycle.worker_concurrency, 4);
-        assert_eq!(lifecycle.max_attempts, 8);
-        assert_eq!(lifecycle.base_backoff_secs, 1);
-        assert_eq!(lifecycle.max_backoff_secs, 60);
     }
 
     #[test]

@@ -53,23 +53,6 @@ use hot_receipt::HotPublicationReceipt;
 
 const MAX_TRANSACTION_RETRIES: usize = 3;
 
-#[cfg(test)]
-pub(crate) mod test_gates {
-    use std::sync::{Arc, LazyLock};
-
-    use tokio::sync::{Mutex, Notify};
-
-    pub static IMPORT_COMPLETION_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-    pub static IMPORT_BEFORE_COMPLETION: LazyLock<Mutex<Option<Arc<ImportCompletionGate>>>> =
-        LazyLock::new(|| Mutex::new(None));
-
-    pub struct ImportCompletionGate {
-        pub job_id: String,
-        pub arrived: Notify,
-        pub resume: Notify,
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PublicationObject {
     pub id: String,
@@ -1778,8 +1761,6 @@ async fn publish_in_transaction_with_batch(
                 .exec(db)
                 .await?;
         }
-        #[cfg(test)]
-        pause_before_import_completion_for_test(&guard.job_id).await;
         complete_publication_in_transaction(
             db,
             guard,
@@ -1790,15 +1771,6 @@ async fn publish_in_transaction_with_batch(
         .await?;
     }
     Ok(publication_result)
-}
-
-#[cfg(test)]
-async fn pause_before_import_completion_for_test(job_id: &str) {
-    let gate = test_gates::IMPORT_BEFORE_COMPLETION.lock().await.clone();
-    if let Some(gate) = gate.filter(|gate| gate.job_id == job_id) {
-        gate.arrived.notify_one();
-        gate.resume.notified().await;
-    }
 }
 
 async fn lock_current_object_projection<C: ConnectionTrait>(

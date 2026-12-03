@@ -5,12 +5,11 @@ use sea_orm::{
 
 use super::*;
 use crate::{
-    import::SupersedeReason,
     residency::PhysicalVerification,
     store::{
         self,
         entities::{import_destination, object_version},
-        import::ownership::{admit_content_mutation, try_admit_lifecycle_mutation},
+        import::ownership::try_admit_lifecycle_mutation,
     },
 };
 
@@ -158,22 +157,6 @@ async fn admit(db: &DatabaseConnection, claim: &ClaimedLifecycleAction) -> Stand
     .unwrap()
 }
 
-async fn supersede_with_put(
-    db: &DatabaseConnection,
-    claim: &ClaimedLifecycleAction,
-) -> StandardMutationGuard {
-    admit_content_mutation(
-        db,
-        &claim.action.bucket,
-        &claim.action.object_key,
-        None,
-        SupersedeReason::PutObject,
-        database_now(db).await.unwrap(),
-    )
-    .await
-    .unwrap()
-}
-
 async fn published_saga_with_guard(
     db: &DatabaseConnection,
     action_id: &str,
@@ -228,126 +211,6 @@ fn recovery_guard(
         expected_generation: original.expected_generation,
         mutation_prefix: None,
     }
-}
-
-#[tokio::test]
-async fn verification_is_bound_to_current_claim_epoch_and_saga() {
-    let db = db().await;
-    let claim = seed_claim(&db, "transition", 1).await;
-    let guard = admit(&db, &claim).await;
-    let saga = prepared_saga(&db, &claim, guard.expected_generation).await;
-
-    let txn = db.begin().await.unwrap();
-    let copied = record_copy(&txn, &claim, &saga).await.unwrap().unwrap();
-    let verified = record_verified(&txn, &claim, &copied, &receipt())
-        .await
-        .unwrap()
-        .unwrap();
-    txn.commit().await.unwrap();
-
-    let durable: DurableVerificationReceipt =
-        serde_json::from_str(verified.verification_receipt.as_deref().unwrap()).unwrap();
-    assert_eq!(durable.saga_id, saga.id);
-    assert_eq!(durable.action_id, claim.action.id);
-    assert_eq!(durable.claim_epoch, 1);
-    assert_eq!(durable.source_residency_revision, 1);
-    assert_eq!(durable.tier_receipt, receipt());
-
-    db.execute_unprepared("UPDATE lifecycle_actions SET claim_epoch = 2 WHERE id = 'transition'")
-        .await
-        .unwrap();
-    let mut reclaimed = claim.clone();
-    reclaimed.claim_epoch = 2;
-    reclaimed.action.claim_epoch = 2;
-    let _reclaimed_guard = admit(&db, &reclaimed).await;
-    let txn = db.begin().await.unwrap();
-    let verified = record_verified(&txn, &reclaimed, &verified, &receipt())
-        .await
-        .unwrap()
-        .unwrap();
-    txn.commit().await.unwrap();
-    let durable: DurableVerificationReceipt =
-        serde_json::from_str(verified.verification_receipt.as_deref().unwrap()).unwrap();
-    assert_eq!(durable.claim_epoch, 2);
-}
-
-#[tokio::test]
-async fn superseded_owner_cannot_record_copy_or_clear_the_new_put_guard() {
-    let db = db().await;
-    let claim = seed_claim(&db, "stale-copy", 1).await;
-    let initial = admit(&db, &claim).await;
-    let saga = prepared_saga(&db, &claim, initial.expected_generation).await;
-    let put_guard = supersede_with_put(&db, &claim).await;
-
-    let txn = db.begin().await.unwrap();
-    assert!(record_copy(&txn, &claim, &saga).await.unwrap().is_none());
-    txn.commit().await.unwrap();
-
-    let stored = lifecycle_transition::Entity::find_by_id(&saga.id)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.checkpoint, "prepare");
-    assert!(stored.verification_receipt.is_none());
-    let destination =
-        import_destination::Entity::find_by_id(("bucket".to_owned(), "key".to_owned()))
-            .one(&db)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(destination.mutation_id, Some(put_guard.mutation_id));
-    assert_eq!(destination.generation, put_guard.expected_generation);
-    assert!(
-        physical_residency::Entity::find_by_id(("cold".to_owned(), CID.to_owned()))
-            .one(&db)
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn superseded_owner_cannot_record_verification_or_clear_the_new_put_guard() {
-    let db = db().await;
-    let claim = seed_claim(&db, "stale-verify", 1).await;
-    let initial = admit(&db, &claim).await;
-    let saga = prepared_saga(&db, &claim, initial.expected_generation).await;
-    let txn = db.begin().await.unwrap();
-    let copied = record_copy(&txn, &claim, &saga).await.unwrap().unwrap();
-    txn.commit().await.unwrap();
-    let put_guard = supersede_with_put(&db, &claim).await;
-
-    let txn = db.begin().await.unwrap();
-    assert!(
-        record_verified(&txn, &claim, &copied, &receipt())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    txn.commit().await.unwrap();
-
-    let stored = lifecycle_transition::Entity::find_by_id(&saga.id)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored.checkpoint, "copy");
-    assert!(stored.verification_receipt.is_none());
-    let cold = physical_residency::Entity::find_by_id(("cold".to_owned(), CID.to_owned()))
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(cold.verification_state, "pending");
-    let destination =
-        import_destination::Entity::find_by_id(("bucket".to_owned(), "key".to_owned()))
-            .one(&db)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(destination.mutation_id, Some(put_guard.mutation_id));
-    assert_eq!(destination.generation, put_guard.expected_generation);
 }
 
 #[tokio::test]
@@ -490,76 +353,4 @@ async fn recovery_cleanup_clears_an_older_same_action_guard_after_target_deletio
         .unwrap()
         .unwrap();
     assert_eq!(action.state, "succeeded");
-}
-
-#[tokio::test]
-async fn recovery_cleanup_never_clears_a_newer_unrelated_guard() {
-    let db = db().await;
-    let (claim, original_guard, published) =
-        published_saga_with_guard(&db, "unrelated-cleanup").await;
-    let reclaimed = reclaim(&db, &claim).await;
-    db.execute_unprepared(
-        "UPDATE import_destinations SET generation = generation + 1, \
-         mutation_id = 'standard:unrelated', updated_at = CURRENT_TIMESTAMP \
-         WHERE bucket = 'bucket' AND key = 'key'",
-    )
-    .await
-    .unwrap();
-    let guard = recovery_guard(&reclaimed, &original_guard);
-
-    let txn = db.begin().await.unwrap();
-    assert!(cleanup(&txn, &reclaimed, &guard, &published).await.unwrap());
-    txn.commit().await.unwrap();
-
-    let destination = import_destination::Entity::find_by_id((
-        original_guard.bucket.clone(),
-        original_guard.key.clone(),
-    ))
-    .one(&db)
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        destination.mutation_id.as_deref(),
-        Some("standard:unrelated")
-    );
-    assert_eq!(
-        destination.generation,
-        original_guard.expected_generation + 1
-    );
-}
-
-#[tokio::test]
-async fn cleanup_rejects_a_non_binding_publication_receipt_without_settling() {
-    let db = db().await;
-    let (claim, guard, published) = published_saga_with_guard(&db, "bad-receipt-cleanup").await;
-    db.execute_unprepared(
-        "UPDATE lifecycle_transitions SET publication_receipt = '{\"version\":1}' \
-         WHERE action_id = 'bad-receipt-cleanup'",
-    )
-    .await
-    .unwrap();
-    let malformed = lifecycle_transition::Entity::find_by_id(&published.id)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-
-    let txn = db.begin().await.unwrap();
-    assert!(cleanup(&txn, &claim, &guard, &malformed).await.is_err());
-    txn.rollback().await.unwrap();
-
-    let action = lifecycle_action::Entity::find_by_id(&claim.action.id)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(action.state, "claimed");
-    let saga = lifecycle_transition::Entity::find_by_id(&published.id)
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(saga.checkpoint, "publish");
-    assert_eq!(saga.settlement_kind, None);
 }

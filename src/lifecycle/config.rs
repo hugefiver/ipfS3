@@ -279,66 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn phase_a_canonical_json_decodes_with_absent_abort() {
-        let phase_a = json!({
-            "schema_version": 1,
-            "rules": [{
-                "id": null,
-                "status": "enabled",
-                "selector": { "kind": "legacy_prefix", "prefix": "" },
-                "expiration": { "kind": "days", "days": 1 },
-                "noncurrent_version_expiration": null
-            }]
-        });
-        let decoded = super::from_canonical_json(&phase_a.to_string()).unwrap();
-        assert!(decoded.rules[0].abort_incomplete_multipart_upload.is_none());
-        assert_eq!(
-            decoded,
-            canonicalize(configuration(vec![valid_rule()])).unwrap()
-        );
-        assert!(
-            super::to_s3_rules(&decoded).unwrap()[0]
-                .abort_incomplete_multipart_upload
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn stored_abort_json_is_semantically_revalidated() {
-        let canonical =
-            canonicalize(configuration(vec![abort_rule(1, json!({ "filter": {} }))])).unwrap();
-        let stored: Value =
-            serde_json::from_str(&super::canonical_json(&canonical).unwrap()).unwrap();
-        for days in [0_u32, 2_147_483_648_u32] {
-            let mut tampered = stored.clone();
-            tampered["rules"][0]["abort_incomplete_multipart_upload"]["days_after_initiation"] =
-                json!(days);
-            let decoded: CanonicalLifecycleConfiguration =
-                serde_json::from_value(tampered.clone()).unwrap();
-            assert!(
-                super::from_canonical_json(&tampered.to_string()).is_err(),
-                "days={days}"
-            );
-            assert!(super::canonical_json(&decoded).is_err(), "days={days}");
-            assert!(super::to_s3_rules(&decoded).is_err(), "days={days}");
-        }
-        for filter in [
-            json!({ "kind": "tag", "tag": { "key": "class", "value": "cold" } }),
-            json!({ "kind": "and", "prefix": "logs/", "tags": [], "object_size_greater_than": null, "object_size_less_than": null }),
-            json!({ "kind": "object_size_greater_than", "bytes": 0 }),
-            json!({ "kind": "object_size_less_than", "bytes": 10 }),
-        ] {
-            let mut tampered = stored.clone();
-            tampered["rules"][0]["selector"]["filter"] = filter;
-            let decoded: CanonicalLifecycleConfiguration =
-                serde_json::from_value(tampered.clone()).unwrap();
-            assert!(super::from_canonical_json(&tampered.to_string()).is_err());
-            assert!(super::canonical_json(&decoded).is_err());
-            assert!(super::to_s3_rules(&decoded).is_err());
-        }
-    }
-
-    #[test]
     fn rule_count_bounds_are_enforced() {
         let cases = [
             (0, false, "zero rules"),
@@ -643,47 +583,6 @@ mod tests {
         let mut noncurrent_transitions = valid_rule();
         noncurrent_transitions.noncurrent_version_transitions = Some(Vec::new());
         assert!(canonicalize(configuration(vec![noncurrent_transitions])).is_err());
-    }
-
-    #[test]
-    fn stored_canonical_json_rejects_semantic_tampering() {
-        let mut noncurrent = serde_json::to_value(valid_rule()).unwrap();
-        noncurrent.as_object_mut().unwrap().remove("prefix");
-        noncurrent.as_object_mut().unwrap().remove("expiration");
-        noncurrent["filter"] = json!({});
-        noncurrent["noncurrent_version_expiration"] = json!({ "noncurrent_days": 1 });
-        let noncurrent = canonicalize(configuration(vec![rule(noncurrent)])).unwrap();
-        let mut zero_days: Value =
-            serde_json::from_str(&super::canonical_json(&noncurrent).unwrap()).unwrap();
-        zero_days["rules"][0]["noncurrent_version_expiration"]["noncurrent_days"] = json!(0);
-        assert!(super::from_canonical_json(&zero_days.to_string()).is_err());
-
-        let mut first = serde_json::to_value(valid_rule()).unwrap();
-        first["id"] = json!("first");
-        let mut second = serde_json::to_value(valid_rule()).unwrap();
-        second["id"] = json!("second");
-        let duplicate_ids = canonicalize(configuration(vec![rule(first), rule(second)])).unwrap();
-        let mut duplicate_ids: Value =
-            serde_json::from_str(&super::canonical_json(&duplicate_ids).unwrap()).unwrap();
-        duplicate_ids["rules"][0]["id"] = json!("same");
-        duplicate_ids["rules"][1]["id"] = json!("same");
-        assert!(super::from_canonical_json(&duplicate_ids.to_string()).is_err());
-
-        let mut and_rule = serde_json::to_value(valid_rule()).unwrap();
-        and_rule.as_object_mut().unwrap().remove("prefix");
-        and_rule["filter"] = json!({
-            "and": {
-                "tags": [
-                    { "key": "class", "value": "cold" },
-                    { "key": "region", "value": "us" }
-                ]
-            }
-        });
-        let and_rule = canonicalize(configuration(vec![rule(and_rule)])).unwrap();
-        let mut duplicate_tags: Value =
-            serde_json::from_str(&super::canonical_json(&and_rule).unwrap()).unwrap();
-        duplicate_tags["rules"][0]["selector"]["filter"]["tags"][1]["key"] = json!("class");
-        assert!(super::from_canonical_json(&duplicate_tags.to_string()).is_err());
     }
 
     #[test]

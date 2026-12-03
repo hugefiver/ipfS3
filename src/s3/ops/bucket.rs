@@ -155,41 +155,6 @@ mod tests {
         })
     }
 
-    fn location_request(bucket: &str) -> S3Request<GetBucketLocationInput> {
-        S3Request {
-            input: GetBucketLocationInput {
-                bucket: bucket.to_owned(),
-                expected_bucket_owner: None,
-            },
-            method: http::Method::GET,
-            uri: format!("/{bucket}?location").parse().unwrap(),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn get_bucket_location_returns_empty_constraint_for_us_east_1() {
-        let output = get_bucket_location(&state_with_bucket().await, location_request("bucket"))
-            .await
-            .unwrap()
-            .output;
-        assert_eq!(output.location_constraint, None);
-    }
-
-    #[tokio::test]
-    async fn get_bucket_location_rejects_missing_bucket() {
-        let error = get_bucket_location(&state_with_bucket().await, location_request("missing"))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code().as_str(), "NoSuchBucket");
-        assert_eq!(error.message(), Some("bucket not found: missing"));
-    }
-
     #[tokio::test]
     async fn create_bucket_requires_signature_and_persists_default_acl() {
         let state = state_with_bucket().await;

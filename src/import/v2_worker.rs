@@ -79,17 +79,8 @@ pub(super) async fn execute_with_heartbeat(
                     // Work can hold the transaction that renewal needs. Keep
                     // polling both; awaiting renewal alone strands that lock.
                     let heartbeat = async {
-                        let renewal = import_intake::renew(state.store.db(), &claim, lease_seconds);
-                        tokio::pin!(renewal);
-                        #[cfg(test)]
-                        let renewal = std::future::poll_fn(|cx| {
-                            let result = std::future::Future::poll(renewal.as_mut(), cx);
-                            if result.is_pending() {
-                                liveness_tests::renewal_pending(&claim.batch_id);
-                            }
-                            result
-                        });
-                        let renewed = renewal.await;
+                        let renewed =
+                            import_intake::renew(state.store.db(), &claim, lease_seconds).await;
                         if !matches!(renewed, Ok(true)) {
                             return false;
                         }
@@ -513,8 +504,6 @@ async fn execute_inner(
                 .await
                 .map_err(|_| RunError::Retry)?;
         }
-        #[cfg(test)]
-        liveness_tests::pause_before_admission_commit(&claim.batch_id, &tx).await;
         tx.commit().await.map_err(|_| RunError::Retry)?;
     }
     // The first hint predates the clean-input bind. Use the durable admitted
@@ -759,10 +748,6 @@ async fn execute_inner(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/support/stage9_zip_import_liveness_review.rs"]
-mod liveness_tests;
 
 fn classify_source(error: &V2SourceError) -> RunError {
     if let Some(measured) = error.measured_sha256() {

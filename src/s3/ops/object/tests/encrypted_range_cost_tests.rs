@@ -1,9 +1,6 @@
 use super::*;
 use crate::crypto::chunker::CHUNK_SIZE;
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn ciphertext_fixture(size: usize) -> (Arc<crate::crypto::ObjectKey>, Vec<Bytes>) {
     let key = Arc::new(crate::crypto::ObjectKey { bytes: [0x42; 32] });
@@ -28,9 +25,6 @@ fn ciphertext_fixture(size: usize) -> (Arc<crate::crypto::ObjectKey>, Vec<Bytes>
 struct RangeWork {
     read_bytes: u64,
     first_byte_read_bytes: u64,
-    returned_bytes: u64,
-    first_byte: Duration,
-    completed: Duration,
 }
 
 async fn measure_range(
@@ -51,29 +45,22 @@ async fn measure_range(
     });
     let mut body =
         encrypted_object_body(input, key, Some(encrypted_range), "authentication failed");
-    let started = Instant::now();
-    let mut first_byte = None;
-    let mut first_byte_read_bytes = 0;
+    let mut first_byte_read_bytes = None;
     let mut returned_bytes = 0;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.unwrap();
-        if first_byte.is_none() {
-            first_byte = Some(started.elapsed());
-            first_byte_read_bytes = read.load(Ordering::Relaxed);
+        if first_byte_read_bytes.is_none() {
+            first_byte_read_bytes = Some(read.load(Ordering::Relaxed));
         }
         assert!(chunk.iter().all(|byte| *byte == 0x5a));
         returned_bytes += chunk.len() as u64;
     }
-    let completed = started.elapsed();
     let read_bytes = read.load(Ordering::Relaxed);
     assert_eq!(returned_bytes, range.1 - range.0);
     assert_eq!(read_bytes, end - offset);
     RangeWork {
         read_bytes,
-        first_byte_read_bytes,
-        returned_bytes,
-        first_byte: first_byte.unwrap(),
-        completed,
+        first_byte_read_bytes: first_byte_read_bytes.unwrap(),
     }
 }
 
@@ -93,31 +80,5 @@ async fn encrypted_range_reads_only_covering_frames() {
         let work = measure_range(key.clone(), &chunks, size, range).await;
         assert_eq!(work.read_bytes, expected_read);
         assert_eq!(work.first_byte_read_bytes, expected_first_byte_read);
-    }
-}
-
-#[tokio::test]
-#[ignore = "encrypted Range body dataflow cost measurement"]
-async fn encrypted_range_body_cost() {
-    for size in [8 * 1024 * 1024, 64 * 1024 * 1024] {
-        let (key, chunks) = ciphertext_fixture(size);
-        let boundary = CHUNK_SIZE as u64;
-        for (position, range) in [
-            ("head", (0, 4096)),
-            ("cross_chunk", (boundary - 2048, boundary + 2048)),
-            ("tail", (size as u64 - 4096, size as u64)),
-        ] {
-            for sample in 0..3 {
-                let work = measure_range(key.clone(), &chunks, size as u64, range).await;
-                eprintln!(
-                    "encrypted_range_body plaintext_bytes={size} position={position} sample={sample} ciphertext_read={} response_bytes={} read_before_first_byte={} first_byte_us={} completion_us={}",
-                    work.read_bytes,
-                    work.returned_bytes,
-                    work.first_byte_read_bytes,
-                    work.first_byte.as_micros(),
-                    work.completed.as_micros(),
-                );
-            }
-        }
     }
 }

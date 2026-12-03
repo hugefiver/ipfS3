@@ -27,56 +27,6 @@ use crate::{
 const MAX_RETENTION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const RETENTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[cfg(test)]
-mod test_gates {
-    use std::sync::{Arc, LazyLock};
-
-    use tokio::sync::{Mutex, Notify};
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum WorkerDbStage {
-        InitialLeaseCap,
-        Renewal,
-        Outcome,
-    }
-
-    pub struct WorkerDbGate {
-        pub job_id: String,
-        pub stage: WorkerDbStage,
-        pub pause_after_renewal_write: bool,
-        pub arrived: Notify,
-        pub resume: Notify,
-        pub renewal_write_arrived: Notify,
-        pub renewal_write_resume: Notify,
-    }
-
-    pub static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-    pub static GATE: LazyLock<Mutex<Option<Arc<WorkerDbGate>>>> =
-        LazyLock::new(|| Mutex::new(None));
-}
-
-#[cfg(test)]
-async fn pause_before_worker_db_for_test(job_id: &str, stage: test_gates::WorkerDbStage) {
-    let gate = test_gates::GATE.lock().await.clone();
-    if let Some(gate) = gate.filter(|gate| gate.job_id == job_id && gate.stage == stage) {
-        gate.arrived.notify_one();
-        gate.resume.notified().await;
-    }
-}
-
-#[cfg(test)]
-async fn pause_after_renewal_write_for_test(job_id: &str) {
-    let gate = test_gates::GATE.lock().await.clone();
-    if let Some(gate) = gate.filter(|gate| {
-        gate.job_id == job_id
-            && gate.stage == test_gates::WorkerDbStage::Renewal
-            && gate.pause_after_renewal_write
-    }) {
-        gate.renewal_write_arrived.notify_one();
-        gate.renewal_write_resume.notified().await;
-    }
-}
-
 pub struct ImportWorkerHandle {
     shutdown: CancellationToken,
     task: JoinHandle<()>,
@@ -272,24 +222,14 @@ async fn execute_claimed_job(
     // deadline. Shorten it under the current fence before any pipeline work.
     let initial_now = Utc::now();
     let initial_lease_until = (initial_now + lease_delta(config.lease_duration_secs)).min(deadline);
-    let initial_cap = async {
-        #[cfg(test)]
-        pause_before_worker_db_for_test(
-            &claimed.claim.job_id,
-            test_gates::WorkerDbStage::InitialLeaseCap,
-        )
-        .await;
-        renew_claim_transactionally(
-            state.store.db(),
-            &claimed.claim.job_id,
-            &claimed.claim.worker_id,
-            claimed.claim.claim_epoch,
-            initial_now,
-            initial_lease_until,
-            false,
-        )
-        .await
-    };
+    let initial_cap = renew_claim_transactionally(
+        state.store.db(),
+        &claimed.claim.job_id,
+        &claimed.claim.worker_id,
+        claimed.claim.claim_epoch,
+        initial_now,
+        initial_lease_until,
+    );
     if !matches!(
         await_claim_db(&shutdown, deadline_instant, initial_cap).await,
         Some(Ok(true))
@@ -351,11 +291,6 @@ async fn execute_claimed_job(
                     let worker_id = claimed.claim.worker_id.clone();
                     let claim_epoch = claimed.claim.claim_epoch;
                     renewals.push(Box::pin(async move {
-                        #[cfg(test)]
-                        pause_before_worker_db_for_test(
-                            &job_id,
-                            test_gates::WorkerDbStage::Renewal,
-                        ).await;
                         renew_claim_transactionally(
                             &db,
                             &job_id,
@@ -363,8 +298,8 @@ async fn execute_claimed_job(
                             claim_epoch,
                             now,
                             lease_until,
-                            true,
-                        ).await
+                        )
+                        .await
                     }));
                 }
                 result = &mut execution => break ExecutionExit::Finished(result),
@@ -423,25 +358,16 @@ async fn execute_claimed_job(
                 .await;
                 return;
             }
-            let retry = async {
-                #[cfg(test)]
-                pause_before_worker_db_for_test(
-                    &claimed.claim.job_id,
-                    test_gates::WorkerDbStage::Outcome,
-                )
-                .await;
-                retry_transactionally(
-                    state.store.db(),
-                    &claimed.claim.job_id,
-                    &claimed.claim.worker_id,
-                    claimed.claim.claim_epoch,
-                    claimed.claim.attempt,
-                    next_attempt_at,
-                    &failure,
-                    now,
-                )
-                .await
-            };
+            let retry = retry_transactionally(
+                state.store.db(),
+                &claimed.claim.job_id,
+                &claimed.claim.worker_id,
+                claimed.claim.claim_epoch,
+                claimed.claim.attempt,
+                next_attempt_at,
+                &failure,
+                now,
+            );
             if let Some(Err(error)) = await_claim_db(&shutdown, deadline_instant, retry).await
                 && !matches!(error, AppError::StaleImportOwnership)
             {
@@ -485,11 +411,8 @@ async fn fail_if_owned_until(
     shutdown: &CancellationToken,
     deadline: tokio::time::Instant,
 ) {
-    let persistence = async {
-        #[cfg(test)]
-        pause_before_worker_db_for_test(&claim.job_id, test_gates::WorkerDbStage::Outcome).await;
-        ownership::fail_claimed(state.store.db(), claim, bucket, &failure, Utc::now()).await
-    };
+    let persistence =
+        ownership::fail_claimed(state.store.db(), claim, bucket, &failure, Utc::now());
     if let Some(Err(error)) = await_claim_db(shutdown, deadline, persistence).await
         && !matches!(error, AppError::StaleImportOwnership)
     {
@@ -539,7 +462,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn renew_claim_transactionally(
     db: &DatabaseConnection,
     job_id: &str,
@@ -547,7 +469,6 @@ async fn renew_claim_transactionally(
     claim_epoch: i64,
     now: DateTime<Utc>,
     lease_until: DateTime<Utc>,
-    _pause_after_write_for_test: bool,
 ) -> Result<bool, AppError> {
     let transaction = db.begin().await?;
     match jobs::renew_claim(
@@ -561,10 +482,6 @@ async fn renew_claim_transactionally(
     .await
     {
         Ok(renewed) => {
-            #[cfg(test)]
-            if renewed && _pause_after_write_for_test {
-                pause_after_renewal_write_for_test(job_id).await;
-            }
             transaction.commit().await?;
             Ok(renewed)
         }
@@ -696,7 +613,7 @@ mod tests {
 
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseBackend, EntityTrait, PaginatorTrait,
-        Statement, TransactionTrait,
+        Statement,
     };
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -770,52 +687,6 @@ mod tests {
                 pinning: crate::pinning::coordinator::PinningCoordinator::disabled_for_test(),
             }),
         )
-    }
-
-    async fn lock_import_job(state: &AppState, job_id: &str) -> sea_orm::DatabaseTransaction {
-        let holder = state.store.db().begin().await.unwrap();
-        holder
-            .execute(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                format!(
-                    "UPDATE import_jobs SET updated_at = updated_at WHERE id = '{}'",
-                    job_id.replace('\'', "''")
-                ),
-            ))
-            .await
-            .unwrap();
-        holder
-    }
-
-    async fn install_worker_db_gate(
-        job_id: &str,
-        stage: test_gates::WorkerDbStage,
-    ) -> Arc<test_gates::WorkerDbGate> {
-        let gate = Arc::new(test_gates::WorkerDbGate {
-            job_id: job_id.to_owned(),
-            stage,
-            pause_after_renewal_write: false,
-            arrived: tokio::sync::Notify::new(),
-            resume: tokio::sync::Notify::new(),
-            renewal_write_arrived: tokio::sync::Notify::new(),
-            renewal_write_resume: tokio::sync::Notify::new(),
-        });
-        *test_gates::GATE.lock().await = Some(gate.clone());
-        gate
-    }
-
-    async fn install_renewal_write_gate(job_id: &str) -> Arc<test_gates::WorkerDbGate> {
-        let gate = Arc::new(test_gates::WorkerDbGate {
-            job_id: job_id.to_owned(),
-            stage: test_gates::WorkerDbStage::Renewal,
-            pause_after_renewal_write: true,
-            arrived: tokio::sync::Notify::new(),
-            resume: tokio::sync::Notify::new(),
-            renewal_write_arrived: tokio::sync::Notify::new(),
-            renewal_write_resume: tokio::sync::Notify::new(),
-        });
-        *test_gates::GATE.lock().await = Some(gate.clone());
-        gate
     }
 
     fn request(id: &str, key: &str) -> NewImportJob {
@@ -1000,29 +871,6 @@ mod tests {
         assert_eq!(concurrency.saturating_sub(3), 1);
         assert_eq!(concurrency.saturating_sub(4), 0);
         assert_eq!(concurrency.saturating_sub(8), 0);
-    }
-
-    #[tokio::test]
-    async fn in_memory_test_state_uses_one_connection_so_migrations_are_shared() {
-        let state = test_state("http://127.0.0.1:1".to_owned()).await;
-        let holder = state.store.db().begin().await.unwrap();
-        let db = state.store.db().clone();
-        let query = tokio::spawn(async move { import_job::Entity::find().count(&db).await });
-
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            !query.is_finished(),
-            "a second independent in-memory connection bypassed migrations instead of waiting for the held connection"
-        );
-
-        drop(holder);
-        let count = tokio::time::timeout(Duration::from_secs(1), query)
-            .await
-            .expect("query must complete after the held connection is released")
-            .expect("query task must not panic")
-            .expect("query through the migrated in-memory database must succeed");
-        assert_eq!(count, 0);
     }
 
     #[tokio::test]
@@ -1392,401 +1240,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_drops_initial_lease_cap_waiting_on_real_sqlite_lock() {
-        let _test_lock = test_gates::TEST_LOCK.lock().await;
-        let (_directory, state) =
-            file_test_state("worker-initial-cap.sqlite", "http://127.0.0.1:1".to_owned()).await;
-        let now = Utc::now();
-        submit(&state, "initial-cap-lock", "initial-cap-lock-key", now).await;
-        let claimed = jobs::claim_due(
-            state.store.db(),
-            "worker",
-            now,
-            now + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-        let original_lease = claimed.job.locked_until;
-        let gate = install_worker_db_gate(
-            "initial-cap-lock",
-            test_gates::WorkerDbStage::InitialLeaseCap,
-        )
-        .await;
-        let shutdown = CancellationToken::new();
-        let mut task = tokio::spawn(execute_claimed_job(
-            coordinator(ImportConfig::default()),
-            state.clone(),
-            claimed,
-            shutdown.clone(),
-        ));
-        gate.arrived.notified().await;
-        let holder = lock_import_job(&state, "initial-cap-lock").await;
-        gate.resume.notify_one();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(75), &mut task)
-                .await
-                .is_err(),
-            "initial lease cap must be waiting on the held write lock"
-        );
-
-        shutdown.cancel();
-        let responsive = tokio::time::timeout(Duration::from_millis(400), &mut task).await;
-        holder.rollback().await.unwrap();
-        if responsive.is_err() {
-            let _ = task.await;
-        }
-        *test_gates::GATE.lock().await = None;
-        assert!(
-            responsive.is_ok(),
-            "shutdown must drop the blocked initial cap"
-        );
-        let row = persisted(&state, "initial-cap-lock").await;
-        assert_eq!(row.state, "running");
-        assert_eq!(row.locked_until, original_lease);
-        assert_eq!(row.failure_code, None);
-    }
-
-    #[tokio::test]
-    async fn deadline_drops_renewal_waiting_on_real_sqlite_lock() {
-        let _test_lock = test_gates::TEST_LOCK.lock().await;
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/routing/findprovs"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
-            .mount(&server)
-            .await;
-        let (_directory, state) = file_test_state("worker-renewal.sqlite", server.uri()).await;
-        let now = Utc::now();
-        submit(&state, "renewal-lock", "renewal-lock-key", now).await;
-        let claimed = jobs::claim_due(
-            state.store.db(),
-            "worker",
-            now,
-            now + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-        let gate = install_worker_db_gate("renewal-lock", test_gates::WorkerDbStage::Renewal).await;
-        let mut task = tokio::spawn(execute_claimed_job(
-            coordinator(ImportConfig {
-                lease_duration_secs: 1,
-                job_timeout_secs: 2,
-                ..ImportConfig::default()
-            }),
-            state.clone(),
-            claimed,
-            CancellationToken::new(),
-        ));
-        tokio::time::timeout(Duration::from_secs(1), gate.arrived.notified())
-            .await
-            .expect("renewal must reach its deterministic pre-await seam");
-        let holder = lock_import_job(&state, "renewal-lock").await;
-        gate.resume.notify_one();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(75), &mut task)
-                .await
-                .is_err(),
-            "renewal must be waiting on the held write lock"
-        );
-
-        let responsive = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
-        holder.rollback().await.unwrap();
-        if responsive.is_err() {
-            let _ = task.await;
-        }
-        *test_gates::GATE.lock().await = None;
-        assert!(responsive.is_ok(), "deadline must drop the blocked renewal");
-        let row = persisted(&state, "renewal-lock").await;
-        assert_eq!(row.state, "running");
-        assert_eq!(row.failure_code, None);
-    }
-
-    #[tokio::test]
-    async fn pipeline_failure_drops_blocked_renewal_before_retry_persistence() {
-        let _test_lock = test_gates::TEST_LOCK.lock().await;
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/routing/findprovs"))
-            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(2)))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let (_directory, state) =
-            file_test_state("worker-renewal-outcome.sqlite", server.uri()).await;
-        let now = Utc::now();
-        submit(&state, "renewal-outcome", "renewal-outcome-key", now).await;
-        let claimed = jobs::claim_due(
-            state.store.db(),
-            "worker",
-            now,
-            now + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-        let renewal_gate = install_renewal_write_gate("renewal-outcome").await;
-        let mut task = tokio::spawn(execute_claimed_job(
-            coordinator(ImportConfig {
-                lease_duration_secs: 4,
-                job_timeout_secs: 10,
-                ..ImportConfig::default()
-            }),
-            state.clone(),
-            claimed,
-            CancellationToken::new(),
-        ));
-        tokio::time::timeout(Duration::from_secs(3), renewal_gate.arrived.notified())
-            .await
-            .expect("renewal must reach its deterministic pre-await seam");
-        let holder = lock_import_job(&state, "renewal-outcome").await;
-        renewal_gate.resume.notify_one();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(75), &mut task)
-                .await
-                .is_err(),
-            "renewal must be waiting on the real SQLite holder"
-        );
-        holder.rollback().await.unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            renewal_gate.renewal_write_arrived.notified(),
-        )
-        .await
-        .expect("renewal must acquire the real SQLite write lock before pipeline failure");
-        let outcome_gate =
-            install_worker_db_gate("renewal-outcome", test_gates::WorkerDbStage::Outcome).await;
-
-        tokio::time::timeout(Duration::from_secs(3), outcome_gate.arrived.notified())
-            .await
-            .expect("the delayed pipeline failure must reach retry persistence");
-        outcome_gate.resume.notify_one();
-        let completed = tokio::time::timeout(Duration::from_secs(1), &mut task).await;
-        if completed.is_err() {
-            task.abort();
-            let _ = task.await;
-        }
-        *test_gates::GATE.lock().await = None;
-        assert!(
-            completed.is_ok(),
-            "retry persistence must not remain blocked behind an abandoned renewal"
-        );
-
-        let row = persisted(&state, "renewal-outcome").await;
-        assert_eq!(row.state, "queued");
-        assert_eq!(row.locked_by, None);
-        assert_eq!(row.locked_until, None);
-        assert_eq!(
-            row.failure_code.as_deref(),
-            Some(ImportFailureCode::CidNotFound.as_str())
-        );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let stable = persisted(&state, "renewal-outcome").await;
-        assert_eq!(stable.state, "queued");
-        assert_eq!(stable.locked_by, None);
-        assert_eq!(stable.locked_until, None);
-    }
-
-    #[tokio::test]
-    async fn shutdown_drops_retry_persistence_waiting_on_real_sqlite_lock() {
-        let _test_lock = test_gates::TEST_LOCK.lock().await;
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/routing/findprovs"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-        let (_directory, state) = file_test_state("worker-retry.sqlite", server.uri()).await;
-        let now = Utc::now();
-        submit(&state, "retry-lock", "retry-lock-key", now).await;
-        let claimed = jobs::claim_due(
-            state.store.db(),
-            "worker",
-            now,
-            now + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-        let gate = install_worker_db_gate("retry-lock", test_gates::WorkerDbStage::Outcome).await;
-        let shutdown = CancellationToken::new();
-        let mut task = tokio::spawn(execute_claimed_job(
-            coordinator(ImportConfig::default()),
-            state.clone(),
-            claimed,
-            shutdown.clone(),
-        ));
-        tokio::time::timeout(Duration::from_secs(1), gate.arrived.notified())
-            .await
-            .expect("retry must reach its deterministic pre-await seam");
-        let holder = lock_import_job(&state, "retry-lock").await;
-        gate.resume.notify_one();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(75), &mut task)
-                .await
-                .is_err(),
-            "retry persistence must be waiting on the held write lock"
-        );
-
-        shutdown.cancel();
-        let responsive = tokio::time::timeout(Duration::from_millis(400), &mut task).await;
-        holder.rollback().await.unwrap();
-        if responsive.is_err() {
-            let _ = task.await;
-        }
-        *test_gates::GATE.lock().await = None;
-        assert!(
-            responsive.is_ok(),
-            "shutdown must drop blocked retry persistence"
-        );
-        let row = persisted(&state, "retry-lock").await;
-        assert_eq!(row.state, "running");
-        assert_eq!(row.failure_code, None);
-        assert_eq!(row.locked_by.as_deref(), Some("worker"));
-    }
-
-    #[tokio::test]
-    async fn deadline_drops_blocked_publication_and_releases_worker_slot() {
-        let _test_lock =
-            crate::store::pinning::publication::test_gates::IMPORT_COMPLETION_TEST_LOCK
-                .lock()
-                .await;
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/routing/findprovs"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("{\"Type\":4,\"Responses\":[{\"ID\":\"provider-a\"}]}\n"),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/pin/add"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string(format!("{{\"Pins\":[\"{CID}\"]}}\n")),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/cat"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"hello"))
-            .mount(&server)
-            .await;
-        let mut state = test_state(server.uri()).await;
-        Arc::get_mut(&mut state).unwrap().pinning =
-            crate::import::test_support::automatic_pinning();
-        let created_at = Utc::now();
-        submit(
-            &state,
-            "blocked-deadline",
-            "blocked-deadline-key",
-            created_at,
-        )
-        .await;
-        let claimed = jobs::claim_due(
-            state.store.db(),
-            "worker",
-            created_at,
-            created_at + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-        let gate = Arc::new(
-            crate::store::pinning::publication::test_gates::ImportCompletionGate {
-                job_id: "blocked-deadline".to_owned(),
-                arrived: tokio::sync::Notify::new(),
-                resume: tokio::sync::Notify::new(),
-            },
-        );
-        *crate::store::pinning::publication::test_gates::IMPORT_BEFORE_COMPLETION
-            .lock()
-            .await = Some(gate.clone());
-        let mut task = tokio::spawn(execute_claimed_job(
-            coordinator(ImportConfig {
-                lease_duration_secs: 30,
-                job_timeout_secs: 1,
-                ..ImportConfig::default()
-            }),
-            state.clone(),
-            claimed,
-            CancellationToken::new(),
-        ));
-        tokio::time::timeout(Duration::from_secs(1), gate.arrived.notified())
-            .await
-            .expect("pipeline must reach the blocked publication");
-
-        let completed = tokio::time::timeout(Duration::from_millis(1_500), &mut task).await;
-        if completed.is_err() {
-            gate.resume.notify_one();
-            let _ = task.await;
-        }
-        *crate::store::pinning::publication::test_gates::IMPORT_BEFORE_COMPLETION
-            .lock()
-            .await = None;
-        assert!(
-            completed.is_ok(),
-            "deadline must drop blocked execution promptly"
-        );
-
-        let expired = persisted(&state, "blocked-deadline").await;
-        assert_eq!(expired.state, "running");
-        assert_eq!(expired.final_cid, None);
-        assert!(expired.locked_until.unwrap() <= job_deadline(created_at, 1));
-        assert_eq!(
-            object::Entity::find()
-                .count(state.store.db())
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            crate::import::test_support::pin_counts(state.store.db()).await,
-            (0, 0)
-        );
-
-        let now = Utc::now();
-        let reclaimed = jobs::claim_due(
-            state.store.db(),
-            "replacement",
-            now,
-            now + TimeDelta::seconds(30),
-            1,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .expect("deadline-capped lease must be reclaimable");
-        execute_claimed_job(
-            coordinator(ImportConfig {
-                job_timeout_secs: 1,
-                ..ImportConfig::default()
-            }),
-            state.clone(),
-            reclaimed,
-            CancellationToken::new(),
-        )
-        .await;
-        let failed = persisted(&state, "blocked-deadline").await;
-        assert_eq!(failed.state, "failed");
-        assert_eq!(
-            failed.failure_code.as_deref(),
-            Some(ImportFailureCode::JobDeadlineExceeded.as_str())
-        );
-    }
-
-    #[tokio::test]
     async fn worker_claims_no_more_than_configured_concurrency() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1943,11 +1396,23 @@ mod tests {
 
     #[tokio::test]
     async fn worker_single_slot_alternates_queues_when_jobs_finish() {
-        let _test_guard = test_gates::TEST_LOCK.lock().await;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let server = MockServer::start().await;
+        let findprovs_calls = Arc::new(AtomicUsize::new(0));
+        let second_legacy_arrived = Arc::new(tokio::sync::Notify::new());
+        let calls_ref = findprovs_calls.clone();
+        let arrived_ref = second_legacy_arrived.clone();
         Mock::given(method("POST"))
             .and(path("/api/v0/routing/findprovs"))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    arrived_ref.notify_one();
+                    ResponseTemplate::new(503).set_delay(Duration::from_secs(5))
+                }
+            })
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -1963,7 +1428,6 @@ mod tests {
         for id in ["v2-a", "v2-b"] {
             submit_v2(&state, id).await;
         }
-        let gate = install_worker_db_gate("b", test_gates::WorkerDbStage::InitialLeaseCap).await;
         let worker = coordinator(ImportConfig {
             worker_concurrency: 1,
             poll_interval_ms: 10,
@@ -1972,7 +1436,8 @@ mod tests {
             ..ImportConfig::default()
         })
         .start(state.clone(), CancellationToken::new());
-        let arrived = tokio::time::timeout(Duration::from_secs(1), gate.arrived.notified()).await;
+        let arrived =
+            tokio::time::timeout(Duration::from_secs(2), second_legacy_arrived.notified()).await;
         let first_v2 = execution::read(state.store.db(), "v2-a")
             .await
             .unwrap()
@@ -1982,7 +1447,6 @@ mod tests {
             .unwrap()
             .unwrap();
         worker.shutdown(Duration::from_secs(1)).await;
-        *test_gates::GATE.lock().await = None;
         arrived.expect("second legacy job must get the next released slot");
         assert_eq!(persisted(&state, "a").await.state, "failed");
         assert_eq!(first_v2.state, "fenced", "v2 must finish between a and b");

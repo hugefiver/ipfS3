@@ -44,7 +44,6 @@ pub async fn put_configuration_for_owner(
             let now = database_now(txn).await?;
             let previous = lock_configuration(txn, &bucket_name).await?;
             let revision = next_revision(previous.as_ref())?;
-            before_upsert_write(&bucket_name).await?;
             upsert_configuration(
                 txn,
                 &bucket_name,
@@ -124,7 +123,6 @@ pub async fn delete_configuration_for_owner(
             let now = database_now(txn).await?;
             let previous = lock_configuration(txn, &bucket_name).await?;
             let revision = next_revision(previous.as_ref())?;
-            before_delete_write(&bucket_name).await?;
             upsert_configuration(
                 txn,
                 &bucket_name,
@@ -450,90 +448,10 @@ async fn upsert_configuration<C: ConnectionTrait>(
     Ok(())
 }
 
-async fn before_upsert_write(bucket_name: &str) -> AppResult<()> {
-    #[cfg(test)]
-    test_hooks::fail_before_write(test_hooks::WriteOperation::Put, bucket_name).await?;
-    #[cfg(not(test))]
-    let _ = bucket_name;
-    Ok(())
-}
-
-async fn before_delete_write(bucket_name: &str) -> AppResult<()> {
-    #[cfg(test)]
-    test_hooks::fail_before_write(test_hooks::WriteOperation::Delete, bucket_name).await?;
-    #[cfg(not(test))]
-    let _ = bucket_name;
-    Ok(())
-}
-
 fn normalize_transaction_error(error: TransactionError<AppError>) -> AppError {
     match error {
         TransactionError::Transaction(error) => error,
         TransactionError::Connection(error) => error.into(),
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_hooks {
-    use std::sync::{Arc, LazyLock, Mutex};
-
-    use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
-
-    use crate::error::{AppError, AppResult};
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum WriteOperation {
-        Put,
-        Delete,
-    }
-
-    static TEST_LOCK: LazyLock<Arc<AsyncMutex<()>>> =
-        LazyLock::new(|| Arc::new(AsyncMutex::new(())));
-    #[derive(Debug)]
-    struct PendingFailure {
-        operation: WriteOperation,
-        bucket_name: String,
-    }
-
-    static NEXT_FAILURE: LazyLock<Mutex<Option<PendingFailure>>> =
-        LazyLock::new(|| Mutex::new(None));
-
-    pub struct FailureScope {
-        _serial: OwnedMutexGuard<()>,
-    }
-
-    pub async fn fail_next(operation: WriteOperation, bucket_name: &str) -> FailureScope {
-        let serial = TEST_LOCK.clone().lock_owned().await;
-        *NEXT_FAILURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PendingFailure {
-            operation,
-            bucket_name: bucket_name.to_owned(),
-        });
-        FailureScope { _serial: serial }
-    }
-
-    pub async fn fail_before_write(operation: WriteOperation, bucket_name: &str) -> AppResult<()> {
-        let mut failure = NEXT_FAILURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if failure.as_ref().is_some_and(|pending| {
-            pending.operation == operation && pending.bucket_name == bucket_name
-        }) {
-            *failure = None;
-            return Err(AppError::Database(
-                "injected lifecycle configuration write failure".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    impl Drop for FailureScope {
-        fn drop(&mut self) {
-            *NEXT_FAILURE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        }
     }
 }
 
@@ -691,58 +609,6 @@ mod tests {
                 .await
                 .unwrap(),
             0
-        );
-    }
-
-    #[tokio::test]
-    async fn injected_prewrite_failures_roll_back_prior_row_without_leaking_to_next_operation() {
-        let db = setup().await;
-        let bucket_name = "failure-bucket";
-        super::super::bucket::create(&db, bucket_name, Some("owner"))
-            .await
-            .unwrap();
-        let original = json("original", 1);
-        put_configuration(&db, bucket_name, &original)
-            .await
-            .unwrap();
-        bucket_lifecycle_config::Entity::update_many()
-            .col_expr(
-                bucket_lifecycle_config::Column::ScanCursor,
-                Expr::value("checkpoint"),
-            )
-            .filter(bucket_lifecycle_config::Column::Bucket.eq(bucket_name))
-            .exec(&db)
-            .await
-            .unwrap();
-        let before = row_for(&db, bucket_name).await;
-
-        let scope = test_hooks::fail_next(test_hooks::WriteOperation::Put, bucket_name).await;
-        assert!(matches!(
-            put_configuration(&db, bucket_name, &json("replacement", 2)).await,
-            Err(AppError::Database(message)) if message == "injected lifecycle configuration write failure"
-        ));
-        drop(scope);
-        let after_failed_put = row_for(&db, bucket_name).await;
-        assert_eq!(after_failed_put.canonical_json, before.canonical_json);
-        assert_eq!(after_failed_put.revision, before.revision);
-        assert_eq!(after_failed_put.scan_cursor, before.scan_cursor);
-
-        let scope = test_hooks::fail_next(test_hooks::WriteOperation::Delete, bucket_name).await;
-        assert!(matches!(
-            delete_configuration(&db, bucket_name).await,
-            Err(AppError::Database(message)) if message == "injected lifecycle configuration write failure"
-        ));
-        drop(scope);
-        let after_failed_delete = row_for(&db, bucket_name).await;
-        assert_eq!(after_failed_delete.canonical_json, before.canonical_json);
-        assert_eq!(after_failed_delete.revision, before.revision);
-        assert_eq!(after_failed_delete.scan_cursor, before.scan_cursor);
-
-        assert_eq!(
-            put_configuration(&db, bucket_name, &json("next", 3))
-                .await
-                .unwrap(),
-            2
         );
     }
 

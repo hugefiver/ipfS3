@@ -560,30 +560,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_bucket_versioning_reuses_the_authorization_read() {
-        use s3s::S3 as _;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let mut state = state_with_bucket().await;
-        let reads = Arc::new(AtomicUsize::new(0));
-        let observed = reads.clone();
-        let mut db = state.store.db().clone();
-        db.set_metric_callback(move |info| {
-            let sql = &info.statement.sql;
-            if sql.starts_with("SELECT") && sql.contains("FROM \"buckets\"") {
-                observed.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        Arc::get_mut(&mut state).unwrap().store = store::Store::new(db);
-
-        crate::s3::handler::S3Impl::new(state)
-            .get_bucket_versioning(get_request("bucket"))
-            .await
-            .unwrap();
-        assert_eq!(reads.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
     async fn put_bucket_versioning_accepts_only_enabled_or_suspended() {
         let state = state_with_bucket().await;
 

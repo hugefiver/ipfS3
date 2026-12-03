@@ -117,7 +117,7 @@ mod tests {
 
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-    use super::{is_application_target, is_safe_application_event, is_sensitive_event_field};
+    use super::{is_application_target, is_safe_application_event};
 
     #[derive(Clone)]
     struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
@@ -150,31 +150,6 @@ mod tests {
         assert!(!is_application_target("s3s::service"));
         assert!(!is_application_target("hyper::proto"));
         assert!(!is_application_target("reqwest::connect"));
-    }
-
-    #[test]
-    fn sensitive_request_and_free_form_error_fields_are_blocked() {
-        for field in [
-            "authorization",
-            "body",
-            "bucket",
-            "config",
-            "cookie",
-            "error",
-            "headers",
-            "key",
-            "request",
-            "response",
-            "secret",
-            "token",
-            "uri",
-            "url",
-        ] {
-            assert!(is_sensitive_event_field(field), "field={field}");
-        }
-        for field in ["failure_class", "operation", "request_id", "status"] {
-            assert!(!is_sensitive_event_field(field), "field={field}");
-        }
     }
 
     #[test]

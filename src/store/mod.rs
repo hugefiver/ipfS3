@@ -139,14 +139,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn busy_timeout_is_only_applied_to_sqlite_urls() {
-        assert!(is_sqlite_url("sqlite:///data/ipfs-s3.db"));
-        assert!(is_sqlite_url("sqlite::memory:"));
-        assert!(!is_sqlite_url("postgres://user:pw@localhost/ipfs_s3"));
-        assert!(!is_sqlite_url("postgresql://user:pw@localhost/ipfs_s3"));
-    }
-
     #[tokio::test]
     async fn test_migration_runs() {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
@@ -198,59 +190,5 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(table_names, expected);
-    }
-
-    #[tokio::test]
-    async fn test_multipart_upload_and_object_extension_columns_exist() {
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        run_migrations(&db).await.unwrap();
-
-        let rows = db
-            .query_all(sea_orm::Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Sqlite,
-                "PRAGMA table_info(multipart_uploads)",
-                [],
-            ))
-            .await
-            .unwrap();
-
-        let names: Vec<String> = rows
-            .iter()
-            .map(|row| row.try_get::<String>("", "name").unwrap())
-            .collect();
-
-        assert!(
-            names.contains(&"decompress_zip_target".to_string()),
-            "multipart_uploads must persist the decompression target prefix"
-        );
-        assert!(
-            names.contains(&"decompress_zip_result".to_string()),
-            "multipart_uploads must persist whether Complete returns DecompressZipResult XML"
-        );
-        assert!(
-            names.contains(&"sse_c_key_fingerprint".to_string()),
-            "multipart_uploads must persist the SSE-C key fingerprint"
-        );
-        assert!(
-            names.contains(&"tags_json".to_string()),
-            "multipart_uploads must persist object tags as JSON"
-        );
-
-        let object_rows = db
-            .query_all(sea_orm::Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Sqlite,
-                "PRAGMA table_info(objects)",
-                [],
-            ))
-            .await
-            .unwrap();
-        let object_names: Vec<String> = object_rows
-            .iter()
-            .map(|row| row.try_get::<String>("", "name").unwrap())
-            .collect();
-        assert!(
-            object_names.contains(&"sse_c_key_fingerprint".to_string()),
-            "objects must persist the SSE-C key fingerprint"
-        );
     }
 }

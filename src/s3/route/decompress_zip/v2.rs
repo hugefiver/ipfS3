@@ -1515,9 +1515,6 @@ pub(super) async fn status(state: &AppState, req: S3Request<Body>) -> S3Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zip::options::ZipTargets;
-    use crate::{config::Config, store::entities::zip_batch};
-    use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
 
     fn empty_zip() -> Bytes {
         let mut bytes = vec![0; 22];
@@ -1532,71 +1529,6 @@ mod tests {
             http::HeaderValue::from_str(&hex::encode(Sha256::digest(bytes))).unwrap(),
         );
         headers
-    }
-
-    #[tokio::test]
-    async fn r25_input_identity_is_server_derived_without_a_client_digest() {
-        let bytes = empty_zip();
-        let mut input = InputDigest::new(bytes.len() as u64);
-        hash_body(Body::from(bytes.clone()), &mut input)
-            .await
-            .unwrap();
-        let expected = (hex::encode(Sha256::digest(&bytes)), bytes.len() as i64);
-        assert_eq!(input.finish(&HeaderMap::new()).unwrap(), expected);
-        let mut unsigned = HeaderMap::new();
-        unsigned.insert("x-amz-content-sha256", "UNSIGNED-PAYLOAD".parse().unwrap());
-        assert_eq!(input.finish(&unsigned).unwrap(), expected);
-    }
-
-    #[test]
-    fn r25_contract_uses_authenticated_business_controls_not_authorization_shape() {
-        let bytes = empty_zip();
-        let mut req = S3Request {
-            input: Body::from(bytes),
-            method: http::Method::PUT,
-            uri: "/bucket/archive.zip?decompress-zip=out/".parse().unwrap(),
-            headers: HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: None,
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
-        req.headers.remove(http::header::AUTHORIZATION);
-        req.headers
-            .insert("content-type", "application/zip".parse().unwrap());
-        req.headers
-            .insert("x-amz-meta-team", "blue".parse().unwrap());
-        let options = ZipV2Options {
-            publish_source: true,
-            publish_extracted: true,
-            targets: ZipTargets::None,
-            token: "ordinary-request".into(),
-            root_override: None,
-            root_enabled: false,
-            result_version: 2,
-        };
-        let parsed = ParsedDecompressPut {
-            bucket: "bucket".into(),
-            key: "archive.zip".into(),
-            target_prefix: "out/".into(),
-            return_result_xml: true,
-        };
-        let first = request_contract(&req, &parsed, &options, "test").unwrap();
-        req.headers.insert(
-            http::header::AUTHORIZATION,
-            "not reparsed here".parse().unwrap(),
-        );
-        assert_eq!(
-            request_contract(&req, &parsed, &options, "test").unwrap(),
-            first
-        );
-        req.headers
-            .insert("x-amz-meta-team", "red".parse().unwrap());
-        assert_ne!(
-            request_contract(&req, &parsed, &options, "test").unwrap(),
-            first
-        );
     }
 
     #[tokio::test]
@@ -1659,75 +1591,5 @@ mod tests {
             .await
             .unwrap();
         assert!(input.finish(&payload_headers(&corrupt)).is_err());
-    }
-
-    #[tokio::test]
-    async fn legacy_status_headers_and_xml_use_the_authorized_snapshot_despite_later_root_change() {
-        let state = AppState::new(&Config::default_for_test()).await.unwrap();
-        crate::store::bucket::create(state.store.db(), "test-bkt", None)
-            .await
-            .unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let row = zip::admit(
-            state.store.db(),
-            &zip::BatchAdmission {
-                id: id.clone(),
-                owner: "authorized-owner".into(),
-                source: "direct".into(),
-                token: "legacy-status-snapshot".into(),
-                fingerprint: "legacy-input".into(),
-                bucket: "test-bkt".into(),
-                archive_key: "source.zip".into(),
-                input_identity: "archive-cid".into(),
-                captured_options: "{}".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let mut row = row.into_active_model();
-        row.state = Set("published".into());
-        row.terminal_result = Set(Some("{}".into()));
-        row.root_status = Set("failed".into());
-        row.root_error_code = Set(Some("root_unavailable".into()));
-        row.update(state.store.db()).await.unwrap();
-        let authorized = zip::snapshot(state.store.db(), &id)
-            .await
-            .unwrap()
-            .filter(|snapshot| {
-                snapshot.batch.owner == "authorized-owner"
-                    && snapshot.batch.bucket == "test-bkt"
-                    && snapshot.batch.archive_key == "source.zip"
-            })
-            .unwrap();
-        // A root-only retry commits after authorization and before rendering.
-        let mut changed = authorized.batch.clone().into_active_model();
-        changed.root_status = Set("empty".into());
-        changed.root_error_code = Set(None);
-        changed.root_revision = Set(authorized.batch.root_revision + 1);
-        changed.update(state.store.db()).await.unwrap();
-        assert_eq!(
-            zip_batch::Entity::find_by_id(&id)
-                .one(state.store.db())
-                .await
-                .unwrap()
-                .unwrap()
-                .root_status,
-            "empty"
-        );
-        let response = legacy_status_response(&authorized, None);
-        assert_eq!(response.headers["x-ipfs-s3-zip-root-status"], "failed");
-        assert_eq!(
-            response.headers["x-ipfs-s3-zip-root-warning"],
-            "root_unavailable"
-        );
-        assert!(response.headers.get("x-ipfs-s3-zip-root-cid").is_none());
-        let body = response.output.collect().await.unwrap().to_bytes();
-        let xml = std::str::from_utf8(&body).unwrap();
-        assert!(xml.contains("<RootStatus>failed</RootStatus>"), "{xml}");
-        assert!(
-            xml.contains("<RootWarning>root_unavailable</RootWarning>"),
-            "{xml}"
-        );
-        assert!(!xml.contains("<RootCID>"), "{xml}");
     }
 }

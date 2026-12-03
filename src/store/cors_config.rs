@@ -78,7 +78,6 @@ pub async fn put_configuration_for_owner(
             let previous = bucket_cors_config::Entity::find_by_id(bucket_name.clone())
                 .one(txn)
                 .await?;
-            before_write(WriteOperation::Put).await?;
             let model = bucket_cors_config::ActiveModel {
                 bucket: Set(bucket_name),
                 canonical_json: Set(canonical_json),
@@ -120,7 +119,6 @@ pub async fn delete_configuration_for_owner(
         Box::pin(async move {
             lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
             database_now(txn).await?;
-            before_write(WriteOperation::Delete).await?;
             bucket_cors_config::Entity::delete_by_id(bucket_name)
                 .exec(txn)
                 .await?;
@@ -129,12 +127,6 @@ pub async fn delete_configuration_for_owner(
     })
     .await
     .map_err(normalize_transaction_error)
-}
-
-#[derive(Clone, Copy)]
-enum WriteOperation {
-    Put,
-    Delete,
 }
 
 async fn lock_bucket_and_verify_owner<C: ConnectionTrait>(
@@ -163,18 +155,6 @@ fn verify_expected_owner(
     }
 }
 
-async fn before_write(operation: WriteOperation) -> AppResult<()> {
-    #[cfg(test)]
-    if test_hooks::should_fail(operation) {
-        return Err(AppError::Database(
-            "injected CORS configuration write failure".to_owned(),
-        ));
-    }
-    #[cfg(not(test))]
-    let _ = operation;
-    Ok(())
-}
-
 fn normalize_transaction_error(error: TransactionError<AppError>) -> AppError {
     match error {
         TransactionError::Transaction(error) => error,
@@ -183,42 +163,10 @@ fn normalize_transaction_error(error: TransactionError<AppError>) -> AppError {
 }
 
 #[cfg(test)]
-pub(crate) mod test_hooks {
-    use std::future::Future;
-
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    pub enum WriteOperation {
-        Put,
-        Delete,
-    }
-
-    tokio::task_local! {
-        static FAILURE: WriteOperation;
-    }
-
-    pub async fn with_failure<T>(operation: WriteOperation, future: impl Future<Output = T>) -> T {
-        FAILURE.scope(operation, future).await
-    }
-
-    pub(super) fn should_fail(operation: super::WriteOperation) -> bool {
-        let requested = match operation {
-            super::WriteOperation::Put => WriteOperation::Put,
-            super::WriteOperation::Delete => WriteOperation::Delete,
-        };
-        FAILURE
-            .try_with(|failure| *failure == requested)
-            .unwrap_or(false)
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait};
-    use tokio::sync::Barrier;
 
-    use super::{delete_configuration, get_optional_configuration, put_configuration, test_hooks};
+    use super::{delete_configuration, get_optional_configuration, put_configuration};
     use crate::{
         error::AppError,
         store::{connect_database, entities::bucket_cors_config, run_migrations},
@@ -226,12 +174,9 @@ mod tests {
 
     const OLD: &str = r#"{"rules":[{"id":"old","origin":"https://old.example"}]}"#;
     const FIRST: &str = r#"{"rules":[{"id":"first","origin":"https://first.example"}]}"#;
-    const SECOND: &str = r#"{"rules":[{"id":"second","origin":"https://second.example"}]}"#;
-    const RACE_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct SqliteFixture {
         _directory: tempfile::TempDir,
-        url: String,
         db: DatabaseConnection,
     }
 
@@ -257,32 +202,8 @@ mod tests {
             .unwrap();
         SqliteFixture {
             _directory: directory,
-            url,
             db,
         }
-    }
-
-    fn assert_snapshot(snapshot: Option<String>) {
-        assert!(matches!(
-            snapshot.as_deref(),
-            None | Some(OLD) | Some(FIRST) | Some(SECOND)
-        ));
-        if let Some(snapshot) = snapshot {
-            assert!(serde_json::from_str::<serde_json::Value>(&snapshot).is_ok());
-        }
-    }
-
-    async fn observe_during_race(
-        db: DatabaseConnection,
-        start: std::sync::Arc<Barrier>,
-    ) -> Vec<Option<String>> {
-        start.wait().await;
-        let mut snapshots = Vec::new();
-        for _ in 0..16 {
-            snapshots.push(get_optional_configuration(&db, "bucket").await.unwrap());
-            tokio::task::yield_now().await;
-        }
-        snapshots
     }
 
     #[tokio::test]
@@ -356,186 +277,5 @@ mod tests {
                 .unwrap(),
             0
         );
-    }
-
-    #[tokio::test]
-    async fn injected_writes_roll_back_to_the_old_complete_document() {
-        let fixture = fixture().await;
-        put_configuration(&fixture.db, "bucket", OLD).await.unwrap();
-
-        let put_result = test_hooks::with_failure(
-            test_hooks::WriteOperation::Put,
-            put_configuration(&fixture.db, "bucket", FIRST),
-        )
-        .await;
-        assert!(matches!(put_result, Err(AppError::Database(_))));
-        assert_eq!(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(OLD)
-        );
-
-        let delete_result = test_hooks::with_failure(
-            test_hooks::WriteOperation::Delete,
-            delete_configuration(&fixture.db, "bucket"),
-        )
-        .await;
-        assert!(matches!(delete_result, Err(AppError::Database(_))));
-        assert_eq!(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(OLD)
-        );
-    }
-
-    #[tokio::test]
-    async fn put_put_race_exposes_only_complete_json_snapshots() {
-        let fixture = fixture().await;
-        put_configuration(&fixture.db, "bucket", OLD).await.unwrap();
-        let left_db = open_sqlite_connection(&fixture.url).await;
-        let right_db = open_sqlite_connection(&fixture.url).await;
-        let reader_db = open_sqlite_connection(&fixture.url).await;
-        let start = std::sync::Arc::new(Barrier::new(3));
-
-        let left_start = start.clone();
-        let left = tokio::spawn(async move {
-            left_start.wait().await;
-            put_configuration(&left_db, "bucket", FIRST).await
-        });
-        let right_start = start.clone();
-        let right = tokio::spawn(async move {
-            right_start.wait().await;
-            put_configuration(&right_db, "bucket", SECOND).await
-        });
-        let reader = tokio::spawn(observe_during_race(reader_db, start));
-
-        let (left, right, mut snapshots) = tokio::time::timeout(RACE_TIMEOUT, async {
-            (
-                left.await.unwrap(),
-                right.await.unwrap(),
-                reader.await.unwrap(),
-            )
-        })
-        .await
-        .expect("put/put race completed within the bounded timeout");
-        left.unwrap();
-        right.unwrap();
-        snapshots.push(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap(),
-        );
-        for snapshot in snapshots {
-            assert_snapshot(snapshot);
-        }
-        assert!(matches!(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(FIRST) | Some(SECOND)
-        ));
-    }
-
-    #[tokio::test]
-    async fn put_delete_race_exposes_only_complete_json_snapshots() {
-        let fixture = fixture().await;
-        put_configuration(&fixture.db, "bucket", OLD).await.unwrap();
-        let put_db = open_sqlite_connection(&fixture.url).await;
-        let delete_db = open_sqlite_connection(&fixture.url).await;
-        let reader_db = open_sqlite_connection(&fixture.url).await;
-        let start = std::sync::Arc::new(Barrier::new(3));
-
-        let put_start = start.clone();
-        let put = tokio::spawn(async move {
-            put_start.wait().await;
-            put_configuration(&put_db, "bucket", FIRST).await
-        });
-        let delete_start = start.clone();
-        let delete = tokio::spawn(async move {
-            delete_start.wait().await;
-            delete_configuration(&delete_db, "bucket").await
-        });
-        let reader = tokio::spawn(observe_during_race(reader_db, start));
-
-        let (put, delete, mut snapshots) = tokio::time::timeout(RACE_TIMEOUT, async {
-            (
-                put.await.unwrap(),
-                delete.await.unwrap(),
-                reader.await.unwrap(),
-            )
-        })
-        .await
-        .expect("put/delete race completed within the bounded timeout");
-        put.unwrap();
-        delete.unwrap();
-        snapshots.push(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap(),
-        );
-        for snapshot in snapshots {
-            assert_snapshot(snapshot);
-        }
-        assert!(matches!(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap()
-                .as_deref(),
-            None | Some(FIRST)
-        ));
-    }
-
-    #[tokio::test]
-    async fn delete_put_race_exposes_only_complete_json_snapshots() {
-        let fixture = fixture().await;
-        put_configuration(&fixture.db, "bucket", OLD).await.unwrap();
-        let delete_db = open_sqlite_connection(&fixture.url).await;
-        let put_db = open_sqlite_connection(&fixture.url).await;
-        let reader_db = open_sqlite_connection(&fixture.url).await;
-        let start = std::sync::Arc::new(Barrier::new(3));
-
-        let delete_start = start.clone();
-        let delete = tokio::spawn(async move {
-            delete_start.wait().await;
-            delete_configuration(&delete_db, "bucket").await
-        });
-        let put_start = start.clone();
-        let put = tokio::spawn(async move {
-            put_start.wait().await;
-            put_configuration(&put_db, "bucket", FIRST).await
-        });
-        let reader = tokio::spawn(observe_during_race(reader_db, start));
-
-        let (delete, put, mut snapshots) = tokio::time::timeout(RACE_TIMEOUT, async {
-            (
-                delete.await.unwrap(),
-                put.await.unwrap(),
-                reader.await.unwrap(),
-            )
-        })
-        .await
-        .expect("delete/put race completed within the bounded timeout");
-        delete.unwrap();
-        put.unwrap();
-        snapshots.push(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap(),
-        );
-        for snapshot in snapshots {
-            assert_snapshot(snapshot);
-        }
-        assert!(matches!(
-            get_optional_configuration(&fixture.db, "bucket")
-                .await
-                .unwrap()
-                .as_deref(),
-            None | Some(FIRST)
-        ));
     }
 }

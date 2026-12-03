@@ -9,19 +9,12 @@ use crate::{
     store::import::ownership::{StandardMutationGuard, renew_standard_mutation_in_transaction},
 };
 
-#[cfg(test)]
-pub(crate) static RENEW_EVERY_CHECKPOINT_FOR_BATCH: std::sync::Mutex<
-    std::collections::BTreeSet<String>,
-> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-
 /// Revisits only the source destination/lease and, after the original batch
 /// lock, its current root build. No lock frontier is discovered here.
 pub(crate) struct PublicationLease<'a> {
     guard: Option<&'a StandardMutationGuard>,
     root: Option<&'a RootClaim>,
     renewed_at: Instant,
-    #[cfg(test)]
-    every_checkpoint: bool,
     #[cfg(test)]
     stall_standard_renewal: bool,
 }
@@ -36,11 +29,6 @@ impl<'a> PublicationLease<'a> {
             guard,
             root: None,
             renewed_at: Instant::now(),
-            #[cfg(test)]
-            every_checkpoint: RENEW_EVERY_CHECKPOINT_FOR_BATCH
-                .lock()
-                .unwrap()
-                .contains(_batch_id),
             #[cfg(test)]
             stall_standard_renewal: false,
         };
@@ -67,8 +55,6 @@ impl<'a> PublicationLease<'a> {
 
     pub(crate) async fn checkpoint<C: ConnectionTrait>(&mut self, tx: &C) -> AppResult<()> {
         let due = self.renewed_at.elapsed() >= Duration::from_secs(30);
-        #[cfg(test)]
-        let due = due || self.every_checkpoint;
         if self.guard.is_some() && due {
             self.renew(tx).await?;
         }

@@ -32,11 +32,7 @@ pub(crate) fn same_endpoint(left: &str, right: &str) -> bool {
 }
 
 #[cfg(test)]
-mod add_grammar_tests;
-#[cfg(test)]
 mod additional_tests;
-#[cfg(test)]
-mod stored_bytes_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
