@@ -4,8 +4,6 @@ use sea_orm::{
 };
 
 use super::migrations;
-#[cfg(any(test, feature = "historical-fixtures"))]
-pub(crate) mod import_requests;
 pub(crate) mod postgres;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
