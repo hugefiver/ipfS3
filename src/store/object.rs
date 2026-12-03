@@ -247,7 +247,7 @@ pub(crate) async fn set_only_latest<C: ConnectionTrait>(
         ));
     }
 
-    let expected_current = if let Some(object_id) = object_id {
+    if let Some(object_id) = object_id {
         let updated = object::Entity::update_many()
             .col_expr(object::Column::IsLatest, Expr::value(true))
             .filter(object::Column::Id.eq(object_id))
@@ -261,21 +261,6 @@ pub(crate) async fn set_only_latest<C: ConnectionTrait>(
                 "selected object changed while rebuilding current projection".to_owned(),
             ));
         }
-        1
-    } else {
-        0
-    };
-
-    let current_count = object::Entity::find()
-        .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
-        .count(db)
-        .await?;
-    if current_count != expected_current {
-        return Err(AppError::Internal(
-            "current object projection verification failed".to_owned(),
-        ));
     }
     Ok(())
 }
