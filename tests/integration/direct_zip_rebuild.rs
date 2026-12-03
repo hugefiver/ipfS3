@@ -1,11 +1,12 @@
 use async_zip::base::read::mem::ZipFileReader;
 use http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::json;
 
 use super::{
     common::{
-        FIRST_ENTRY_BYTES, PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, SECOND_ENTRY_BYTES,
-        listed_db_keys, scripted, signed_put,
+        PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, SECOND_ENTRY_BYTES, listed_db_keys, scripted,
+        signed_put,
     },
     direct_zip::mock_local_file,
 };
@@ -14,17 +15,20 @@ use crate::support::{decompress::start_harness, sigv4::send_sigv4};
 const SELECTOR: &str = "ipfs3-zip-rebuild";
 
 #[tokio::test]
-async fn rebuild_reads_all_sources_before_sending_a_zip_in_manifest_order() {
+async fn rebuild_validates_all_sources_then_streams_a_zip_in_manifest_order() {
+    let mut first_entry = vec![0; 256 * 1024];
+    StdRng::seed_from_u64(0).fill_bytes(&mut first_entry);
+    let first_entry = first_entry.as_slice();
     let h = start_harness(scripted(
         &[PIN_CID_ENTRY1, PIN_CID_ENTRY2],
         vec![
-            (PIN_CID_ENTRY1, FIRST_ENTRY_BYTES.to_vec()),
+            (PIN_CID_ENTRY1, first_entry.to_vec()),
             (PIN_CID_ENTRY2, SECOND_ENTRY_BYTES.to_vec()),
         ],
     ))
     .await;
     for (name, cid, bytes) in [
-        ("first", PIN_CID_ENTRY1, FIRST_ENTRY_BYTES),
+        ("first", PIN_CID_ENTRY1, first_entry),
         ("download.zip", PIN_CID_ENTRY2, SECOND_ENTRY_BYTES),
     ] {
         assert_eq!(
@@ -58,7 +62,7 @@ async fn rebuild_reads_all_sources_before_sending_a_zip_in_manifest_order() {
     };
     let mut files = json!({"files": [
         {"path":"z.txt", "cid":PIN_CID_ENTRY2, "size":SECOND_ENTRY_BYTES.len()},
-        {"path":"a/猫.txt", "cid":PIN_CID_PART, "size":FIRST_ENTRY_BYTES.len()}
+        {"path":"a/猫.txt", "cid":PIN_CID_PART, "size":first_entry.len()}
     ]});
     let unavailable = post(files.clone()).await;
     assert_eq!(unavailable.status(), StatusCode::NOT_FOUND);
@@ -80,12 +84,9 @@ async fn rebuild_reads_all_sources_before_sending_a_zip_in_manifest_order() {
         .await
         .unwrap();
     assert_eq!(reader.file().entries().len(), 2);
-    for (i, (name, expected)) in [
-        ("z.txt", SECOND_ENTRY_BYTES),
-        ("a/猫.txt", FIRST_ENTRY_BYTES),
-    ]
-    .into_iter()
-    .enumerate()
+    for (i, (name, expected)) in [("z.txt", SECOND_ENTRY_BYTES), ("a/猫.txt", first_entry)]
+        .into_iter()
+        .enumerate()
     {
         let mut entry = reader.reader_with_entry(i).await.unwrap();
         assert_eq!(entry.entry().compression(), async_zip::Compression::Deflate);
@@ -115,7 +116,7 @@ async fn rebuild_reads_all_sources_before_sending_a_zip_in_manifest_order() {
     assert_eq!(listed_db_keys(&h).await, ["download.zip", "first"]);
     assert_eq!(
         h.captured_add_file_bytes(),
-        [FIRST_ENTRY_BYTES, SECOND_ENTRY_BYTES]
+        [first_entry, SECOND_ENTRY_BYTES]
     );
 }
 

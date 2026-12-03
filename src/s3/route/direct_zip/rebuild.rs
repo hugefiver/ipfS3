@@ -1,7 +1,7 @@
-use std::io::{self, Write};
+use std::io;
 
-use bytes::Bytes;
-use flate2::{Compression, Crc, write::DeflateEncoder};
+use bytes::{Buf, Bytes};
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use futures_util::{Stream, TryStreamExt};
 use http::{HeaderMap, HeaderValue, header};
 use s3s::{Body, S3Request, S3Response, S3Result, dto::StreamingBlob};
@@ -91,32 +91,40 @@ fn archive(kubo: KuboClient, files: Vec<File>) -> impl Stream<Item = io::Result<
 
             let mut source = crate::kubo::cat::stream_cat(&kubo, &file.cid, None).await
                 .map_err(|_| crate::error::kubo_stream_error())?;
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-            let mut crc = Crc::new();
+            let mut deflater = None;
+            let mut input = Bytes::new();
             let mut remaining = size;
+            let mut eof = false;
             let data_start = offset;
-            while let Some(chunk) = source.try_next().await? {
-                remaining = remaining.checked_sub(chunk.len() as u64)
-                    .ok_or_else(crate::error::kubo_stream_error)?;
-                for part in chunk.chunks(64 * 1024) {
-                    crc.update(part);
-                    encoder.write_all(part)?;
-                    if !encoder.get_ref().is_empty() {
-                        let bytes = Bytes::from(std::mem::take(encoder.get_mut()));
-                        offset += bytes.len() as u64;
-                        yield bytes;
+            let crc = loop {
+                if input.is_empty() && !eof {
+                    match source.try_next().await? {
+                        Some(bytes) if bytes.is_empty() => continue,
+                        Some(bytes) => {
+                            remaining = remaining.checked_sub(bytes.len() as u64)
+                                .ok_or_else(crate::error::kubo_stream_error)?;
+                            input = bytes;
+                        }
+                        None if remaining == 0 => eof = true,
+                        None => Err(crate::error::kubo_stream_error())?,
                     }
                 }
-            }
-            if remaining != 0 {
-                Err(crate::error::kubo_stream_error())?;
-            }
-            let tail = Bytes::from(encoder.finish()?);
-            offset += tail.len() as u64;
-            if !tail.is_empty() {
-                yield tail;
-            }
-            let entry = records::Entry { offset: start, size, compressed: offset - data_start, crc: crc.sum() };
+
+                // A dropped response can leave only one bounded CPU job.
+                let (next, rest, output, status) =
+                    tokio::task::spawn_blocking(move || deflate_block(deflater, input, eof))
+                        .await.map_err(io::Error::other)??;
+                if !output.is_empty() {
+                    offset += output.len() as u64;
+                    yield output;
+                }
+                if status == Status::StreamEnd {
+                    break next.crc.sum();
+                }
+                deflater = Some(next);
+                input = rest;
+            };
+            let entry = records::Entry { offset: start, size, compressed: offset - data_start, crc };
             let descriptor = entry.descriptor();
             offset += descriptor.len() as u64;
             central.push(entry.central(&file.path));
@@ -129,4 +137,39 @@ fn archive(kubo: KuboClient, files: Vec<File>) -> impl Stream<Item = io::Result<
         }
         yield records::end(count, directory_start, offset - directory_start);
     }
+}
+
+struct Deflater {
+    codec: Compress,
+    crc: Crc,
+}
+
+fn deflate_block(
+    deflater: Option<Deflater>,
+    mut input: Bytes,
+    eof: bool,
+) -> io::Result<(Deflater, Bytes, Bytes, Status)> {
+    const BLOCK_SIZE: usize = 64 * 1024;
+    let mut deflater = deflater.unwrap_or_else(|| Deflater {
+        codec: Compress::new(Compression::fast(), false),
+        crc: Crc::new(),
+    });
+    let mut output = Vec::with_capacity(BLOCK_SIZE);
+    let flush = if eof {
+        FlushCompress::Finish
+    } else {
+        FlushCompress::None
+    };
+    let before = deflater.codec.total_in();
+    let status = deflater
+        .codec
+        .compress_vec(&input[..input.len().min(BLOCK_SIZE)], &mut output, flush)
+        .map_err(io::Error::other)?;
+    let consumed = (deflater.codec.total_in() - before) as usize;
+    if consumed == 0 && output.is_empty() && status != Status::StreamEnd {
+        return Err(io::Error::other("Deflate made no progress"));
+    }
+    deflater.crc.update(&input[..consumed]);
+    input.advance(consumed);
+    Ok((deflater, input, Bytes::from(output), status))
 }

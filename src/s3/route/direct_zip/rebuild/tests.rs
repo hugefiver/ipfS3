@@ -50,7 +50,7 @@ fn file(name: &str, size: i64) -> File {
 }
 
 #[tokio::test]
-async fn a_late_source_error_never_emits_an_end_record() {
+async fn a_late_source_error_never_emits_the_central_directory() {
     for bad in [
         ResponseTemplate::new(200).set_body_string("xx"),
         ResponseTemplate::new(200).set_body_string(""),
@@ -69,15 +69,17 @@ async fn a_late_source_error_never_emits_an_end_record() {
         }
         let mut stream = Box::pin(archive(
             KuboClient::new(server.uri()),
-            vec![file("first", 1), file("bad", 1)],
+            vec![file("first", 1), file("bad", 1), file("next", 1)],
         ));
         let mut partial = vec![];
         while let Ok(bytes) = stream.next().await.expect("must fail before clean EOF") {
             partial.extend_from_slice(&bytes);
         }
         assert!(partial.windows(4).any(|s| s == b"PK\x07\x08"));
+        assert!(!partial.windows(4).any(|s| s == b"PK\x01\x02"));
         assert!(!partial.windows(4).any(|s| s == b"PK\x05\x06"));
         assert!(stream.next().await.is_none());
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
 
@@ -94,6 +96,15 @@ async fn dropping_the_response_leaves_unconsumed_sources_unopened() {
         KuboClient::new(server.uri()),
         vec![file("first", 1), file("next", 1)],
     ));
+    assert!(
+        stream
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with(b"PK\x03\x04")
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
     while !stream
         .next()
         .await

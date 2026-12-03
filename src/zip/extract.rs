@@ -427,9 +427,9 @@ where
     }
 }
 
-fn budget_rejection(reported_max: u64) -> S3Error {
+fn budget_rejection(max_decompressed_bytes: u64) -> S3Error {
     crate::error::AppError::ZipArchiveRejected(format!(
-        "archive expands beyond the {reported_max} byte decompression limit"
+        "archive expands beyond the {max_decompressed_bytes} byte decompression limit"
     ))
     .into()
 }
@@ -441,9 +441,9 @@ fn entry_budget_rejection() -> S3Error {
     .into()
 }
 
-fn limit_error(kind: BudgetKind, reported_max: u64) -> S3Error {
+fn limit_error(kind: BudgetKind, max_decompressed_bytes: u64) -> S3Error {
     match kind {
-        BudgetKind::Archive => budget_rejection(reported_max),
+        BudgetKind::Archive => budget_rejection(max_decompressed_bytes),
         BudgetKind::Entry => entry_budget_rejection(),
     }
 }
@@ -601,14 +601,7 @@ where
     E: std::error::Error + Send + Sync + 'static,
     O: ExtractionObserver,
 {
-    let extraction = extract_observed_with_limits(
-        state,
-        target_prefix,
-        stream,
-        observer,
-        limits,
-        limits.max_decompressed_bytes,
-    );
+    let extraction = extract_observed_with_limits(state, target_prefix, stream, observer, limits);
     if let Some(deadline) = limits.processing_deadline {
         tokio::time::timeout(deadline, extraction)
             .await
@@ -647,15 +640,7 @@ where
         max_metadata_bytes: limits.bytes,
         ..ZipExtractionLimits::default()
     };
-    extract_observed_with_limits(
-        state,
-        target_prefix,
-        stream,
-        observer,
-        limits,
-        MAX_DECOMPRESSED_ARCHIVE_BYTES,
-    )
-    .await
+    extract_observed_with_limits(state, target_prefix, stream, observer, limits).await
 }
 
 async fn extract_observed_with_limits<S, E, O>(
@@ -664,7 +649,6 @@ async fn extract_observed_with_limits<S, E, O>(
     stream: S,
     observer: &mut O,
     limits: ZipExtractionLimits,
-    reported_max: u64,
 ) -> Result<ExtractOutcome, ObservedExtractionError<O::Error>>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
@@ -849,7 +833,7 @@ where
                     Err(CopyFailure::BudgetExceeded(kind)) => {
                         return Err(ObservedExtractionError::Limit(limit_error(
                             kind,
-                            reported_max,
+                            limits.max_decompressed_bytes,
                         )));
                     }
                     Err(CopyFailure::Observer(error)) => {
@@ -956,7 +940,7 @@ where
                     Err(CopyFailure::BudgetExceeded(kind)) => {
                         return Err(ObservedExtractionError::Limit(limit_error(
                             kind,
-                            reported_max,
+                            limits.max_decompressed_bytes,
                         )));
                     }
                     Err(CopyFailure::Observer(error)) => {
@@ -1029,7 +1013,7 @@ where
             Err(EntryTransferError::BudgetExceeded(kind)) => {
                 return Err(ObservedExtractionError::Limit(limit_error(
                     kind,
-                    reported_max,
+                    limits.max_decompressed_bytes,
                 )));
             }
             Err(EntryTransferError::Observer(error)) => {
@@ -1222,7 +1206,10 @@ mod tests {
             &mut observer,
         )
         .await;
-        assert!(matches!(error, Err(ObservedExtractionError::Limit(_))));
+        let Err(ObservedExtractionError::Limit(error)) = error else {
+            panic!("expected a single-entry limit rejection: {error:?}");
+        };
+        assert!(error.message().unwrap().contains("single-entry"));
         assert_eq!(observer.bytes, 5);
         assert!(requests_for(&kubo).await.iter().all(|request| {
             request.url.path() != "/api/v0/pin/add"
@@ -1946,12 +1933,8 @@ mod tests {
             .message()
             .expect("budget rejection must have a message");
         assert!(
-            message.contains(&super::MAX_DECOMPRESSED_ARCHIVE_BYTES.to_string()),
-            "wrapper-visible message must retain the global limit: {message}"
-        );
-        assert!(
-            !message.contains("the 7 byte decompression limit"),
-            "custom limits must not change the compatibility message: {message}"
+            message.contains("the 7 byte decompression limit"),
+            "{message}"
         );
         assert_kubo_call_counts(&server, 1, 1).await;
         assert!(
@@ -2256,8 +2239,10 @@ mod tests {
         let message = archive_error
             .message()
             .expect("budget rejection must have a message");
-        assert!(message.contains(&super::MAX_DECOMPRESSED_ARCHIVE_BYTES.to_string()));
-        assert!(!message.contains("the 2 byte decompression limit"));
+        assert!(
+            message.contains("the 2 byte decompression limit"),
+            "{message}"
+        );
         let requests = requests_for(&kubo).await;
         assert!(
             requests
