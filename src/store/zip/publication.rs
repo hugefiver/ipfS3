@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     error::{AppError, AppResult},
-    store::entities::{object_version, zip_batch, zip_root_reference},
+    store::entities::{object_version, zip_batch, zip_manifest_entry, zip_root_reference},
 };
 
 #[derive(Clone, Debug)]
@@ -76,10 +76,10 @@ pub enum RootOutcome {
 async fn bind_versions(
     tx: &DatabaseTransaction,
     batch: &zip_batch::Model,
+    entries: &[zip_manifest_entry::Model],
     bindings: &[VersionBinding],
     mut maintenance: Option<&mut super::publication_lease::PublicationLease<'_>>,
 ) -> AppResult<(usize, usize)> {
-    let entries = manifest::entries(tx, &batch.id).await?;
     let successes = entries.iter().filter(|e| e.cid.is_some()).count();
     if successes != bindings.len() {
         return Err(invalid());
@@ -99,17 +99,14 @@ async fn bind_versions(
         if entry.version_row_id.is_some() || binding.version_row_id.is_empty() {
             return Err(stale());
         }
-        resolved.push(((*entry).clone(), binding.version_row_id.clone()));
+        resolved.push((*entry, binding.version_row_id.as_str()));
     }
     const PARAMS: usize = 900;
     for chunk in resolved.chunks(PARAMS) {
         if let Some(lease) = maintenance.as_deref_mut() {
             lease.checkpoint(tx).await?;
         }
-        let values = chunk
-            .iter()
-            .map(|(_, id)| id.clone().into())
-            .collect::<Vec<_>>();
+        let values = chunk.iter().map(|(_, id)| (*id).into()).collect::<Vec<_>>();
         let slots = (1..=chunk.len())
             .map(|index| format!("${index}"))
             .collect::<Vec<_>>()
@@ -145,7 +142,7 @@ async fn bind_versions(
         for (entry, id) in chunk {
             let key = entry.object_key.as_deref().ok_or_else(invalid)?;
             let Some((version_bucket, version_key, kind, object_bucket, object_key, cid, size)) =
-                actual.get(id)
+                actual.get(*id)
             else {
                 return Err(stale());
             };
@@ -170,13 +167,23 @@ async fn bind_versions(
         for (entry, version) in chunk {
             values.push(entry.path.clone().into());
             let path = values.len();
-            values.push(version.clone().into());
+            values.push((*version).into());
             tuples.push(format!("(${path},${})", values.len()));
         }
-        let result = tx.execute(Statement::from_sql_and_values(tx.get_database_backend(), format!(
-            "WITH changes(path,version_row_id) AS (VALUES {}) UPDATE zip_manifest_entries SET version_row_id=(SELECT c.version_row_id FROM changes c WHERE c.path=zip_manifest_entries.path) WHERE batch_id=$1 AND version_row_id IS NULL AND EXISTS (SELECT 1 FROM changes c WHERE c.path=zip_manifest_entries.path)",
-            tuples.join(",")
-        ), values)).await?;
+        let result = tx
+            .execute(Statement::from_sql_and_values(
+                tx.get_database_backend(),
+                format!(
+                    "WITH changes(path,version_row_id) AS (VALUES {}) \
+             UPDATE zip_manifest_entries AS e SET version_row_id=c.version_row_id FROM changes c \
+             JOIN object_versions v ON v.id=c.version_row_id JOIN objects o ON o.id=v.object_id \
+             WHERE e.batch_id=$1 AND e.path=c.path AND e.version_row_id IS NULL \
+             AND e.object_key=v.key AND e.cid=o.cid AND e.size=o.size",
+                    tuples.join(",")
+                ),
+                values,
+            ))
+            .await?;
         if result.rows_affected() != chunk.len() as u64 {
             return Err(stale());
         }
@@ -202,7 +209,7 @@ async fn root_fields(
                 if claim.batch_id != batch.id {
                     return Err(stale());
                 }
-                let build = root::current_claim(tx, claim).await?;
+                let build = root::current_claim(tx, batch, claim).await?;
                 if matches!(build.status.as_str(), "unknown" | "failed") {
                     return Err(stale());
                 }
@@ -239,7 +246,7 @@ async fn root_fields(
             {
                 return Err(stale());
             }
-            let build = root::current_claim(tx, &claim).await?;
+            let build = root::current_claim(tx, batch, &claim).await?;
             if matches!(build.status.as_str(), "unknown" | "failed") {
                 return Err(stale());
             }
@@ -257,7 +264,7 @@ async fn root_fields(
             {
                 return Err(stale());
             }
-            let build = root::current_claim(tx, &claim).await?;
+            let build = root::current_claim(tx, batch, &claim).await?;
             if build.status != "verified" {
                 return Err(stale());
             }
@@ -613,175 +620,70 @@ pub async fn publish(
     terminal_result: &str,
     outcome: RootOutcome,
 ) -> AppResult<()> {
-    publish_with_maintenance(
+    let batch = super::batch::locked_open_batch(tx, id).await?;
+    let entries = manifest::entries(tx, id).await?;
+    publish_locked(
         tx,
-        id,
+        &batch,
+        &entries,
         bindings,
         source_published,
         terminal_result,
         outcome,
-        None,
         None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn publish_with_maintenance(
+pub(crate) async fn publish_locked(
     tx: &DatabaseTransaction,
-    id: &str,
+    batch: &zip_batch::Model,
+    entries: &[zip_manifest_entry::Model],
     bindings: &[VersionBinding],
     source_published: bool,
     terminal_result: &str,
     outcome: RootOutcome,
-    failed_claim: Option<&RootClaim>,
     mut maintenance: Option<&mut super::publication_lease::PublicationLease<'_>>,
 ) -> AppResult<()> {
     if !valid_terminal(terminal_result) {
         return Err(invalid());
     }
-    let batch = super::batch::locked_open_batch(tx, id).await?;
     if !batch.manifest_prepared {
         return Err(stale());
     }
-    verify_archive_binding(tx, &batch, terminal_result, source_published).await?;
+    verify_archive_binding(tx, batch, terminal_result, source_published).await?;
     let (successes, failures) =
-        bind_versions(tx, &batch, bindings, maintenance.as_deref_mut()).await?;
+        bind_versions(tx, batch, entries, bindings, maintenance.as_deref_mut()).await?;
     if let Some(lease) = maintenance {
         lease.checkpoint(tx).await?;
     }
-    let (status, error, cid) =
-        root_fields(tx, &batch, outcome, successes, failures, failed_claim).await?;
-    zip_batch::ActiveModel {
-        state: Set("published".into()),
-        source_published: Set(source_published),
-        terminal_result: Set(Some(terminal_result.into())),
-        root_status: Set(status),
-        root_error_code: Set(error),
-        root_cid: Set(cid),
-        updated_at: Set(Utc::now()),
-        ..batch.into()
-    }
-    .update(tx)
-    .await?;
-    Ok(())
-}
-
-/// Recheck the externally visible ZIP settlement after all caller-side authority writes.
-pub(crate) async fn verify_published(
-    tx: &DatabaseTransaction,
-    before: &zip_batch::Model,
-    expected_entries: &[crate::store::entities::zip_manifest_entry::Model],
-    bindings: &[VersionBinding],
-    source_published: bool,
-    terminal_result: &str,
-    outcome: &RootOutcome,
-) -> AppResult<()> {
-    let batch = zip_batch::Entity::find_by_id(&before.id)
-        .one(tx)
-        .await?
-        .ok_or_else(stale)?;
-    if batch.state != "published"
-        || batch.source_published != source_published
-        || batch.terminal_result.as_deref() != Some(terminal_result)
-        || batch.owner != before.owner
-        || batch.source != before.source
-        || batch.token != before.token
-        || batch.fingerprint != before.fingerprint
-        || batch.bucket != before.bucket
-        || batch.archive_key != before.archive_key
-        || batch.input_identity != before.input_identity
-        || batch.captured_options != before.captured_options
-        || batch.manifest_prepared != before.manifest_prepared
-        || batch.root_revision != before.root_revision
-        || batch.root_epoch != before.root_epoch
-        || batch.created_at != before.created_at
-    {
+    let (status, error, cid) = root_fields(tx, batch, outcome, successes, failures, None).await?;
+    use sea_orm::sea_query::Expr;
+    let changed = zip_batch::Entity::update_many()
+        .col_expr(zip_batch::Column::State, Expr::value("published"))
+        .col_expr(
+            zip_batch::Column::SourcePublished,
+            Expr::value(source_published),
+        )
+        .col_expr(
+            zip_batch::Column::TerminalResult,
+            Expr::value(terminal_result),
+        )
+        .col_expr(zip_batch::Column::RootStatus, Expr::value(status))
+        .col_expr(zip_batch::Column::RootErrorCode, Expr::value(error))
+        .col_expr(zip_batch::Column::RootCid, Expr::value(cid))
+        .col_expr(zip_batch::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(zip_batch::Column::Id.eq(&batch.id))
+        .filter(zip_batch::Column::State.eq("open"))
+        .filter(zip_batch::Column::ManifestPrepared.eq(true))
+        .filter(zip_batch::Column::SourcePublished.eq(batch.source_published))
+        .filter(zip_batch::Column::RootRevision.eq(batch.root_revision))
+        .filter(zip_batch::Column::RootEpoch.eq(batch.root_epoch))
+        .exec(tx)
+        .await?;
+    if changed.rows_affected != 1 {
         return Err(stale());
-    }
-    let entries = manifest::entries(tx, &before.id).await?;
-    let expected = expected_entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), entry))
-        .collect::<HashMap<_, _>>();
-    let versions = bindings
-        .iter()
-        .map(|binding| (binding.path.as_str(), binding.version_row_id.as_str()))
-        .collect::<HashMap<_, _>>();
-    if entries.len() != expected.len()
-        || versions.len() != bindings.len()
-        || expected_entries
-            .iter()
-            .filter(|entry| entry.cid.is_some())
-            .count()
-            != bindings.len()
-    {
-        return Err(stale());
-    }
-    for entry in &entries {
-        let prior = expected.get(entry.path.as_str()).ok_or_else(stale)?;
-        if (
-            &entry.batch_id,
-            &entry.object_key,
-            &entry.cid,
-            &entry.size,
-            &entry.error_code,
-            &entry.created_at,
-        ) != (
-            &prior.batch_id,
-            &prior.object_key,
-            &prior.cid,
-            &prior.size,
-            &prior.error_code,
-            &prior.created_at,
-        ) || entry.version_row_id.as_deref() != versions.get(entry.path.as_str()).copied()
-            || entry.cid.is_some() != entry.version_row_id.is_some()
-        {
-            return Err(stale());
-        }
-    }
-    let failures = expected_entries
-        .iter()
-        .filter(|entry| entry.cid.is_none())
-        .count();
-    match outcome {
-        RootOutcome::Disabled
-            if batch.root_status == "disabled"
-                && batch.root_cid.is_none()
-                && batch.root_error_code.is_none() => {}
-        RootOutcome::Empty
-            if batch.root_status == "empty"
-                && batch.root_cid.is_none()
-                && batch.root_error_code.is_none() => {}
-        RootOutcome::Failed { code } | RootOutcome::ClaimedFailed { code, .. }
-            if batch.root_status == "failed"
-                && batch.root_cid.is_none()
-                && batch.root_error_code.as_deref() == Some(*code) => {}
-        RootOutcome::Verified {
-            claim,
-            node_identity,
-            tier,
-            cid,
-        } if batch.root_status == if failures > 0 { "partial" } else { "complete" }
-            && batch.root_cid.as_deref() == Some(cid)
-            && batch.root_error_code.is_none() =>
-        {
-            let reference = zip_root_reference::Entity::find_by_id((
-                claim.batch_id.clone(),
-                claim.revision,
-                claim.epoch,
-                node_identity.clone(),
-                tier.clone(),
-                cid.clone(),
-            ))
-            .one(tx)
-            .await?
-            .ok_or_else(stale)?;
-            if reference.state != "adopted" || reference.verification_receipt.is_none() {
-                return Err(stale());
-            }
-        }
-        _ => return Err(stale()),
     }
     Ok(())
 }
@@ -850,15 +752,16 @@ impl RootClaim {
         terminal_result: &str,
         code: &'static str,
     ) -> AppResult<()> {
-        publish_with_maintenance(
+        publish(
             tx,
             &self.batch_id,
             bindings,
             source_published,
             terminal_result,
-            RootOutcome::Failed { code },
-            Some(self),
-            None,
+            RootOutcome::ClaimedFailed {
+                claim: self.clone(),
+                code,
+            },
         )
         .await
     }

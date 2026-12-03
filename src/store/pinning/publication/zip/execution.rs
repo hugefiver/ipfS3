@@ -2,17 +2,14 @@ use super::{CapturedZipPublication, ZipPublicationAuthority, capture::read_captu
 use crate::{
     error::AppResult,
     store::{
-        entities::zip_batch,
+        entities::{zip_batch, zip_manifest_entry},
         import::ownership::{self, StandardMutationGuard},
         object_version::PublicationResult,
         zip::{execution, import_intake},
     },
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait, QueryFilter,
-    Statement,
-};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, Statement};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
@@ -29,9 +26,7 @@ pub(super) async fn verify_ownership(
     source_guard: Option<&StandardMutationGuard>,
     settlement: &ZipExecutionSettlement,
 ) -> AppResult<execution::Snapshot> {
-    let snapshot = execution::read(tx, &claim.batch_id)
-        .await?
-        .ok_or_else(invalid)?;
+    let snapshot = execution::live(tx, claim).await?;
     if snapshot.id != request.batch_id
         || snapshot.owner != request.capture.origin().principal_id
         || snapshot.bucket != request.capture.bucket()
@@ -59,7 +54,7 @@ pub(super) async fn verify_ownership(
     {
         return Err(invalid());
     }
-    let guards = execution::read_targets(tx, claim).await?;
+    let guards = execution::targets_for_snapshot(tx, claim, &snapshot).await?;
     let keys = request
         .successes
         .iter()
@@ -124,11 +119,9 @@ pub(super) async fn verify_manifest(
     tx: &DatabaseTransaction,
     request: &CapturedZipPublication,
     snapshot: &execution::Snapshot,
+    row: &zip_batch::Model,
+    entries: &[zip_manifest_entry::Model],
 ) -> AppResult<()> {
-    let row = zip_batch::Entity::find_by_id(&request.batch_id)
-        .one(tx)
-        .await?
-        .ok_or_else(invalid)?;
     if row.source != snapshot.source
         || row.token != snapshot.token
         || row.captured_options != snapshot.captured_options
@@ -147,12 +140,7 @@ pub(super) async fn verify_manifest(
         } else {
             None
         };
-    let ZipPublicationAuthority::Execution {
-        claim,
-        source_guard,
-        ..
-    } = &request.authority
-    else {
+    let ZipPublicationAuthority::Execution { source_guard, .. } = &request.authority else {
         return Err(invalid());
     };
     if &stored_guard != source_guard {
@@ -166,15 +154,10 @@ pub(super) async fn verify_manifest(
     let rows = tx.query_all(Statement::from_sql_and_values(tx.get_database_backend(),
         format!("SELECT path,object_key,cid,size,error_code FROM zip_v2_manifest WHERE batch_id={placeholder}"),
         [request.batch_id.clone().into()])).await?;
-    let mut successes = BTreeSet::new();
-    let mut legacy = BTreeMap::new();
-    for row in crate::store::entities::zip_manifest_entry::Entity::find()
-        .filter(crate::store::entities::zip_manifest_entry::Column::BatchId.eq(&request.batch_id))
-        .all(tx)
-        .await?
-    {
-        legacy.insert(row.path.clone(), row);
-    }
+    let legacy: BTreeMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
     if legacy.len() != rows.len() {
         return Err(invalid());
     }
@@ -184,7 +167,7 @@ pub(super) async fn verify_manifest(
         let cid: Option<String> = row.try_get("", "cid")?;
         let size: Option<i64> = row.try_get("", "size")?;
         let code: Option<String> = row.try_get("", "error_code")?;
-        let mirror = legacy.get(&path).ok_or_else(invalid)?;
+        let mirror = legacy.get(path.as_str()).ok_or_else(invalid)?;
         if mirror.object_key != key
             || mirror.cid != cid
             || mirror.size != size
@@ -192,32 +175,7 @@ pub(super) async fn verify_manifest(
         {
             return Err(invalid());
         }
-        if let Some(key) = key {
-            successes.insert((
-                path,
-                key,
-                cid.ok_or_else(invalid)?,
-                size.ok_or_else(invalid)?,
-            ));
-        }
     }
-    let expected = request
-        .manifest
-        .successful
-        .iter()
-        .map(|f| {
-            (
-                f.relative_path.clone(),
-                f.object_key.clone(),
-                f.cid.clone(),
-                f.size,
-            )
-        })
-        .collect();
-    if successes != expected {
-        return Err(invalid());
-    }
-    execution::verify_in_transaction(tx, claim).await?;
     Ok(())
 }
 

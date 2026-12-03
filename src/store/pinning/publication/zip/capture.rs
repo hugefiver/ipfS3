@@ -122,6 +122,9 @@ pub(super) async fn verify_manifest(
         })
         .collect::<BTreeSet<_>>();
     if successes != expected {
+        if matches!(request.authority, ZipPublicationAuthority::Execution { .. }) {
+            return Err(invalid());
+        }
         return Err(AppError::Internal(
             "stale ZIP batch manifest binding".into(),
         ));

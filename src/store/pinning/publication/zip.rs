@@ -229,16 +229,14 @@ pub(super) async fn publish_in_transaction(
     maintenance.checkpoint(tx).await?;
     let batch_before = capture::verify_batch(tx, request).await?;
     if let storage::RootOutcome::Verified { claim, .. } = &request.root_outcome {
-        maintenance
-            .root_locked(tx, &request.batch_id, claim)
-            .await?;
+        maintenance.root_locked(tx, &batch_before, claim).await?;
     }
     maintenance.checkpoint(tx).await?;
     input::verify_publication(tx, request).await?;
+    let entries = capture::verify_manifest(tx, request).await?;
     if let Some(snapshot) = &admission {
-        execution::verify_manifest(tx, request, snapshot).await?;
+        execution::verify_manifest(tx, request, snapshot, &batch_before, &entries).await?;
     }
-    let manifest_before = capture::verify_manifest(tx, request).await?;
 
     let now = crate::store::database_clock::database_now(tx).await?;
     let (results, bindings, leases) =
@@ -259,34 +257,17 @@ pub(super) async fn publish_in_transaction(
     super::resources::attach_many(tx, &references, current_limits, now).await?;
     maintenance.checkpoint(tx).await?;
     let terminal = execution::terminal_result(tx, request, &results).await?;
-    match &request.root_outcome {
-        storage::RootOutcome::ClaimedFailed { claim, code } => {
-            storage::publish_with_maintenance(
-                tx,
-                &claim.batch_id,
-                &bindings,
-                request.source.is_some(),
-                &terminal,
-                storage::RootOutcome::Failed { code },
-                Some(claim),
-                Some(&mut maintenance),
-            )
-            .await?
-        }
-        outcome => {
-            storage::publish_with_maintenance(
-                tx,
-                &request.batch_id,
-                &bindings,
-                request.source.is_some(),
-                &terminal,
-                outcome.clone(),
-                None,
-                Some(&mut maintenance),
-            )
-            .await?
-        }
-    }
+    storage::publish_locked(
+        tx,
+        &batch_before,
+        &entries,
+        &bindings,
+        request.source.is_some(),
+        &terminal,
+        request.root_outcome.clone(),
+        Some(&mut maintenance),
+    )
+    .await?;
     maintenance.checkpoint(tx).await?;
     match &request.authority {
         ZipPublicationAuthority::Legacy(authority) => {
@@ -311,16 +292,6 @@ pub(super) async fn publish_in_transaction(
             .await?
         }
     }
-    storage::verify_published(
-        tx,
-        &batch_before,
-        &manifest_before,
-        &bindings,
-        request.source.is_some(),
-        &terminal,
-        &request.root_outcome,
-    )
-    .await?;
     Ok(results)
 }
 

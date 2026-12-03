@@ -316,7 +316,7 @@ fn claim_matches(batch: &Snapshot, claim: &Claim, now: DateTime<Utc>) -> bool {
         && matches!(batch.state.as_str(), "pending" | "admitted")
 }
 
-async fn live(tx: &DatabaseTransaction, claim: &Claim) -> AppResult<Snapshot> {
+pub(in crate::store) async fn live(tx: &DatabaseTransaction, claim: &Claim) -> AppResult<Snapshot> {
     let batch = read(tx, &claim.batch_id).await?.ok_or_else(stale)?;
     if !claim_matches(&batch, claim, database_now(tx).await?) {
         return Err(stale());
@@ -349,7 +349,7 @@ pub async fn read_targets<C: ConnectionTrait>(
     targets_for_snapshot(db, claim, &batch).await
 }
 
-async fn targets_for_snapshot<C: ConnectionTrait>(
+pub(in crate::store) async fn targets_for_snapshot<C: ConnectionTrait>(
     db: &C,
     claim: &Claim,
     batch: &Snapshot,

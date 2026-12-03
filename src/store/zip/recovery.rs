@@ -184,7 +184,7 @@ pub async fn settle_failed(
     if batch.root_revision != claim.revision || batch.root_epoch != claim.epoch {
         return Err(stale());
     }
-    let build = root::current_claim(&tx, claim).await?;
+    let build = root::current_claim(&tx, &batch, claim).await?;
     claim.settle_failed_retry(&tx, &result, code).await?;
     // A failed claim cannot renew. Its future lease_until is the durable retry
     // backoff, so a second gateway cannot immediately claim the same batch.

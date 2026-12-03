@@ -6,14 +6,17 @@ use tokio::time::Instant;
 use super::{RootClaim, root};
 use crate::{
     error::{AppError, AppResult},
-    store::import::ownership::{StandardMutationGuard, renew_standard_mutation_in_transaction},
+    store::{
+        entities::zip_batch,
+        import::ownership::{StandardMutationGuard, renew_standard_mutation_in_transaction},
+    },
 };
 
 /// Revisits only the source destination/lease and, after the original batch
 /// lock, its current root build. No lock frontier is discovered here.
 pub(crate) struct PublicationLease<'a> {
     guard: Option<&'a StandardMutationGuard>,
-    root: Option<&'a RootClaim>,
+    root: Option<(&'a zip_batch::Model, &'a RootClaim)>,
     renewed_at: Instant,
     #[cfg(test)]
     stall_standard_renewal: bool,
@@ -39,17 +42,17 @@ impl<'a> PublicationLease<'a> {
     pub(crate) async fn root_locked<C: ConnectionTrait>(
         &mut self,
         tx: &C,
-        batch_id: &str,
+        batch: &'a zip_batch::Model,
         claim: &'a RootClaim,
     ) -> AppResult<()> {
         if self.guard.is_none() {
             return Ok(());
         }
-        if claim.batch_id != batch_id {
+        if claim.batch_id != batch.id {
             return Err(super::stale());
         }
-        root::renew_claim_in_transaction(tx, claim, 600).await?;
-        self.root = Some(claim);
+        root::renew_claim_in_transaction(tx, batch, claim, 600).await?;
+        self.root = Some((batch, claim));
         Ok(())
     }
 
@@ -73,8 +76,8 @@ impl<'a> PublicationLease<'a> {
             .await
             .map_err(|_| AppError::StaleContentMutation)??;
         }
-        if let Some(claim) = self.root {
-            root::renew_claim_in_transaction(tx, claim, 600).await?;
+        if let Some((batch, claim)) = self.root {
+            root::renew_claim_in_transaction(tx, batch, claim, 600).await?;
         }
         self.renewed_at = Instant::now();
         Ok(())

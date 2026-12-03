@@ -110,21 +110,18 @@ pub async fn claim_root(
     })
 }
 
+/// `batch` is the row for `claim.batch_id` already locked in `tx`.
 pub(super) async fn current_claim<C: ConnectionTrait>(
     tx: &C,
+    batch: &zip_batch::Model,
     claim: &RootClaim,
 ) -> AppResult<zip_root_build::Model> {
-    // Call only AFTER acquiring the batch row lock.
     let build =
         zip_root_build::Entity::find_by_id((claim.batch_id.clone(), claim.revision, claim.epoch))
             .one(tx)
             .await?
             .ok_or_else(stale)?;
-    let batch = zip_batch::Entity::find_by_id(&claim.batch_id)
-        .one(tx)
-        .await?
-        .ok_or_else(stale)?;
-    if upload_aborted(&batch)
+    if upload_aborted(batch)
         || batch.root_revision != claim.revision
         || batch.root_epoch != claim.epoch
         || build.worker != claim.worker
@@ -144,8 +141,8 @@ pub async fn renew_claim(
         return Err(invalid());
     }
     let tx = db.begin().await?;
-    lock_batch(&tx, &claim.batch_id).await?;
-    renew_claim_in_transaction(&tx, claim, seconds).await?;
+    let batch = lock_batch(&tx, &claim.batch_id).await?;
+    renew_claim_in_transaction(&tx, &batch, claim, seconds).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -154,10 +151,11 @@ pub async fn renew_claim(
 /// caller's existing renewal contract; publication uses the original 600s.
 pub(crate) async fn renew_claim_in_transaction<C: ConnectionTrait>(
     tx: &C,
+    batch: &zip_batch::Model,
     claim: &RootClaim,
     seconds: i64,
 ) -> AppResult<()> {
-    let build = current_claim(tx, claim).await?;
+    let build = current_claim(tx, batch, claim).await?;
     if build.status == "unknown" || build.status == "failed" {
         return Err(stale());
     }
@@ -190,7 +188,7 @@ pub(crate) async fn renew_claim_in_transaction<C: ConnectionTrait>(
 pub async fn mark_invoked(db: &DatabaseConnection, claim: &RootClaim) -> AppResult<()> {
     let tx = db.begin().await?;
     let batch = lock_batch(&tx, &claim.batch_id).await?;
-    let build = current_claim(&tx, claim).await?;
+    let build = current_claim(&tx, &batch, claim).await?;
     if !matches!(build.status.as_str(), "intent" | "reconciling") {
         return Err(stale());
     }
@@ -213,8 +211,8 @@ pub async fn mark_invoked(db: &DatabaseConnection, claim: &RootClaim) -> AppResu
 /// do not claim the prior epoch's receipt as proof for this one.
 pub async fn mark_reconciling(db: &DatabaseConnection, claim: &RootClaim) -> AppResult<()> {
     let tx = db.begin().await?;
-    lock_batch(&tx, &claim.batch_id).await?;
-    let build = current_claim(&tx, claim).await?;
+    let batch = lock_batch(&tx, &claim.batch_id).await?;
+    let build = current_claim(&tx, &batch, claim).await?;
     if build.status != "intent" {
         return Err(stale());
     }
@@ -233,8 +231,8 @@ pub async fn mark_reconciling(db: &DatabaseConnection, claim: &RootClaim) -> App
 /// a future worker must reconcile the intent/known CID, not presume success.
 pub async fn mark_unknown(db: &DatabaseConnection, claim: &RootClaim) -> AppResult<()> {
     let tx = db.begin().await?;
-    lock_batch(&tx, &claim.batch_id).await?;
-    let build = current_claim(&tx, claim).await?;
+    let batch = lock_batch(&tx, &claim.batch_id).await?;
+    let build = current_claim(&tx, &batch, claim).await?;
     if build.status != "invoked" {
         return Err(stale());
     }
@@ -346,8 +344,8 @@ pub async fn verify_root(
         return Err(invalid());
     }
     let tx = db.begin().await?;
-    lock_batch(&tx, &claim.batch_id).await?;
-    let build = current_claim(&tx, claim).await?;
+    let batch = lock_batch(&tx, &claim.batch_id).await?;
+    let build = current_claim(&tx, &batch, claim).await?;
     if !matches!(build.status.as_str(), "invoked" | "reconciling") {
         return Err(stale());
     }

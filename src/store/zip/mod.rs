@@ -6,7 +6,7 @@ pub mod import_intake;
 mod manifest;
 mod publication;
 pub(crate) mod publication_lease;
-pub(crate) use publication::{publish_with_maintenance, verify_published};
+pub(crate) use publication::publish_locked;
 pub mod recovery;
 mod root;
 
