@@ -35,6 +35,8 @@ docker compose up -d --build
 
 For production deployments, use [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (single gateway + PostgreSQL 18 + Kubo) or [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (two gateways behind Nginx sharing PostgreSQL + Kubo).
 
+An empty database is initialized on startup. Before starting this version against an older database, follow the [offline upgrade procedure](docs/database-storage.md#upgrade-an-existing-database).
+
 ### Use with AWS CLI
 
 ```bash

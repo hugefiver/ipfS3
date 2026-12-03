@@ -1,3 +1,11 @@
+CREATE TABLE primary_pins (
+    cid TEXT PRIMARY KEY NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    generation BIGINT NOT NULL DEFAULT 0,
+    available_at BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX primary_pins_due ON primary_pins(available_at, cid) WHERE state IN ('pending','claimed');
 CREATE TABLE hot_unpin_buckets (bucket TEXT PRIMARY KEY NOT NULL);
 CREATE TABLE hot_unpin_candidates (
     bucket TEXT NOT NULL REFERENCES hot_unpin_buckets(bucket) ON DELETE CASCADE,

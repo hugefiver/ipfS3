@@ -339,8 +339,8 @@ async fn main() -> anyhow::Result<()> {
         }
         RunMode::UpgradeDatabase => {
             let config = Config::load()?;
-            let db = ipfs_s3_gateway::store::connect_database(&config.storage.database_url).await?;
-            ipfs_s3_gateway::store::initialization::upgrade_existing(&db).await?;
+            ipfs_s3_gateway::store::confirm_database(&config.storage.database_url).await?;
+            println!("Database schema is current.");
             Ok(())
         }
         RunMode::ReadyProbe => {

@@ -54,6 +54,14 @@ pub async fn connect_database(database_url: &str) -> Result<DatabaseConnection, 
     sea_orm::Database::connect(options).await
 }
 
+/// Confirm the schema without creating or initializing the configured database.
+pub async fn confirm_database(database_url: &str) -> Result<(), sea_orm::DbErr> {
+    let mut options = sea_orm::ConnectOptions::new(database_url);
+    options.map_sqlx_sqlite_opts(|opts| opts.create_if_missing(false).read_only(true));
+    let db = sea_orm::Database::connect(options).await?;
+    initialization::upgrade_existing(&db).await
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: DatabaseConnection,

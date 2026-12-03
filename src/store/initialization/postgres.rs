@@ -126,9 +126,9 @@ async fn workflow(db: Guarded, stop: &Stop) -> Result<(), DbErr> {
     .await?;
     match super::classify(&db).await? {
         super::SchemaState::Empty => {
-            db.execute_unprepared(crate::store::migrations::CREATE_LEDGER)
-                .await?;
-            crate::store::migrations::install(&db).await?;
+            for sql in crate::store::migrations::schema(true) {
+                db.execute_unprepared(&sql).await?;
+            }
         }
         super::SchemaState::Current => {}
         super::SchemaState::UpgradeRequired => return Err(super::required()),

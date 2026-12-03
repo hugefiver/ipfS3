@@ -33,19 +33,11 @@ use sea_orm::{
     DbErr, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, Statement, TransactionError,
     TransactionTrait,
 };
-use sea_orm_migration::{MigrationName, MigrationTrait, MigratorTrait};
 use tokio::{sync::oneshot, task::JoinHandle};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 #[path = "support/baseline_postgres.rs"]
 mod postgres;
-
-use ipfs_s3_gateway::store::migrations::{
-    m20250701_000001_init, m20260707_000001_decompress_zip, m20260720_000001_sse_c_key_fingerprint,
-    m20260721_000001_object_tagging, m20260729_000001_ipfs3_import,
-    m20260729_000002_postgres_utc_timestamps, m20260730_000001_standard_mutation_fence,
-    m20260813_000001_postgres_json_columns,
-};
 
 static POSTGRES_MIGRATIONS: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 static POSTGRES_TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -147,52 +139,6 @@ fn migration_events(events: &[CapturedMigrationEvent]) -> Vec<CapturedMigrationE
         .filter(|event| event.migration_lock.is_some())
         .cloned()
         .collect()
-}
-
-struct PreJsonCompatibilityMigrator;
-
-impl MigratorTrait for PreJsonCompatibilityMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![
-            Box::new(m20250701_000001_init::Migration),
-            Box::new(m20260707_000001_decompress_zip::Migration),
-            Box::new(m20260720_000001_sse_c_key_fingerprint::Migration),
-            Box::new(m20260721_000001_object_tagging::Migration),
-            Box::new(m20260729_000001_ipfs3_import::Migration),
-            Box::new(m20260729_000002_postgres_utc_timestamps::Migration),
-            Box::new(m20260730_000001_standard_mutation_fence::Migration),
-        ]
-    }
-}
-
-struct CurrentJsonCompatibilityMigrator;
-
-#[derive(Debug, FromQueryResult)]
-struct CompatibilityUploadJson {
-    metadata: Option<serde_json::Value>,
-    tags_json: serde_json::Value,
-}
-
-async fn compatibility_upload_json(
-    db: &DatabaseConnection,
-    upload_id: &str,
-) -> Result<Option<CompatibilityUploadJson>, DbErr> {
-    // Decode this migration's columns without depending on later MPU fields.
-    CompatibilityUploadJson::find_by_statement(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT metadata, tags_json FROM multipart_uploads WHERE upload_id = $1",
-        [upload_id.to_owned().into()],
-    ))
-    .one(db)
-    .await
-}
-
-impl MigratorTrait for CurrentJsonCompatibilityMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        let mut migrations = PreJsonCompatibilityMigrator::migrations();
-        migrations.push(Box::new(m20260813_000001_postgres_json_columns::Migration));
-        migrations
-    }
 }
 
 fn request(id: &str, bucket: &str, key: &str, prefix: Option<&str>) -> NewImportJob {
@@ -614,16 +560,6 @@ async fn crate_bucket(db: &DatabaseConnection, bucket_name: &str) {
     ipfs_s3_gateway::store::bucket::create(db, bucket_name, None)
         .await
         .unwrap();
-}
-
-async fn create_pre_json_bucket(db: &DatabaseConnection, bucket_name: &str) {
-    db.execute(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "INSERT INTO buckets (name) VALUES ($1)",
-        [bucket_name.into()],
-    ))
-    .await
-    .unwrap();
 }
 
 async fn current_postgres_schema_is_complete(db: &DatabaseConnection) -> Result<bool, DbErr> {
@@ -2110,304 +2046,127 @@ async fn assert_bucket_first_ownership_races(url: &str, schema: &str) {
 }
 
 #[tokio::test]
-async fn postgres_json_columns_require_compatibility_migration() {
-    let Ok(url) = std::env::var("IPFS_S3_TEST_POSTGRES_URL") else {
+async fn postgres_jsonb_and_utc_timestamps_round_trip() {
+    if std::env::var("IPFS_S3_TEST_POSTGRES_URL").is_err() {
         eprintln!(
-            "skipping PostgreSQL JSON compatibility test: IPFS_S3_TEST_POSTGRES_URL is unset"
+            "skipping PostgreSQL JSON and timestamp test: IPFS_S3_TEST_POSTGRES_URL is unset"
         );
         return;
-    };
+    }
     let _serial = POSTGRES_TEST_SERIAL.lock().await;
-    let schema = format!("json_{}", uuid::Uuid::new_v4().simple());
-    let suffix = uuid::Uuid::new_v4();
-    let bucket_name = format!("json-bucket-{suffix}");
-    let upload_id = format!("json-upload-{suffix}");
-    let upload_object_id = format!("json-upload-object-{suffix}");
-    let payload_upload_id = format!("json-payload-upload-{suffix}");
-    let payload_object_id = format!("json-payload-object-{suffix}");
-    let payload_metadata =
-        serde_json::json!({"caption": "写真", "labels": ["猫"], "nested": {"private": true}});
-    let payload_tags = serde_json::to_value([ObjectTag::new("fixture", "写真")]).unwrap();
-    let invalid_object_id = format!("json-invalid-object-{suffix}");
-    let invalid_key = format!("json-invalid-key-{suffix}");
-    let fixture = connect_single(&url).await;
+    postgres::with_schema(|db| async move {
+        store::run_migrations(&db).await.unwrap();
+        assert_postgres_utc_timestamp_columns(&db).await;
+        crate_bucket(&db, "json-bucket").await;
 
-    fixture
-        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        let payload_metadata =
+            serde_json::json!({"caption": "写真", "labels": ["猫"], "nested": {"private": true}});
+        let payload_tags = [ObjectTag::new("fixture", "写真")];
+        db.execute_unprepared(
+            "INSERT INTO multipart_uploads (upload_id, object_id, bucket, key) \
+             VALUES ('default-upload', 'default-object', 'json-bucket', 'object')",
+        )
         .await
         .unwrap();
-    fixture
-        .execute_unprepared(&format!("SET search_path TO {schema}"))
-        .await
-        .unwrap();
-    let before_utc = PreJsonCompatibilityMigrator::migrations()
-        .iter()
-        .position(|migration| {
-            migration.name() == m20260729_000002_postgres_utc_timestamps::Migration.name()
-        })
-        .unwrap();
-    PreJsonCompatibilityMigrator::up(&fixture, Some(before_utc as u32))
-        .await
-        .unwrap();
-    create_pre_json_bucket(&fixture, &bucket_name).await;
-    for (id, object_id, key, metadata, tags) in [
-        (
-            &upload_id,
-            &upload_object_id,
-            "object",
-            None,
-            serde_json::json!([]),
-        ),
-        (
-            &payload_upload_id,
-            &payload_object_id,
+        store::multipart::create_upload(
+            &db,
+            "payload-upload",
+            "payload-object",
+            "json-bucket",
             "payload",
-            Some(payload_metadata.to_string()),
-            payload_tags.clone(),
-        ),
-    ] {
-        fixture
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "INSERT INTO multipart_uploads \
-                 (upload_id, object_id, bucket, key, encryption_mode, metadata, tags_json, decompress_zip_result) \
-                 VALUES ($1, $2, $3, $4, 'none', $5, $6, FALSE)",
-                [id.clone().into(), object_id.clone().into(), bucket_name.clone().into(), key.into(), metadata.into(), tags.to_string().into()],
-            ))
+            "none",
+            None,
+            None,
+            None,
+            Some(payload_metadata.clone()),
+            &payload_tags,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared("SET LOCAL TIME ZONE 'Asia/Tokyo'")
             .await
             .unwrap();
-    }
-
-    fixture
-        .execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
+        tx.execute_unprepared(
             "INSERT INTO multipart_parts (upload_id, part_number, cid, size, etag, uploaded_at) \
-             VALUES ($1, 1, 'bafy-six-mib-part', 6291456, 'bafy-six-mib-part', TIMESTAMP '2026-07-30 12:00:00')",
-            [upload_id.clone().into()],
-        ))
+             VALUES ('default-upload', 1, 'bafy-six-mib-part', 6291456, 'bafy-six-mib-part', \
+                     TIMESTAMPTZ '2026-07-30 21:00:00')",
+        )
         .await
         .unwrap();
-    fixture
-        .execute_unprepared("SET TIME ZONE 'Asia/Tokyo'")
-        .await
-        .unwrap();
-    PreJsonCompatibilityMigrator::up(&fixture, None)
-        .await
-        .unwrap();
-    assert_postgres_utc_timestamp_columns(&fixture).await;
-
-    let decode_error = compatibility_upload_json(&fixture, &upload_id)
-        .await
-        .unwrap_err();
-    let decode_diagnostic = decode_error.to_string().to_lowercase();
-    for expected in [
-        "error occurred while decoding column",
-        "mismatched types",
-        "json",
-        "text",
-    ] {
-        assert!(
-            decode_diagnostic.contains(expected),
-            "missing PostgreSQL JSON/TEXT decode diagnostic: {expected}"
+        let part = store::multipart::get_part(&tx, "default-upload", 1)
+            .await
+            .unwrap();
+        assert_eq!(part.size, 6_291_456);
+        assert_eq!(
+            part.uploaded_at,
+            "2026-07-30T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
-    }
-    assert!(
-        !decode_diagnostic.contains("[]"),
-        "decode diagnostic must not leak the stored tags value"
-    );
+        tx.commit().await.unwrap();
 
-    fixture
-        .execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "INSERT INTO objects (id, bucket, key, cid, size, etag, metadata, encrypted, multipart, is_latest) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, FALSE, TRUE)",
+        let json_columns = db
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT table_name || '.' || column_name AS name, data_type, is_nullable \
+                 FROM information_schema.columns \
+                 WHERE table_schema = current_schema() \
+                   AND (table_name, column_name) IN ( \
+                        ('multipart_uploads', 'metadata'), \
+                        ('multipart_uploads', 'tags_json'), \
+                        ('objects', 'metadata') \
+                   ) \
+                 ORDER BY table_name, column_name",
+            ))
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.try_get::<String>("", "name").unwrap(),
+                    row.try_get::<String>("", "data_type").unwrap(),
+                    row.try_get::<String>("", "is_nullable").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            json_columns,
             [
-                invalid_object_id.clone().into(),
-                bucket_name.clone().into(),
-                invalid_key.clone().into(),
-                "bafy-invalid-json".into(),
-                1_i64.into(),
-                "bafy-invalid-json".into(),
-                "not-json".into(),
-            ],
-        ))
-        .await
-        .unwrap();
+                (
+                    "multipart_uploads.metadata".to_owned(),
+                    "jsonb".to_owned(),
+                    "YES".to_owned()
+                ),
+                (
+                    "multipart_uploads.tags_json".to_owned(),
+                    "jsonb".to_owned(),
+                    "NO".to_owned()
+                ),
+                (
+                    "objects.metadata".to_owned(),
+                    "jsonb".to_owned(),
+                    "YES".to_owned()
+                ),
+            ]
+        );
 
-    let invalid_json_error = CurrentJsonCompatibilityMigrator::up(&fixture, None)
-        .await
-        .unwrap_err();
-    let invalid_json_diagnostic = format!("{invalid_json_error:?}");
-    assert!(
-        invalid_json_diagnostic.contains("invalid JSON in objects.metadata"),
-        "migration must fail with the sanitized invalid-JSON message"
-    );
-    assert!(
-        !invalid_json_diagnostic.contains("not-json"),
-        "migration diagnostic must not leak invalid stored content"
-    );
-
-    let marker_count: i64 = fixture
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT COUNT(*) AS count FROM seaql_migrations \
-             WHERE version = 'm20260813_000001_postgres_json_columns'",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "count")
-        .unwrap();
-    assert_eq!(
-        marker_count, 0,
-        "failed migration must not record its marker"
-    );
-
-    let text_types = fixture
-        .query_all(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT table_name || '.' || column_name AS name, data_type \
-             FROM information_schema.columns \
-             WHERE table_schema = current_schema() \
-               AND (table_name, column_name) IN ( \
-                    ('multipart_uploads', 'metadata'), \
-                    ('multipart_uploads', 'tags_json'), \
-                    ('objects', 'metadata') \
-               ) \
-             ORDER BY table_name, column_name",
-        ))
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row.try_get::<String>("", "name").unwrap(),
-                row.try_get::<String>("", "data_type").unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        text_types,
-        [
-            ("multipart_uploads.metadata".to_owned(), "text".to_owned()),
-            ("multipart_uploads.tags_json".to_owned(), "text".to_owned()),
-            ("objects.metadata".to_owned(), "text".to_owned()),
-        ],
-        "failed migration must roll back all column-type changes"
-    );
-    fixture
-        .execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "DELETE FROM objects WHERE id = $1",
-            [invalid_object_id.into()],
-        ))
-        .await
-        .unwrap();
-
-    CurrentJsonCompatibilityMigrator::up(&fixture, None)
-        .await
-        .unwrap();
-    let marker: String = fixture
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT version FROM seaql_migrations ORDER BY version DESC LIMIT 1",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "version")
-        .unwrap();
-    assert_eq!(marker, "m20260813_000001_postgres_json_columns");
-
-    let json_columns = fixture
-        .query_all(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT table_name || '.' || column_name AS name, data_type, is_nullable, column_default \
-             FROM information_schema.columns \
-             WHERE table_schema = current_schema() \
-               AND (table_name, column_name) IN ( \
-                    ('multipart_uploads', 'metadata'), \
-                    ('multipart_uploads', 'tags_json'), \
-                    ('objects', 'metadata') \
-               ) \
-             ORDER BY table_name, column_name",
-        ))
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row.try_get::<String>("", "name").unwrap(),
-                row.try_get::<String>("", "data_type").unwrap(),
-                row.try_get::<String>("", "is_nullable").unwrap(),
-                row.try_get::<Option<String>>("", "column_default").unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        json_columns,
-        [
-            (
-                "multipart_uploads.metadata".to_owned(),
-                "jsonb".to_owned(),
-                "YES".to_owned(),
-                None,
-            ),
-            (
-                "multipart_uploads.tags_json".to_owned(),
-                "jsonb".to_owned(),
-                "NO".to_owned(),
-                Some("'[]'::jsonb".to_owned()),
-            ),
-            (
-                "objects.metadata".to_owned(),
-                "jsonb".to_owned(),
-                "YES".to_owned(),
-                None,
-            ),
-        ]
-    );
-
-    fixture.close().await.unwrap();
-    let fixture = connect_single(&url).await;
-    fixture
-        .execute_unprepared(&format!("SET search_path TO {schema}"))
-        .await
-        .unwrap();
-    let upload = compatibility_upload_json(&fixture, &upload_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(upload.metadata.is_none());
-    assert_eq!(upload.tags_json, serde_json::json!([]));
-    let payload = compatibility_upload_json(&fixture, &payload_upload_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(payload.metadata, Some(payload_metadata));
-    assert_eq!(payload.tags_json, payload_tags);
-    let part = fixture
-        .query_one(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT size, uploaded_at FROM multipart_parts WHERE upload_id = $1 AND part_number = 1",
-            [upload_id.into()],
-        ))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(part.try_get::<i64>("", "size").unwrap(), 6_291_456);
-    assert_eq!(
-        part.try_get::<DateTime<Utc>>("", "uploaded_at").unwrap(),
-        "2026-07-30T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
-    );
-
-    fixture.close().await.unwrap();
-    let cleanup = connect_single(&url).await;
-    cleanup
-        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
-    cleanup.close().await.unwrap();
+        let upload = store::multipart::get_upload(&db, "default-upload")
+            .await
+            .unwrap();
+        assert!(upload.metadata.is_none());
+        assert_eq!(upload.tags_json, serde_json::json!([]));
+        let payload = store::multipart::get_upload(&db, "payload-upload")
+            .await
+            .unwrap();
+        assert_eq!(payload.metadata, Some(payload_metadata));
+        assert_eq!(
+            payload.tags_json,
+            serde_json::to_value(payload_tags).unwrap()
+        );
+    })
+    .await;
 }
 
 #[test]

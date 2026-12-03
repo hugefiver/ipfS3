@@ -6,42 +6,16 @@ use ipfs_s3_gateway::{
         database_clock::database_now,
         entities::{lifecycle_action, lifecycle_transition},
         lifecycle_transition::{PreparedLifecycleTransition, insert_prepared_in_transaction},
-        migrations::*,
     },
 };
-use sea_orm::{
-    ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, EntityTrait, Statement,
-    TransactionTrait,
-};
-use sea_orm_migration::{MigrationTrait, MigratorTrait, SchemaManager};
-
-struct PreTransitionMigrator;
-
-impl MigratorTrait for PreTransitionMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![
-            Box::new(m20250701_000001_init::Migration),
-            Box::new(m20260707_000001_decompress_zip::Migration),
-            Box::new(m20260720_000001_sse_c_key_fingerprint::Migration),
-            Box::new(m20260721_000001_object_tagging::Migration),
-            Box::new(m20260729_000001_ipfs3_import::Migration),
-            Box::new(m20260729_000002_postgres_utc_timestamps::Migration),
-            Box::new(m20260730_000001_standard_mutation_fence::Migration),
-            Box::new(m20260813_000001_postgres_json_columns::Migration),
-            Box::new(m20260825_000001_object_versioning::Migration),
-            Box::new(m20260826_000001_lifecycle_expiration::Migration),
-            Box::new(m20260831_000001_bucket_cors::Migration),
-            Box::new(m20260901_000001_lifecycle_abort_multipart::Migration),
-            Box::new(m20260912_000001_residency_references::Migration),
-        ]
-    }
-}
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, EntityTrait, TransactionTrait};
 
 async fn sqlite() -> DatabaseConnection {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     db.execute_unprepared("PRAGMA foreign_keys = ON")
         .await
         .unwrap();
+    store::run_migrations(&db).await.unwrap();
     db
 }
 
@@ -67,71 +41,6 @@ async fn seed_bucket_and_content(db: &DatabaseConnection) {
     .unwrap();
 }
 
-async fn seed_phase_ab_actions(db: &DatabaseConnection) {
-    for statement in [
-        "INSERT INTO lifecycle_actions \
-         (id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
-          target_type, target_version_row_id, target_public_version_id, target_object_id, \
-          target_sequence, target_upload_id, target_upload_created_at, due_at, state, attempts, \
-          next_attempt_at, claim_epoch, lease_until, claimed_by, failure_class, \
-          last_error_redacted, created_at, updated_at, finished_at) VALUES \
-         ('phase-a', 'phase-a-key', 'bucket', 'key', 3, 'id:expire', 'expire_current', \
-          'version', 'version', 'version-public', 'object', 1, NULL, NULL, \
-          '2026-09-02T00:00:00Z', 'claimed', 4, '2026-09-02T00:01:00Z', 8, \
-          '2026-09-02T00:05:00Z', 'worker-a', 'database_contention', \
-          'lifecycle action failed', '2026-09-01T00:00:00Z', '2026-09-02T00:00:30Z', NULL)",
-        "INSERT INTO lifecycle_actions \
-         (id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
-          target_type, target_version_row_id, target_public_version_id, target_object_id, \
-          target_sequence, target_upload_id, target_upload_created_at, due_at, state, attempts, \
-          next_attempt_at, claim_epoch, lease_until, claimed_by, failure_class, \
-          last_error_redacted, created_at, updated_at, finished_at) VALUES \
-         ('phase-b', 'phase-b-key', 'bucket', 'upload', 3, 'id:abort', \
-          'abort_incomplete_multipart_upload', 'multipart_upload', NULL, NULL, NULL, NULL, \
-          'upload-id', '2026-08-01T00:00:00Z', '2026-09-02T00:00:00Z', 'failed_safe', 8, \
-          '2026-09-02T00:00:00Z', 9, NULL, NULL, 'internal_dependency', \
-          'lifecycle action failed', '2026-08-01T00:00:00Z', '2026-09-02T00:00:30Z', \
-          '2026-09-02T00:00:30Z')",
-    ] {
-        db.execute_unprepared(statement).await.unwrap();
-    }
-}
-
-async fn action_snapshot(db: &DatabaseConnection) -> Vec<u8> {
-    db.query_all(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "SELECT json_array(\
-             id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
-             target_type, target_version_row_id, target_public_version_id, target_object_id, \
-             target_sequence, target_upload_id, target_upload_created_at, due_at, state, attempts, \
-             next_attempt_at, claim_epoch, lease_until, claimed_by, failure_class, \
-             last_error_redacted, created_at, updated_at, finished_at) AS snapshot \
-         FROM lifecycle_actions ORDER BY id",
-    ))
-    .await
-    .unwrap()
-    .into_iter()
-    .flat_map(|row| {
-        let mut bytes = row.try_get::<String>("", "snapshot").unwrap().into_bytes();
-        bytes.push(b'\n');
-        bytes
-    })
-    .collect()
-}
-
-async fn action_index_snapshot(db: &DatabaseConnection) -> Vec<String> {
-    db.query_all(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'lifecycle_actions' \
-         AND sql IS NOT NULL ORDER BY name",
-    ))
-    .await
-    .unwrap()
-    .into_iter()
-    .map(|row| row.try_get::<String>("", "sql").unwrap())
-    .collect()
-}
-
 async fn assert_rejected(db: &DatabaseConnection, sql: &str) {
     assert!(
         db.execute_unprepared(sql).await.is_err(),
@@ -140,53 +49,43 @@ async fn assert_rejected(db: &DatabaseConnection, sql: &str) {
 }
 
 #[tokio::test]
-async fn sqlite_upgrade_preserves_phase_ab_rows_and_indexes_byte_for_byte() {
+async fn sqlite_lifecycle_actions_reject_invalid_targets_and_states() {
     let db = sqlite().await;
-    PreTransitionMigrator::up(&db, None).await.unwrap();
-    seed_bucket_and_content(&db).await;
-    seed_phase_ab_actions(&db).await;
-    let rows_before = action_snapshot(&db).await;
-    let indexes_before = action_index_snapshot(&db).await;
-
-    m20260912_000002_lifecycle_transition::Migration
-        .up(&SchemaManager::new(&db))
+    db.execute_unprepared("INSERT INTO buckets (name) VALUES ('bucket')")
         .await
         .unwrap();
+    db.execute_unprepared(
+        "INSERT INTO lifecycle_actions \
+         (id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
+          target_type, target_version_row_id, target_public_version_id, target_object_id, \
+          target_sequence, target_upload_id, target_upload_created_at, due_at, state, \
+          next_attempt_at, claim_epoch, lease_until, claimed_by, created_at, updated_at, finished_at) \
+         VALUES \
+         ('expire', 'expire-key', 'bucket', 'key', 1, 'id:expire', 'expire_current', \
+          'version', 'version', 'version-public', 'object', 1, NULL, NULL, CURRENT_TIMESTAMP, \
+          'claimed', CURRENT_TIMESTAMP, 1, '2999-01-01T00:00:00Z', 'worker', \
+          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL), \
+         ('abort', 'abort-key', 'bucket', 'upload', 1, 'id:abort', \
+          'abort_incomplete_multipart_upload', 'multipart_upload', NULL, NULL, NULL, NULL, \
+          'upload-id', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'failed_safe', \
+          CURRENT_TIMESTAMP, 1, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(action_snapshot(&db).await, rows_before);
-    let indexes_after = action_index_snapshot(&db).await;
-    for index in indexes_before {
-        assert!(
-            indexes_after.contains(&index),
-            "lost Phase A/B index: {index}"
-        );
+    for statement in [
+        "UPDATE lifecycle_actions SET target_sequence = -1 WHERE id = 'expire'",
+        "UPDATE lifecycle_actions SET claimed_by = NULL WHERE id = 'expire'",
+        "UPDATE lifecycle_actions SET target_object_id = 'hybrid' WHERE id = 'abort'",
+        "UPDATE lifecycle_actions SET finished_at = NULL WHERE id = 'abort'",
+    ] {
+        assert_rejected(&db, statement).await;
     }
-    assert_rejected(
-        &db,
-        "UPDATE lifecycle_actions SET target_sequence = -1 WHERE id = 'phase-a'",
-    )
-    .await;
-    assert_rejected(
-        &db,
-        "UPDATE lifecycle_actions SET state = 'claimed', claimed_by = NULL WHERE id = 'phase-a'",
-    )
-    .await;
-    assert_rejected(
-        &db,
-        "UPDATE lifecycle_actions SET target_object_id = 'hybrid' WHERE id = 'phase-b'",
-    )
-    .await;
-    assert_rejected(
-        &db,
-        "UPDATE lifecycle_actions SET finished_at = NULL WHERE id = 'phase-b'",
-    )
-    .await;
 }
 
 #[tokio::test]
 async fn fresh_schema_accepts_only_content_version_transition_actions_and_legal_sagas() {
     let db = sqlite().await;
-    store::run_migrations(&db).await.unwrap();
     seed_bucket_and_content(&db).await;
 
     db.execute_unprepared(
@@ -240,7 +139,6 @@ async fn fresh_schema_accepts_only_content_version_transition_actions_and_legal_
 #[tokio::test]
 async fn prepared_transition_insert_snapshots_action_residency_and_database_clock() {
     let db = sqlite().await;
-    store::run_migrations(&db).await.unwrap();
     seed_bucket_and_content(&db).await;
     let identity = VersionResidencyIdentity::new("version", "object", "QmTransition");
     let txn = db.begin().await.unwrap();
@@ -495,7 +393,6 @@ async fn prepared_transition_insert_snapshots_action_residency_and_database_cloc
 #[tokio::test]
 async fn published_unsettled_saga_blocks_all_cascades_until_cleanup_is_settled() {
     let db = sqlite().await;
-    store::run_migrations(&db).await.unwrap();
     seed_bucket_and_content(&db).await;
     let identity = VersionResidencyIdentity::new("version", "object", "QmTransition");
     let txn = db.begin().await.unwrap();

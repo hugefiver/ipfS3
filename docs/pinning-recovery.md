@@ -43,8 +43,4 @@ affects that CID on the entire backup node.
 
 ## Upgrade from the old pin database layout
 
-Release old pins on their original backup providers before running the
-[database upgrade](database-storage.md#upgrade-an-existing-database). The new
-schema starts without pin references and can't recover legacy handles or
-recreate demand from tags. Submit a fresh signed request under the current
-policy for any file that still needs remote pinning.
+For a pre-file-pins database, follow the [offline upgrade procedure](database-storage.md#upgrade-an-existing-database), including the bridge version's instructions for releasing old pins on their original backup providers. That upgrade does not carry over legacy pin handles or recreate demand from tags. Submit a fresh signed request under the current policy for any file that still needs remote pinning.

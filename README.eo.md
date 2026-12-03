@@ -33,6 +33,8 @@ docker compose up -d --build
 
 Por produkta uzo, vidu [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (unu kluzo + PostgreSQL 18 + Kubo) aŭ [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (du kluzoj malantaŭ Nginx kun komuna PostgreSQL kaj Kubo).
 
+La kluzo pravalorizas malplenan datumbazon ĉe starto. Antaŭ ol startigi ĉi tiun version kun pli malnova datumbazo, sekvu la [eksterretan ĝisdatigan proceduron](docs/database-storage.md#upgrade-an-existing-database).
+
 ### Uzo kun AWS CLI
 
 ```bash

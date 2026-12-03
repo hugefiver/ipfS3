@@ -1,5 +1,3 @@
-use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr};
-
 const OBJECT: &str = "SELECT OLD.bucket AS bucket, OLD.cid AS cid";
 const VERSION: &str = "SELECT OLD.bucket AS bucket, o.cid FROM objects o WHERE o.id=OLD.object_id";
 const RESIDENCY: &str = "SELECT o.bucket, OLD.cid AS cid FROM objects o WHERE o.id=OLD.object_id";
@@ -17,12 +15,7 @@ const PIN_RESOURCE: &str =
     "SELECT o.bucket, COALESCE(OLD.source_cid, OLD.cid) AS cid FROM pin_refs r
     JOIN objects o ON o.id=r.owner_object_id WHERE r.provider=OLD.provider AND r.cid=OLD.cid";
 
-pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
-    let pg = match db.get_database_backend() {
-        DatabaseBackend::Sqlite => false,
-        DatabaseBackend::Postgres => true,
-        _ => return Err(DbErr::Migration("unsupported database".into())),
-    };
+pub(super) fn append(sql: &mut Vec<String>, pg: bool) {
     // These JSON columns predate schema validation, including historical receipts.
     let json = |column: &str, path: &str| {
         if pg {
@@ -262,9 +255,9 @@ pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
             } else {
                 "NEW"
             };
-            db.execute_unprepared(&format!(
+            sql.push(format!(
                 "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {insert} RETURN {ret}; END; $$"
-            )).await?;
+            ));
             format!(
                 "CREATE TRIGGER {name} {event} ON {table} FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION {name}()"
             )
@@ -273,9 +266,8 @@ pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
                 "CREATE TRIGGER {name} {event} ON {table} FOR EACH ROW WHEN ({when}) BEGIN {insert} END"
             )
         };
-        db.execute_unprepared(&trigger).await?;
+        sql.push(trigger);
     }
-    Ok(())
 }
 
 #[cfg(test)]

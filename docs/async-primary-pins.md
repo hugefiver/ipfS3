@@ -7,7 +7,7 @@ By default, ordinary S3 PUT and multipart requests wait for the primary Kubo pin
 primary_pin_mode = "async"
 ```
 
-`IPFS_S3_PRIMARY_PIN_MODE=async` overrides the TOML setting. Use `sync` to restore synchronous writes. Before starting the new gateway against an existing database, stop the old gateway and run `ipfs-s3-gateway --upgrade-database` against the same database. Fresh databases are initialized on startup.
+`IPFS_S3_PRIMARY_PIN_MODE=async` overrides the TOML setting. Use `sync` to restore synchronous writes. When replacing a gateway that uses an older database schema, follow the [offline upgrade procedure](database-storage.md#upgrade-an-existing-database) before starting this version.
 
 ## Uploads and retention
 

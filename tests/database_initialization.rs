@@ -20,8 +20,18 @@ async fn concurrent_open(url: &str) {
     store::bucket::create(first.store.db(), "shared-initialization", None)
         .await
         .unwrap();
+    let db = second.store.db();
+    let count = db
+        .query_one(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT COUNT(*) AS n FROM seaql_migrations",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count.try_get::<i64>("", "n").unwrap(), 1);
     assert!(
-        store::bucket::exists(second.store.db(), "shared-initialization")
+        store::bucket::exists(db, "shared-initialization")
             .await
             .unwrap()
     );
@@ -31,7 +41,7 @@ async fn concurrent_open(url: &str) {
 
 async fn partial_schema_refusal(url: &str) {
     let db = store::connect_database(url).await.unwrap();
-    db.execute_unprepared("CREATE TABLE objects(id TEXT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO objects VALUES ('existing-object','preserve-existing-content')").await.unwrap();
+    db.execute_unprepared("CREATE TABLE sqliteX(id TEXT PRIMARY KEY, marker TEXT NOT NULL); INSERT INTO sqliteX VALUES ('existing-object','preserve-existing-content')").await.unwrap();
     assert!(AppState::new(&configuration(url)).await.is_err());
     let sql = match db.get_database_backend() {
         DatabaseBackend::Sqlite => "SELECT name FROM sqlite_schema WHERE type='table'",
@@ -48,7 +58,7 @@ async fn partial_schema_refusal(url: &str) {
     let row = db
         .query_one(Statement::from_string(
             db.get_database_backend(),
-            "SELECT marker FROM objects WHERE id='existing-object'",
+            "SELECT marker FROM sqliteX WHERE id='existing-object'",
         ))
         .await
         .unwrap()
@@ -93,6 +103,53 @@ async fn sqlite_concurrent_appstate_initializes_once() {
 }
 
 #[tokio::test]
+async fn sqlite_upgrade_command_checks_existing_layout_without_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = sqlite_url(&directory);
+    let check = |url: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ipfs-s3-gateway"))
+            .current_dir(directory.path())
+            .env_clear()
+            .env("IPFS_S3_DATABASE_URL", url)
+            .arg("--upgrade-database")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!check(&url));
+    assert!(!directory.path().join("db.sqlite").exists());
+    let db = store::connect_database(&url).await.unwrap();
+    assert!(!check(&url));
+    store::initialization::open(&db).await.unwrap();
+    store::bucket::create(&db, "existing", None).await.unwrap();
+    db.execute_unprepared("UPDATE seaql_migrations SET applied_at=7; INSERT INTO seaql_migrations VALUES ('m20261202_000001_primary_pins',3)").await.unwrap();
+    assert!(check(&url.replace("mode=rwc", "mode=ro")));
+    store::initialization::open(&db).await.unwrap();
+    let dates = db
+        .query_all(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT applied_at FROM seaql_migrations ORDER BY version",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        dates
+            .iter()
+            .map(|row| row.try_get::<i64>("", "applied_at").unwrap())
+            .collect::<Vec<_>>(),
+        [3, 7]
+    );
+    db.execute_unprepared("DELETE FROM seaql_migrations WHERE applied_at=7")
+        .await
+        .unwrap();
+    assert!(!check(&url));
+    assert!(store::initialization::open(&db).await.is_err());
+    assert!(store::bucket::exists(&db, "existing").await.unwrap());
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_appstate_preserves_unknown_partial_schema() {
     let directory = tempfile::tempdir().unwrap();
     partial_schema_refusal(&sqlite_url(&directory)).await;
@@ -111,7 +168,22 @@ async fn postgres_concurrent_appstate_initializes_once() {
 #[ignore = "requires isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_appstate_preserves_unknown_partial_schema() {
     postgres::with_schema(|db| async move {
-        partial_schema_refusal(schema_url(&db).await.as_str()).await
+        let url = schema_url(&db).await;
+        for (create, drop) in [
+            (
+                "CREATE SEQUENCE existing_sequence",
+                "DROP SEQUENCE existing_sequence",
+            ),
+            (
+                "CREATE TYPE existing_enum AS ENUM ('ready')",
+                "DROP TYPE existing_enum",
+            ),
+        ] {
+            db.execute_unprepared(create).await.unwrap();
+            assert!(AppState::new(&configuration(url.as_str())).await.is_err());
+            db.execute_unprepared(drop).await.unwrap();
+        }
+        partial_schema_refusal(url.as_str()).await
     })
     .await;
 }

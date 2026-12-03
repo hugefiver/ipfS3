@@ -214,8 +214,9 @@ try {
     if ($Phase -in @('all','regression','remaining')) {
         Cargo-Test 'lifecycle_transition' -ExpectedIgnored 9
         Cargo-Test 'lifecycle_transition_process' -ExpectedIgnored 1
-        foreach ($target in @('postgres_residency','postgres_residency_concurrency','postgres_lifecycle_transition','postgres_transition_saga')) { Cargo-Test $target -Ignored }
-        foreach ($target in @('postgres_lifecycle','postgres_versioning','postgres_cors')) { Cargo-Test $target }
+        foreach ($target in @('postgres_residency_concurrency','postgres_lifecycle_transition','postgres_transition_saga')) { Cargo-Test $target -Ignored }
+        Cargo-Test 'postgres_lifecycle' -IncludeIgnored
+        foreach ($target in @('postgres_versioning','postgres_cors')) { Cargo-Test $target }
         Cargo-Test 'residency_publication' 'postgres_reuses_publication_and_delete_residency_scenarios' -Ignored
         if (-not $script:ResumePending) { $null = Invoke-Step 'lib' cargo @('test','--locked','--offline','--lib') -Tests }
         foreach ($target in @('integration','residency','lifecycle_transition_schema','cors')) { Cargo-Test $target }
@@ -270,7 +271,7 @@ try {
         } catch { $summary.status='FAIL'; $summary.cleanup += 'compose cleanup FAILED' }
     }
     foreach ($name in $script:Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $script:Saved[$name], 'Process') }
-    $requiredSteps = @('postgres_residency','postgres_residency_concurrency','postgres_lifecycle_transition','postgres_transition_saga','postgres_lifecycle','postgres_versioning','postgres_cors','residency_publication-postgres_reuses_publication_and_delete_residency_scenarios','lib','integration','residency','lifecycle_transition_schema','cors','residency_publication','multi_gateway','runner-contracts','fmt','clippy','rust-1.92','diff-check','lifecycle_transition_process-lifecycle_transition_process_crash_restart_f1')
+    $requiredSteps = @('postgres_residency_concurrency','postgres_lifecycle_transition','postgres_transition_saga','postgres_lifecycle','postgres_versioning','postgres_cors','residency_publication-postgres_reuses_publication_and_delete_residency_scenarios','lib','integration','residency','lifecycle_transition_schema','cors','residency_publication','multi_gateway','runner-contracts','fmt','clippy','rust-1.92','diff-check','lifecycle_transition_process-lifecycle_transition_process_crash_restart_f1')
     $requiredSteps += @('lifecycle_transition','lifecycle_transition_process','lifecycle_transition_car_proxy')
     $suite = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lifecycle_transition.rs'))
     foreach ($match in [regex]::Matches($suite, 'async fn (real_lifecycle_transition_\w+)\(')) { $requiredSteps += 'lifecycle_transition-' + $match.Groups[1].Value }

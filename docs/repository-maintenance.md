@@ -5,7 +5,7 @@ Enabling one bucket gives the gateways exclusive management of the **whole prima
 ## Enable
 
 1. Use a dedicated primary Kubo repository. Keep `ipfs daemon --enable-gc=false`; exclude other RPC writers, unaffiliated pins, manual GC and external unpinned staging. Back up the repository and metadata before opting in. All gateway instances must point at the same primary repo and durable SQLite database or PostgreSQL schema. Do not use separate databases or `sqlite::memory:` for shared/persistent storage.
-2. Stop every older gateway, upgrade the database with `ipfs-s3-gateway --upgrade-database`, and deploy this version on **every** instance before enabling the first bucket. Distinct deployments must not share a primary repository.
+2. If the database uses an older schema, follow the [offline upgrade procedure](database-storage.md#upgrade-an-existing-database). Deploy this version on **every** instance before enabling the first bucket. Distinct deployments must not share a primary repository.
 3. As a trusted database operator, insert the bucket into the allowlist. The list starts empty. Removing the row stops further release events for that bucket. Before disabling the last bucket, resolve outstanding unpin outcomes; wait for any maintenance already dispatched to finish.
 
 ```sql

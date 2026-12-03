@@ -33,6 +33,8 @@ docker compose up -d --build
 
 生产环境可使用 [`docker-compose.postgres.yml`](docker-compose.postgres.yml)（单网关 + PostgreSQL 18 + Kubo）或 [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml)（Nginx 后双网关共享 PostgreSQL 与 Kubo）。
 
+空库在网关启动时自动初始化。已有旧版数据库时，请先按[离线升级步骤](docs/database-storage.md#upgrade-an-existing-database)处理，再启动此版本。
+
 ### 使用 AWS CLI
 
 ```bash

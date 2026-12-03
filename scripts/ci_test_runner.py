@@ -22,7 +22,7 @@ TEST_TARGETS = (
     "http_admission",
     "object_read_snapshot",
     "bucket_config_owner_atomicity",
-    "file_pin_schema",
+    "database_initialization",
     "schema_baseline_semantics",
     "request_logging",
 )

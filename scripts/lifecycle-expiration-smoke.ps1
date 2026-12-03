@@ -857,10 +857,10 @@ function Invoke-LifecycleRustSuites {
     Assert-RustSuiteExecuted -Result $postgresVersioning -Name "Owned PostgreSQL versioning regression"
     Write-LifecycleEvidence -Category "assertion" -Value "postgres-versioning=passed"
 
-    Write-LifecycleEvidence -Category "command" -Value "cargo test --test postgres_lifecycle -- --nocapture --test-threads=1"
-    $postgresLifecycle = Invoke-NativeCommand -FilePath "cargo" -ArgumentList @("test", "--test", "postgres_lifecycle", "--", "--nocapture", "--test-threads=1") -Label "Owned PostgreSQL lifecycle tests" -Timeout $RustTestTimeout -WorkingDirectory $RepoRoot
+    Write-LifecycleEvidence -Category "command" -Value "cargo test --test postgres_lifecycle -- --include-ignored --nocapture --test-threads=1"
+    $postgresLifecycle = Invoke-NativeCommand -FilePath "cargo" -ArgumentList @("test", "--test", "postgres_lifecycle", "--", "--include-ignored", "--nocapture", "--test-threads=1") -Label "Owned PostgreSQL lifecycle tests" -Timeout $RustTestTimeout -WorkingDirectory $RepoRoot
     Assert-RustSuiteExecuted -Result $postgresLifecycle -Name "Owned PostgreSQL lifecycle tests"
-    Write-LifecycleEvidence -Category "assertion" -Value "postgres-lifecycle=A-abort-B-reclaim-stale-CAS"
+    Write-LifecycleEvidence -Category "assertion" -Value "postgres-lifecycle=passed"
 
     Set-LifecycleStage -State $State -Stage "e2e"
     Write-LifecycleEvidence -Category "command" -Value "cargo test --test e2e -- --include-ignored --nocapture --test-threads=1"

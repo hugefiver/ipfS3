@@ -52,6 +52,7 @@ rpc_url = "http://127.0.0.1:5001"
 [storage]
 # Keep periodic daemon GC disabled. See docs/async-primary-pins.md.
 primary_pin_mode = "sync"
+# Startup initializes an empty database. For older schemas, see docs/database-storage.md.
 database_url = "sqlite:///data/ipfs-s3.db?mode=rwc"
 
 # Enable individual buckets in the shared DB; see docs/repository-maintenance.md.

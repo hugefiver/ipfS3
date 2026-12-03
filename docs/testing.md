@@ -12,7 +12,7 @@ The `integration` target runs the gateway against SQLite and loopback Kubo fixtu
 
 ```powershell
 cargo test --locked --test http_admission --test object_read_snapshot --test bucket_config_owner_atomicity
-cargo test --locked --test file_pin_schema --test schema_baseline_semantics
+cargo test --locked --test database_initialization --test schema_baseline_semantics
 ```
 
 `cargo test --locked --all-targets` compiles every test target and runs non-ignored tests. Set `IPFS_S3_TEST_POSTGRES_URL` to a dedicated disposable PostgreSQL test database before running it; some non-ignored `postgres_import` cases require a live endpoint. Ignored cases for external topologies or child processes need their own entrypoints.
@@ -30,7 +30,7 @@ These checks cover native argument handling, process-tree termination, isolated 
 
 ## CI test harness distribution
 
-The [CI workflow](../.github/workflows/ci.yml) builds the library and binary test harnesses, `integration`, `http_admission`, `object_read_snapshot`, `bucket_config_owner_atomicity`, `file_pin_schema`, and `schema_baseline_semantics`. It packages those executables with the gateway binary that Cargo exposes through `CARGO_BIN_EXE_ipfs-s3-gateway`. This CI build omits debug symbols; assertions and panic source locations remain enabled.
+The [CI workflow](../.github/workflows/ci.yml) builds the library and binary test harnesses, `integration`, `http_admission`, `object_read_snapshot`, `bucket_config_owner_atomicity`, `database_initialization`, `schema_baseline_semantics`, and `request_logging`. It packages those executables with the gateway binary that Cargo exposes through `CARGO_BIN_EXE_ipfs-s3-gateway`. This CI build omits debug symbols; assertions and panic source locations remain enabled.
 
 The consuming jobs extract the archive at the same absolute checkout path used for compilation and run it from the repository root. This preserves executable modes and the embedded gateway and manifest paths. The runner refuses a different checkout path.
 
@@ -55,10 +55,10 @@ cargo test --locked --test integration optimistic_integrity::sqlite
 cargo test --locked --test stage3_restart --test multipart_pin_decision --test cors
 ```
 
-For the PostgreSQL variants, set `IPFS_S3_TEST_POSTGRES_URL` to an authorized disposable PostgreSQL 17 or 18 database. Use a fresh database for `postgres_import`, which includes tests against the default schema. The `file_pin_schema` upgrade fixture verifies that the new pin schema preserves unrelated data from a supported prior layout; `postgres_pinning_stage3` exercises transactional object, multipart, ZIP, and import publication.
+For the PostgreSQL variants, set `IPFS_S3_TEST_POSTGRES_URL` to an authorized disposable PostgreSQL 17 or 18 database. Use a fresh database for `postgres_import`, which includes tests against the default schema. `database_initialization` and `schema_baseline_semantics` cover startup and constraints for the current schema; `postgres_pinning_stage3` exercises transactional object, multipart, ZIP, and import publication.
 
 ```powershell
-cargo test --locked --test file_pin_schema --test schema_baseline_semantics --test postgres_pinning_stage3 -- --ignored --nocapture --test-threads=1
+cargo test --locked --test database_initialization --test schema_baseline_semantics --test postgres_pinning_stage3 -- --ignored --nocapture --test-threads=1
 cargo test --locked --test postgres_import -- --nocapture --test-threads=1
 cargo test --locked --test integration optimistic_integrity::postgres -- --ignored --nocapture --test-threads=1
 ```

@@ -580,25 +580,3 @@ async fn two_instances_renew_a_long_writer_then_recover_disappearance() {
     );
     second.close().await.unwrap();
 }
-
-#[tokio::test]
-async fn legacy_migration_preserves_fences_then_recovers_after_quarantine() {
-    use sea_orm_migration::{MigrationTrait, SchemaManager};
-    let db = setup().await;
-    let guard = admit(&db).await;
-    let migration = store::migrations::m20260919_000001_standard_mutation_lease::Migration;
-    migration.down(&SchemaManager::new(&db)).await.unwrap();
-    let before = store::database_clock::database_now(&db).await.unwrap();
-    migration.up(&SchemaManager::new(&db)).await.unwrap();
-    let row = standard_mutation_lease::Entity::find_by_id(("bucket".to_owned(), "key".to_owned()))
-        .one(&db)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.mutation_id, guard.mutation_id);
-    assert_eq!(row.generation, guard.expected_generation);
-    assert!(row.lease_until >= before + chrono::Duration::seconds(120));
-    assert!(lifecycle(&db).await.is_none());
-    expire(&db).await;
-    assert!(lifecycle(&db).await.is_some());
-}

@@ -1,32 +1,7 @@
 use std::time::Duration;
 
-use ipfs_s3_gateway::store::{self, migrations::*};
-use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait,
-};
-use sea_orm_migration::{MigrationTrait, MigratorTrait, SchemaManager};
-
-struct PreTransitionMigrator;
-
-impl MigratorTrait for PreTransitionMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![
-            Box::new(m20250701_000001_init::Migration),
-            Box::new(m20260707_000001_decompress_zip::Migration),
-            Box::new(m20260720_000001_sse_c_key_fingerprint::Migration),
-            Box::new(m20260721_000001_object_tagging::Migration),
-            Box::new(m20260729_000001_ipfs3_import::Migration),
-            Box::new(m20260729_000002_postgres_utc_timestamps::Migration),
-            Box::new(m20260730_000001_standard_mutation_fence::Migration),
-            Box::new(m20260813_000001_postgres_json_columns::Migration),
-            Box::new(m20260825_000001_object_versioning::Migration),
-            Box::new(m20260826_000001_lifecycle_expiration::Migration),
-            Box::new(m20260831_000001_bucket_cors::Migration),
-            Box::new(m20260901_000001_lifecycle_abort_multipart::Migration),
-            Box::new(m20260912_000001_residency_references::Migration),
-        ]
-    }
-}
+use ipfs_s3_gateway::store;
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait};
 
 async fn connect(url: &str) -> DatabaseConnection {
     let mut options = ConnectOptions::new(url.to_owned());
@@ -54,88 +29,6 @@ async fn in_schema(db: &DatabaseConnection, schema: &str) {
         .await
         .unwrap();
     db.execute_unprepared(&format!("SET search_path TO {schema}"))
-        .await
-        .unwrap();
-}
-
-async fn seed_ab(db: &DatabaseConnection) {
-    db.execute_unprepared("INSERT INTO buckets (name) VALUES ('bucket')")
-        .await
-        .unwrap();
-    db.execute_unprepared(
-        "INSERT INTO lifecycle_actions \
-         (id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
-          target_type, target_version_row_id, target_public_version_id, target_object_id, \
-          target_sequence, target_upload_id, target_upload_created_at, due_at, state, attempts, \
-          next_attempt_at, claim_epoch, lease_until, claimed_by, failure_class, \
-          last_error_redacted, created_at, updated_at, finished_at) VALUES \
-         ('a', 'a-key', 'bucket', 'key', 2, 'id:a', 'expire_current', 'version', \
-          'row', 'public', 'object', 1, NULL, NULL, clock_timestamp(), 'claimed', 3, \
-          clock_timestamp(), 5, clock_timestamp() + interval '1 minute', 'worker', \
-          'database_contention', 'lifecycle action failed', clock_timestamp(), \
-          clock_timestamp(), NULL), \
-         ('b', 'b-key', 'bucket', 'upload', 2, 'id:b', \
-          'abort_incomplete_multipart_upload', 'multipart_upload', NULL, NULL, NULL, NULL, \
-          'upload', clock_timestamp(), clock_timestamp(), 'failed_safe', 8, clock_timestamp(), \
-          9, NULL, NULL, 'internal_dependency', 'lifecycle action failed', clock_timestamp(), \
-          clock_timestamp(), clock_timestamp())",
-    )
-    .await
-    .unwrap();
-}
-
-async fn snapshot(db: &DatabaseConnection) -> Vec<u8> {
-    db.query_all(Statement::from_string(
-        sea_orm::DatabaseBackend::Postgres,
-        "SELECT row_to_json(a)::text AS snapshot \
-         FROM lifecycle_actions AS a ORDER BY id",
-    ))
-    .await
-    .unwrap()
-    .into_iter()
-    .flat_map(|row| {
-        let mut bytes = row.try_get::<String>("", "snapshot").unwrap().into_bytes();
-        bytes.push(b'\n');
-        bytes
-    })
-    .collect()
-}
-
-#[tokio::test]
-#[ignore = "NOT RUN by default: requires explicit IPFS_S3_TEST_POSTGRES_URL endpoint"]
-async fn postgres_upgrade_from_thirteen_preserves_ab_rows_and_updates_checks_in_place() {
-    let url = postgres_url();
-    let db = connect(&url).await;
-    let schema = format!("lifecycle_transition_{}", uuid::Uuid::new_v4().simple());
-    in_schema(&db, &schema).await;
-    PreTransitionMigrator::up(&db, None).await.unwrap();
-    seed_ab(&db).await;
-    let before = snapshot(&db).await;
-
-    m20260912_000002_lifecycle_transition::Migration
-        .up(&SchemaManager::new(&db))
-        .await
-        .unwrap();
-    assert_eq!(snapshot(&db).await, before);
-    db.execute_unprepared(
-        "INSERT INTO lifecycle_actions \
-         (id, idempotency_key, bucket, object_key, config_revision, rule_id, action_kind, \
-          target_type, target_version_row_id, target_public_version_id, target_object_id, \
-          target_sequence, due_at, state, next_attempt_at, created_at, updated_at) VALUES \
-         ('transition', 'transition-key', 'bucket', 'key', 2, 'id:t', 'transition_current', \
-          'version', 'row', 'public', 'object', 1, clock_timestamp(), 'pending', \
-          clock_timestamp(), clock_timestamp(), clock_timestamp())",
-    )
-    .await
-    .unwrap();
-    assert!(
-        db.execute_unprepared(
-            "UPDATE lifecycle_actions SET target_object_id = NULL WHERE id = 'transition'"
-        )
-        .await
-        .is_err()
-    );
-    db.execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
 }
@@ -188,6 +81,17 @@ async fn postgres_fresh_schema_uses_timestamptz_and_creates_transition_foundatio
     ] {
         db.execute_unprepared(statement).await.unwrap();
     }
+    let error = db
+        .execute_unprepared(
+            "UPDATE lifecycle_actions SET target_object_id = NULL WHERE id = 'transition'",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ck_lifecycle_actions_kind_target")
+    );
     assert!(
         db.execute_unprepared(
             "UPDATE lifecycle_transitions SET target_sequence = 2 WHERE id = 'saga'"

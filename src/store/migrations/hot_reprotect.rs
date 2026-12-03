@@ -1,17 +1,22 @@
-use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr};
-
 /// A released row is a tombstone, not a pin receipt. Writers using legacy or
 /// synchronous publication paths must restore it too, including in other buckets.
-pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
-    let pg = db.get_database_backend() == DatabaseBackend::Postgres;
+pub(super) fn append(sql: &mut Vec<String>, pg: bool) {
     let descriptor = if pg {
         "CASE WHEN pg_input_is_valid(NEW.source_descriptor,'jsonb') THEN CASE WHEN NEW.source_descriptor::jsonb ->> 0='cid' THEN NEW.source_descriptor::jsonb ->> 1 END END"
     } else {
         "CASE WHEN json_valid(NEW.source_descriptor) THEN CASE WHEN json_extract(NEW.source_descriptor,'$[0]')='cid' THEN json_extract(NEW.source_descriptor,'$[1]') END END"
     };
     for (table, column, select) in [
-        ("objects", "cid,is_latest", "SELECT NEW.cid WHERE NEW.is_latest"),
-        ("object_versions", "object_id", "SELECT o.cid FROM objects o WHERE o.id=NEW.object_id"),
+        (
+            "objects",
+            "cid,is_latest",
+            "SELECT NEW.cid WHERE NEW.is_latest",
+        ),
+        (
+            "object_versions",
+            "object_id",
+            "SELECT o.cid FROM objects o WHERE o.id=NEW.object_id",
+        ),
         ("multipart_parts", "cid", "SELECT NEW.cid"),
         (
             "residency_references",
@@ -56,9 +61,9 @@ pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
         );
         let name = format!("hot_reprotect_{table}");
         if pg {
-            db.execute_unprepared(&format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {reset} RETURN NEW; END; $$; CREATE TRIGGER {name} AFTER INSERT OR UPDATE OF {column} ON {table} FOR EACH ROW EXECUTE FUNCTION {name}()" )).await?;
+            sql.push(format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {reset} RETURN NEW; END; $$; CREATE TRIGGER {name} AFTER INSERT OR UPDATE OF {column} ON {table} FOR EACH ROW EXECUTE FUNCTION {name}()" ));
         } else {
-            db.execute_unprepared(&format!("CREATE TRIGGER {name}_i AFTER INSERT ON {table} BEGIN {reset} END; CREATE TRIGGER {name}_u AFTER UPDATE OF {column} ON {table} BEGIN {reset} END" )).await?;
+            sql.push(format!("CREATE TRIGGER {name}_i AFTER INSERT ON {table} BEGIN {reset} END; CREATE TRIGGER {name}_u AFTER UPDATE OF {column} ON {table} BEGIN {reset} END" ));
         }
     }
     let settle = "DELETE FROM hot_unpin_receipts WHERE cid=NEW.cid AND state IN ('restoring','retry','failed');";
@@ -71,6 +76,5 @@ pub(super) async fn install<C: ConnectionTrait>(db: &C) -> Result<(), DbErr> {
             "CREATE TRIGGER hot_reprotected AFTER UPDATE OF state ON primary_pins WHEN NEW.state='pinned' BEGIN {settle} END"
         )
     };
-    db.execute_unprepared(&trigger).await?;
-    Ok(())
+    sql.push(trigger);
 }

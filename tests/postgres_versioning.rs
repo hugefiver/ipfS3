@@ -22,13 +22,6 @@ use ipfs_s3_gateway::store::{
     self,
     entities::{object, object_tag, object_version},
     import::ownership::admit_content_mutation,
-    migrations::{
-        m20250701_000001_init, m20260707_000001_decompress_zip,
-        m20260720_000001_sse_c_key_fingerprint, m20260721_000001_object_tagging,
-        m20260729_000001_ipfs3_import, m20260729_000002_postgres_utc_timestamps,
-        m20260730_000001_standard_mutation_fence, m20260813_000001_postgres_json_columns,
-        m20260825_000001_object_versioning,
-    },
     object_version::{BucketVersioningState, PublicVersionId, VersionSelector},
     pinning::publication::{
         PinTargetSpec, PublicationObject, PublicationRequest, delete_version_guarded,
@@ -57,32 +50,11 @@ use sea_orm::{
     ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
     DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Statement,
 };
-use sea_orm_migration::{MigrationTrait, MigratorTrait, SchemaManager};
 use support::{
     decompress::{AddReply, KuboScript, start_kubo_harness, start_s3_server},
     pin_rows,
     sigv4::send_sigv4,
 };
-
-const BACKFILL_COUNT_MISMATCH: &str = "object_versions backfill count mismatch";
-const PUBLIC_STATE_DOWN_REFUSAL: &str = "object versioning schema contains public state";
-
-struct PreObjectVersioningMigrator;
-
-impl MigratorTrait for PreObjectVersioningMigrator {
-    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![
-            Box::new(m20250701_000001_init::Migration),
-            Box::new(m20260707_000001_decompress_zip::Migration),
-            Box::new(m20260720_000001_sse_c_key_fingerprint::Migration),
-            Box::new(m20260721_000001_object_tagging::Migration),
-            Box::new(m20260729_000001_ipfs3_import::Migration),
-            Box::new(m20260729_000002_postgres_utc_timestamps::Migration),
-            Box::new(m20260730_000001_standard_mutation_fence::Migration),
-            Box::new(m20260813_000001_postgres_json_columns::Migration),
-        ]
-    }
-}
 
 struct PgFixture {
     db: DatabaseConnection,
@@ -205,38 +177,6 @@ async fn empty_fixture() -> Option<PgFixture> {
     })
 }
 
-async fn legacy_fixture() -> Option<PgFixture> {
-    let fixture = empty_fixture().await?;
-    let db = &fixture.db;
-    PreObjectVersioningMigrator::up(db, None).await.unwrap();
-    db.execute_unprepared("INSERT INTO buckets (name) VALUES ('versioning-bucket')")
-        .await
-        .unwrap();
-    for statement in [
-        "INSERT INTO objects (id, bucket, key, cid, size, etag, is_latest, created_at) \
-         VALUES ('legacy-a', 'versioning-bucket', 'alpha', 'QmLegacyA', 1, 'QmLegacyA', FALSE, \
-                 '2026-08-25 00:00:00+00:00')",
-        "INSERT INTO objects (id, bucket, key, cid, size, etag, is_latest, created_at) \
-         VALUES ('current-a', 'versioning-bucket', 'alpha', 'QmCurrentA', 2, 'QmCurrentA', TRUE, \
-                 '2026-08-25 00:01:00+00:00')",
-        "INSERT INTO objects (id, bucket, key, cid, size, etag, is_latest, created_at) \
-         VALUES ('current-b', 'versioning-bucket', 'beta', 'QmCurrentB', 3, 'QmCurrentB', TRUE, \
-                 '2026-08-25 00:02:00+00:00')",
-    ] {
-        db.execute_unprepared(statement).await.unwrap();
-    }
-    Some(fixture)
-}
-
-async fn versioning_migration_fixture() -> Option<PgFixture> {
-    let fixture = legacy_fixture().await?;
-    m20260825_000001_object_versioning::Migration
-        .up(&SchemaManager::new(&fixture.db))
-        .await
-        .unwrap();
-    Some(fixture)
-}
-
 async fn current_fixture() -> Option<PgFixture> {
     let fixture = empty_fixture().await?;
     store::run_migrations(&fixture.db).await.unwrap();
@@ -246,25 +186,12 @@ async fn current_fixture() -> Option<PgFixture> {
     Some(fixture)
 }
 
-async fn assert_check_rejected(db: &DatabaseConnection, statement: &str, constraint: &str) {
+async fn assert_check_rejected(db: &DatabaseConnection, statement: &str) {
     let error = db.execute_unprepared(statement).await.unwrap_err();
     let DbErr::Exec(sea_orm::RuntimeErr::SqlxError(sqlx::Error::Database(error))) = error else {
         panic!("expected a PostgreSQL check-constraint violation");
     };
     assert_eq!(error.code().as_deref(), Some("23514"));
-    assert_eq!(error.constraint(), Some(constraint));
-}
-
-async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
-    db.query_one(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT 1 FROM information_schema.tables \
-         WHERE table_schema = current_schema() AND table_name = $1",
-        [table.to_owned().into()],
-    ))
-    .await
-    .unwrap()
-    .is_some()
 }
 
 async fn signed_put_bucket_versioning(endpoint: &str, status: &str) -> reqwest::Response {
@@ -526,8 +453,8 @@ async fn parallel_publish(
 }
 
 #[tokio::test]
-async fn postgres_object_versioning_migration_adds_status_table_indexes_and_checks() {
-    let Some(fixture) = versioning_migration_fixture().await else {
+async fn postgres_current_object_versioning_schema_has_indexes_and_checks() {
+    let Some(fixture) = current_fixture().await else {
         return;
     };
     let columns = fixture
@@ -592,6 +519,11 @@ async fn postgres_object_versioning_migration_adds_status_table_indexes_and_chec
             ),
             (
                 "object_versions".to_owned(),
+                "pin_decision".to_owned(),
+                "text".to_owned()
+            ),
+            (
+                "object_versions".to_owned(),
                 "sequence".to_owned(),
                 "bigint".to_owned()
             ),
@@ -599,6 +531,16 @@ async fn postgres_object_versioning_migration_adds_status_table_indexes_and_chec
                 "object_versions".to_owned(),
                 "is_latest".to_owned(),
                 "boolean".to_owned()
+            ),
+            (
+                "object_versions".to_owned(),
+                "lifecycle_age_started_at".to_owned(),
+                "timestamp with time zone".to_owned()
+            ),
+            (
+                "object_versions".to_owned(),
+                "became_noncurrent_at".to_owned(),
+                "timestamp with time zone".to_owned()
             ),
             (
                 "object_versions".to_owned(),
@@ -641,164 +583,25 @@ async fn postgres_object_versioning_migration_adds_status_table_indexes_and_chec
     assert_check_rejected(
         &fixture.db,
         "UPDATE buckets SET versioning_status = 'enabled' WHERE name = 'versioning-bucket'",
-        "ck_buckets_versioning_status",
     )
     .await;
+    fixture
+        .db
+        .execute_unprepared(
+            "INSERT INTO objects (id, bucket, key, cid, size, etag) \
+             VALUES ('marker-target', 'versioning-bucket', 'invalid', 'QmCurrent', 1, 'QmCurrent')",
+        )
+        .await
+        .unwrap();
     assert_check_rejected(
         &fixture.db,
         "INSERT INTO object_versions \
-         (id, bucket, key, version_id, kind, object_id, sequence, is_latest, created_at, updated_at) \
+         (id, bucket, key, version_id, kind, object_id, sequence, is_latest, lifecycle_age_started_at, created_at, updated_at) \
          VALUES ('invalid-marker', 'versioning-bucket', 'invalid', NULL, 'delete_marker', \
-                 'current-a', 1, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-        "ck_object_versions_kind_object",
+                 'marker-target', 1, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
     )
     .await;
     fixture.cleanup().await;
-}
-
-#[tokio::test]
-async fn postgres_object_versioning_backfills_only_legacy_latest_as_hidden_null() {
-    let Some(fixture) = versioning_migration_fixture().await else {
-        return;
-    };
-    let rows = fixture
-        .db
-        .query_all(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT key, version_id, kind, object_id, sequence, is_latest \
-             FROM object_versions ORDER BY key ASC",
-        ))
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| {
-            (
-                row.try_get::<String>("", "key").unwrap(),
-                row.try_get::<Option<String>>("", "version_id").unwrap(),
-                row.try_get::<String>("", "kind").unwrap(),
-                row.try_get::<Option<String>>("", "object_id").unwrap(),
-                row.try_get::<i64>("", "sequence").unwrap(),
-                row.try_get::<bool>("", "is_latest").unwrap(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        rows,
-        [
-            (
-                "alpha".to_owned(),
-                None,
-                "object".to_owned(),
-                Some("current-a".to_owned()),
-                1,
-                true,
-            ),
-            (
-                "beta".to_owned(),
-                None,
-                "object".to_owned(),
-                Some("current-b".to_owned()),
-                1,
-                true,
-            ),
-        ]
-    );
-    fixture.cleanup().await;
-}
-
-#[tokio::test]
-async fn postgres_object_versioning_backfill_count_must_match() {
-    let Some(fixture) = versioning_migration_fixture().await else {
-        return;
-    };
-    let selected: i64 = fixture
-        .db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT COUNT(*) AS count FROM objects WHERE is_latest = TRUE",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "count")
-        .unwrap();
-    let inserted: i64 = fixture
-        .db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT COUNT(*) AS count FROM object_versions",
-        ))
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "count")
-        .unwrap();
-    assert_eq!(selected, inserted, "{BACKFILL_COUNT_MISMATCH}");
-    fixture.cleanup().await;
-}
-
-#[tokio::test]
-async fn postgres_object_versioning_down_allows_only_hidden_null_rows() {
-    // Exercise this historical migration at its own schema boundary, not beneath
-    // later residency foreign keys. This is not a downgrade of current schema.
-    let Some(fixture) = legacy_fixture().await else {
-        return;
-    };
-    m20260825_000001_object_versioning::Migration
-        .up(&SchemaManager::new(&fixture.db))
-        .await
-        .unwrap();
-    m20260825_000001_object_versioning::Migration
-        .down(&SchemaManager::new(&fixture.db))
-        .await
-        .unwrap();
-    assert!(!table_exists(&fixture.db, "object_versions").await);
-    let status_column = fixture
-        .db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT 1 FROM information_schema.columns \
-             WHERE table_schema = current_schema() \
-               AND table_name = 'buckets' \
-               AND column_name = 'versioning_status'",
-        ))
-        .await
-        .unwrap();
-    assert!(status_column.is_none());
-    fixture.cleanup().await;
-}
-
-#[tokio::test]
-async fn postgres_object_versioning_down_refuses_public_state_versions_and_markers() {
-    for public_state_statement in [
-        "UPDATE buckets SET versioning_status = 'Enabled' WHERE name = 'versioning-bucket'",
-        "INSERT INTO object_versions \
-         (id, bucket, key, version_id, kind, object_id, sequence, is_latest, created_at, updated_at) \
-         VALUES ('public-version', 'versioning-bucket', 'public', 'opaque-version', 'object', \
-                  'current-a', 1, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-        "INSERT INTO object_versions \
-         (id, bucket, key, version_id, kind, object_id, sequence, is_latest, created_at, updated_at) \
-          VALUES ('public-marker', 'versioning-bucket', 'marker', NULL, 'delete_marker', NULL, \
-                  1, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-    ] {
-        let Some(fixture) = versioning_migration_fixture().await else {
-            return;
-        };
-        fixture
-            .db
-            .execute_unprepared(public_state_statement)
-            .await
-            .unwrap();
-        let result = m20260825_000001_object_versioning::Migration
-            .down(&SchemaManager::new(&fixture.db))
-            .await;
-        assert!(matches!(
-            result,
-            Err(DbErr::Migration(message)) if message == PUBLIC_STATE_DOWN_REFUSAL
-        ));
-        assert!(table_exists(&fixture.db, "object_versions").await);
-        fixture.cleanup().await;
-    }
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # Bucket storage quota
 
-A bucket quota limits the logical bytes in published S3 object versions. New and upgraded buckets have no limit by default. To set a limit, run a controlled SQL update against the gateway's metadata database (SQLite or PostgreSQL):
+A bucket quota limits the logical bytes in published S3 object versions. New buckets have no limit by default. To set a limit, run a controlled SQL update against the gateway's metadata database (SQLite or PostgreSQL):
 
 ```sql
 -- Allow 1 GiB in the paste bucket.
@@ -20,4 +20,4 @@ A completed multipart upload counts only the selected parts' combined plaintext 
 
 PUT, CopyObject, import, multipart completion and ZIP publication settle the net change in their metadata transaction. Concurrent gateways sharing the database use the same bucket lock. A publication that reaches the exact limit succeeds. A positive net change above the limit returns S3 `QuotaExceeded` (HTTP 403); no new S3 versions become visible, and the previous versions and usage remain intact. Asynchronous imports record terminal failure `quota_exceeded`.
 
-The quota protects published metadata, not upload bandwidth or physical Kubo space: content may already have reached Kubo before publication is rejected. Keep request-size and ZIP extraction limits for those resources. The [database upgrade](database-storage.md#upgrade-an-existing-database) initializes usage from retained versions once; requests do not scan the bucket to measure capacity.
+The quota protects published metadata, not upload bandwidth or physical Kubo space: content may already have reached Kubo before publication is rejected. Keep request-size and ZIP extraction limits for those resources. The gateway updates usage with each publication or deletion, without scanning the bucket.
