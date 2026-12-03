@@ -695,7 +695,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
-            .expect(3) // inspect, complete source hash, bound extraction
+            .expect(2) // complete source hash, bound extraction
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -802,7 +802,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
-            .expect(3) // inspect, complete source hash, bound extraction
+            .expect(2) // complete source hash, bound extraction
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -935,7 +935,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/cat"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
-            .expect(3) // inspect, complete source hash, bound extraction
+            .expect(2) // complete source hash, bound extraction
             .mount(&server)
             .await;
         Mock::given(method("POST"))

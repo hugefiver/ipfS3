@@ -357,19 +357,16 @@ async fn fetch_inner(
                     .await
                     .map_err(|_| V2SourceError::Canceled)?;
             }
-            let size = crate::kubo::cat::inspect_file(&state.kubo, &cid, cancel.clone())
-                .await
-                .map_err(kubo_error)?;
-            if size > max_bytes {
+            let (declared_size, stream) = tokio::select! {
+                _ = cancel.cancelled() => return Err(V2SourceError::Canceled),
+                result = crate::kubo::cat::stream_cat_with_length(&state.kubo, &cid, None) => result.map_err(kubo_error)?,
+            };
+            if declared_size.is_some_and(|declared| declared > max_bytes) {
                 return Err(V2SourceError::SourceTooLarge);
             }
-            let stream = tokio::select! {
-                _ = cancel.cancelled() => return Err(V2SourceError::Canceled),
-                stream = crate::kubo::cat::stream_cat(&state.kubo, &cid, None) => stream.map_err(kubo_error)?,
-            };
             tokio::pin!(stream);
             let mut hasher = Sha256::new();
-            let mut measured_size = 0_u64;
+            let mut size = 0_u64;
             loop {
                 let next = tokio::select! {
                     _ = cancel.cancelled() => return Err(V2SourceError::Canceled),
@@ -377,13 +374,13 @@ async fn fetch_inner(
                 };
                 let Some(chunk) = next else { break };
                 let bytes = chunk.map_err(|_| V2SourceError::KuboTransport)?;
-                measured_size = measured_size
+                size = size
                     .checked_add(bytes.len() as u64)
                     .filter(|next| *next <= max_bytes)
                     .ok_or(V2SourceError::SourceTooLarge)?;
                 hasher.update(&bytes);
             }
-            if measured_size != size {
+            if declared_size.is_some_and(|declared| declared != size) {
                 return Err(V2SourceError::SourceIncomplete);
             }
             let sha256 = hex::encode(hasher.finalize());

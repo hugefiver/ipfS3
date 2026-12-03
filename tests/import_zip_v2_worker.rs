@@ -415,8 +415,8 @@ async fn historical_cid_expected_digest_is_measured_from_the_complete_cat_body()
     );
     assert_eq!(
         harness.kubo_call_count("/api/v0/cat").await,
-        2,
-        "CID verification measures the source but never enters ZIP extraction"
+        1,
+        "CID verification measures the source once and never enters ZIP extraction"
     );
     let stored = execution::read(harness.state.store.db(), &id)
         .await
@@ -573,7 +573,7 @@ async fn root_build_failure_is_observable_but_successful_outputs_remain_publishe
             .unwrap(),
         1
     );
-    assert_eq!(harness.kubo_call_count("/api/v0/cat").await, 3);
+    assert_eq!(harness.kubo_call_count("/api/v0/cat").await, 2);
     harness.shutdown().await;
 }
 

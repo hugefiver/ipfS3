@@ -17,6 +17,18 @@ pub async fn stream_cat(
     cid: &str,
     range: Option<(u64, u64)>,
 ) -> AppResult<impl Stream<Item = Result<Bytes, std::io::Error>> + use<>> {
+    let (_, stream) = stream_cat_with_length(kubo, cid, range).await?;
+    Ok(stream)
+}
+
+pub(crate) async fn stream_cat_with_length(
+    kubo: &KuboClient,
+    cid: &str,
+    range: Option<(u64, u64)>,
+) -> AppResult<(
+    Option<u64>,
+    impl Stream<Item = Result<Bytes, std::io::Error>> + use<>,
+)> {
     let mut url = if let Some((start, end)) = range {
         format!(
             "{}/api/v0/cat?arg={cid}&offset={start}&length={}",
@@ -50,6 +62,7 @@ pub async fn stream_cat(
             "Kubo cat reported stream failure",
         ));
     }
+    let declared_size = resp.content_length();
     let mut body: reqwest::Body = resp.into();
     let stream = async_stream::stream! {
         loop {
@@ -73,7 +86,7 @@ pub async fn stream_cat(
             }
         }
     };
-    Ok(Box::pin(stream))
+    Ok((declared_size, Box::pin(stream)))
 }
 
 pub async fn inspect_file(

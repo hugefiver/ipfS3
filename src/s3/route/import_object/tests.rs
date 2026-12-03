@@ -1021,14 +1021,13 @@ async fn assert_bound_zip_source_phases(
     let requests = kubo.received_requests().await.unwrap();
     let prefix = requests
         .iter()
-        .take(5)
+        .take(4)
         .map(|request| (request.method.as_str(), request.url.path()))
         .collect::<Vec<_>>();
     assert_eq!(
         prefix,
         [
             ("POST", "/api/v0/routing/findprovs"),
-            ("POST", "/api/v0/cat"), // inspection through clean EOF
             ("POST", "/api/v0/cat"), // complete input SHA-256 attestation
             ("POST", "/api/v0/pin/add"),
             ("POST", "/api/v0/cat"), // extraction bound to that proof, including the tail
@@ -1038,7 +1037,7 @@ async fn assert_bound_zip_source_phases(
         .iter()
         .filter(|request| request.url.path() == "/api/v0/cat")
         .collect::<Vec<_>>();
-    assert_eq!(cats.len(), 3);
+    assert_eq!(cats.len(), 2);
     for request in cats {
         assert_eq!(request.url.query(), Some(format!("arg={CID}").as_str()));
     }
@@ -1047,7 +1046,7 @@ async fn assert_bound_zip_source_phases(
         Some(format!("arg={CID}&num-providers=20&verbose=true").as_str())
     );
     assert_eq!(
-        requests[3].url.query(),
+        requests[2].url.query(),
         Some(format!("arg={CID}&recursive=true&progress=true").as_str())
     );
     assert_eq!(pin_counts(state.store.db()).await, (0, 0));
@@ -1084,7 +1083,7 @@ async fn signed_zip_config_off_persists_disabled_and_never_builds_a_root() {
     Mock::given(method("POST"))
         .and(path("/api/v0/cat"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
-        .expect(3) // inspection, complete attestation, bound extraction
+        .expect(2) // complete attestation, bound extraction
         .mount(&kubo)
         .await;
     Mock::given(method("POST"))

@@ -96,10 +96,7 @@ pub(crate) fn capture_legacy(
     .unwrap()
 }
 
-/// The primer serves the original CID bytes through the real pin/inspect/full-CAT
-/// source helper. It shares the existing DB/pinning state, not another SQL pool.
-/// The extraction mock remains independent so its original exact call counts
-/// continue to measure only extraction/root side effects.
+/// A separate source mock lets extraction tests count only extraction and root RPCs.
 pub(crate) async fn prove_legacy_input(
     state: &AppState,
     job: &import_job::Model,
@@ -143,7 +140,7 @@ pub(crate) async fn prove_legacy_input(
     Mock::given(method("POST"))
         .and(path("/api/v0/cat"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.to_vec()))
-        .expect(2)
+        .expect(1)
         .mount(&source)
         .await;
     let source_state = AppState {
