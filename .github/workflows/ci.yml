@@ -114,6 +114,7 @@ jobs:
           bucket_config_owner_atomicity
           file_pin_schema
           schema_baseline_semantics
+          request_logging
 
   native-runner:
     runs-on: ubuntu-latest

@@ -24,6 +24,7 @@ TEST_TARGETS = (
     "bucket_config_owner_atomicity",
     "file_pin_schema",
     "schema_baseline_semantics",
+    "request_logging",
 )
 
 HARNESS_SPECS = {
