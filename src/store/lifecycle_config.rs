@@ -199,9 +199,9 @@ pub(crate) async fn finish_scan_page_in_transaction(
     } else {
         next_cursor
             .map(|cursor| {
-                let encoded = encode_cursor(cursor);
-                decode_cursor(&encoded, &bucket).map_err(|_| stored_cursor_error())?;
-                Ok::<String, AppError>(encoded)
+                super::lifecycle_scan::validate_cursor(cursor, &bucket)
+                    .map_err(|_| stored_cursor_error())?;
+                Ok::<String, AppError>(encode_cursor(cursor))
             })
             .transpose()?
     };

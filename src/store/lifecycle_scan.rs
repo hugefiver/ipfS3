@@ -68,7 +68,7 @@ fn invalid_cursor() -> AppError {
     AppError::InvalidArgument("invalid lifecycle scan cursor".to_owned())
 }
 
-fn validate_cursor(cursor: &LifecycleScanCursor, bucket: &str) -> AppResult<()> {
+pub(super) fn validate_cursor(cursor: &LifecycleScanCursor, bucket: &str) -> AppResult<()> {
     if bucket.is_empty()
         || cursor.bucket.is_empty()
         || cursor.bucket != bucket
