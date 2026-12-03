@@ -282,7 +282,15 @@ async fn run_gateway() -> anyhow::Result<()> {
             zip_root_worker.shutdown(shutdown::WORKER_GRACE)
         );
         if let Err(error) = maintenance.await {
-            tracing::error!(%error, "repository maintenance worker stopped unexpectedly");
+            let failure_class = if error.is_panic() {
+                "panic"
+            } else {
+                "cancelled"
+            };
+            tracing::error!(
+                failure_class,
+                "repository maintenance worker stopped unexpectedly"
+            );
         }
     };
     let result = shutdown::drain(
@@ -299,7 +307,10 @@ async fn run_gateway() -> anyhow::Result<()> {
         // Dropping axum's serve future alone does not terminate its spawned
         // connection tasks. End the process so no late writer/renewer survives.
         // Unfinished ownership cleanup is recovered by fenced DB lease expiry.
-        tracing::error!(%error, "forcing process exit; unfinished leases recover by expiry");
+        tracing::error!(
+            failure_class = "timeout",
+            "forcing process exit; unfinished leases recover by expiry"
+        );
         std::process::exit(1);
     }
     result?;

@@ -227,8 +227,8 @@ pub(super) async fn execute_claim(
     match outcome {
         Ok(()) | Err(RunError::Lost) => {}
         Err(RunError::Fenced) => {
-            if let Err(error) = execution::fence(state.store.db(), claim).await {
-                tracing::warn!(%error, batch_id = %claim.batch_id, "ZIP import terminal settlement failed");
+            if execution::fence(state.store.db(), claim).await.is_err() {
+                tracing::warn!("ZIP import terminal settlement failed");
             }
         }
         Err(RunError::DigestMismatch(measured)) => {
@@ -260,14 +260,15 @@ pub(super) async fn execute_claim(
             let _ = import_intake::fail_if_owned(state.store.db(), claim, failure).await;
         }
         Err(RunError::QuotaExceeded) => {
-            if let Err(error) = import_intake::fail_if_owned(
+            if import_intake::fail_if_owned(
                 state.store.db(),
                 claim,
                 import_intake::ImportFailure::QuotaExceeded,
             )
             .await
+            .is_err()
             {
-                tracing::warn!(%error, batch_id = %claim.batch_id, "ZIP import quota settlement failed");
+                tracing::warn!("ZIP import quota settlement failed");
             }
         }
         Err(RunError::Retry) => {

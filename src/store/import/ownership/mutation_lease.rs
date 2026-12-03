@@ -307,8 +307,8 @@ impl MutationLease {
             .await
             {
                 Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "mutation cleanup deferred to database lease expiry")
+                Ok(Err(_)) => {
+                    tracing::warn!("mutation cleanup deferred to database lease expiry")
                 }
                 Err(_) => {
                     tracing::warn!("mutation cleanup timed out; deferred to database lease expiry")
@@ -346,9 +346,9 @@ impl MutationLease {
         self.stop.cancel();
         let task = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(task) = task
-            && let Err(error) = task.await
+            && task.await.is_err()
         {
-            tracing::warn!(%error, "mutation cleanup task failed; lease expiry remains fenced");
+            tracing::warn!("mutation cleanup task failed; lease expiry remains fenced");
         }
     }
 

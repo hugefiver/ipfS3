@@ -85,13 +85,13 @@ async fn run_worker(
             biased;
             _ = shutdown.cancelled() => break,
             joined = jobs_in_flight.join_next(), if !jobs_in_flight.is_empty() => {
-                if let Some(Err(error)) = joined {
-                    tracing::error!(%error, "import job task failed");
+                if let Some(Err(_)) = joined {
+                    tracing::error!("import job task failed");
                 }
             }
             joined = v2_in_flight.join_next(), if !v2_in_flight.is_empty() => {
-                if let Some(Err(error)) = joined {
-                    tracing::error!(%error, "v2 import task failed");
+                if let Some(Err(_)) = joined {
+                    tracing::error!("v2 import task failed");
                 }
             }
             _ = poll.tick(), if imports_enabled => {
@@ -145,7 +145,7 @@ async fn run_worker(
                                         claimed_slot = true;
                                     }
                                 }
-                                Err(error) => tracing::error!(%error, "failed to claim import jobs"),
+                                Err(_) => tracing::error!("failed to claim import jobs"),
                             }
                         }
                         if claimed_slot {
@@ -164,13 +164,13 @@ async fn run_worker(
     // Active executions observe the same token and must finish their joined
     // progress/network helpers before this worker task returns.
     while let Some(result) = jobs_in_flight.join_next().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "import job task failed during shutdown");
+        if result.is_err() {
+            tracing::error!("import job task failed during shutdown");
         }
     }
     while let Some(result) = v2_in_flight.join_next().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "v2 import task failed during shutdown");
+        if result.is_err() {
+            tracing::error!("v2 import task failed during shutdown");
         }
     }
 }
@@ -371,7 +371,7 @@ async fn execute_claimed_job(
             if let Some(Err(error)) = await_claim_db(&shutdown, deadline_instant, retry).await
                 && !matches!(error, AppError::StaleImportOwnership)
             {
-                tracing::error!(job_id = %claimed.claim.job_id, %error, "failed to requeue import job");
+                tracing::error!("failed to requeue import job");
             }
         }
         Err(ImportExecutionError::Terminal(failure)) => {
@@ -399,7 +399,7 @@ async fn fail_if_owned(
         ownership::fail_claimed(state.store.db(), claim, bucket, &failure, Utc::now()).await
         && !matches!(error, AppError::StaleImportOwnership)
     {
-        tracing::error!(job_id = %claim.job_id, %error, "failed to terminally fail import job");
+        tracing::error!("failed to terminally fail import job");
     }
 }
 
@@ -416,7 +416,7 @@ async fn fail_if_owned_until(
     if let Some(Err(error)) = await_claim_db(shutdown, deadline, persistence).await
         && !matches!(error, AppError::StaleImportOwnership)
     {
-        tracing::error!(job_id = %claim.job_id, %error, "failed to terminally fail import job");
+        tracing::error!("failed to terminally fail import job");
     }
 }
 
@@ -437,7 +437,7 @@ async fn fail_if_owned_unless_shutdown(
             if let Err(error) = result
                 && !matches!(error, AppError::StaleImportOwnership)
             {
-                tracing::error!(job_id = %claim.job_id, %error, "failed to persist expired import deadline");
+                tracing::error!("failed to persist expired import deadline");
             }
         }
     }
@@ -554,7 +554,7 @@ async fn clean_terminal_jobs(store: &crate::store::Store, retention_secs: u64) {
                 tracing::debug!(deleted, "deleted expired terminal import jobs")
             }
             Ok(Ok(_)) => (),
-            Ok(Err(error)) => tracing::error!(%error, "failed to clean up terminal import jobs"),
+            Ok(Err(_)) => tracing::error!("failed to clean up terminal import jobs"),
             Err(_) => tracing::warn!("terminal import job cleanup timed out"),
         }
         drop(writer);

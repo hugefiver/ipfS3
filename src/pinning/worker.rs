@@ -113,7 +113,7 @@ async fn expire_references(
                     continue;
                 }
             }
-            Err(error) => tracing::warn!(%error, "could not expire pin references"),
+            Err(_) => tracing::warn!("could not expire pin references"),
             _ => {}
         }
         tokio::select! { _ = stop.cancelled() => return, _ = tokio::time::sleep(interval) => {} }
@@ -154,8 +154,8 @@ async fn perform(
             Err(crate::error::AppError::Database(_)) if attempt < 2 => {
                 tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
             }
-            Err(error) => {
-                tracing::error!(%error, provider=%claim.provider, cid=%claim.cid, "could not save pin action result");
+            Err(_) => {
+                tracing::error!(action = ?claim.action, "could not save pin action result");
                 break;
             }
         }

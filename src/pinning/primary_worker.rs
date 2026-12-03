@@ -33,14 +33,14 @@ pub(super) async fn run(
                         return;
                     }
                     let result = crate::kubo::pin::pin_primary_root(kubo, &claim.cid).await;
-                    if let Err(error) = &result {
-                        tracing::warn!(%error, cid=%claim.cid, "primary pin failed");
+                    if result.is_err() {
+                        tracing::warn!("primary pin failed");
                     }
-                    if let Err(error) =
-                        primary_pins::settle(db, &claim, result.is_ok(), Utc::now().timestamp())
-                            .await
+                    if primary_pins::settle(db, &claim, result.is_ok(), Utc::now().timestamp())
+                        .await
+                        .is_err()
                     {
-                        tracing::warn!(%error, cid=%claim.cid, "could not save primary pin result");
+                        tracing::warn!("could not save primary pin result");
                     }
                 })
                 .await;
@@ -52,7 +52,7 @@ pub(super) async fn run(
             result = work => match result {
                 Ok(true) => continue,
                 Ok(false) => {},
-                Err(error) => tracing::warn!(%error, "could not claim primary pins"),
+                Err(_) => tracing::warn!("could not claim primary pins"),
             },
         }
         tokio::select! { _ = stop.cancelled() => return, _ = tokio::time::sleep(interval) => {} }

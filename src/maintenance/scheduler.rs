@@ -35,8 +35,8 @@ pub fn start(
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! { biased; _ = stop.cancelled() => break, _ = interval.tick() => {} }
-                if let Err(error) = participant.observe().await {
-                    tracing::warn!(%error, "repository handshake failed");
+                if participant.observe().await.is_err() {
+                    tracing::warn!("repository handshake failed");
                 }
             }
         };
@@ -46,8 +46,8 @@ pub fn start(
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! { biased; _ = stop.cancelled() => break, _ = interval.tick() => {} }
-                if let Err(error) = tick(&participant, &db, &kubo, &config).await {
-                    tracing::warn!(%error, "repository maintenance tick failed");
+                if tick(&participant, &db, &kubo, &config).await.is_err() {
+                    tracing::warn!("repository maintenance tick failed");
                 }
             }
         };
@@ -82,8 +82,8 @@ async fn tick(
         match cold::pressured(kubo, config.gc_pressure_percent).await {
             Ok(true) => (hot || !hot_unpin::has_unknown(db).await?) && !cold::protected(db).await?,
             Ok(false) => false,
-            Err(error) => {
-                tracing::warn!(%error, "could not determine repository pressure");
+            Err(_) => {
+                tracing::warn!("could not determine repository pressure");
                 false
             }
         }

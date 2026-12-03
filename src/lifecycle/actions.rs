@@ -836,24 +836,11 @@ async fn fail_safe(
 }
 
 fn log_action_diagnostic(claim: &ClaimedLifecycleAction, failure_class: &str) {
-    if claim.action.target_type == "version" {
-        tracing::warn!(
-            bucket = %claim.action.bucket,
-            key = %claim.action.object_key,
-            public_version_id = %claim.action.target_public_version_id.as_deref().unwrap_or("<invalid>"),
-            revision = claim.action.config_revision,
-            failure_class,
-            "lifecycle action terminal outcome"
-        );
-    } else {
-        tracing::warn!(
-            bucket = %claim.action.bucket,
-            key = %claim.action.object_key,
-            revision = claim.action.config_revision,
-            failure_class,
-            "lifecycle action terminal outcome"
-        );
-    }
+    tracing::warn!(
+        revision = claim.action.config_revision,
+        failure_class,
+        "lifecycle action terminal outcome"
+    );
 }
 
 fn is_temporary_execution_error(error: &AppError) -> bool {

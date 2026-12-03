@@ -293,7 +293,10 @@ async fn claim_next_scan_in_transaction<C: ConnectionTrait>(
     }
 
     let cursor = cursor.unwrap_or_else(|_| {
-        tracing::warn!(bucket = %candidate.bucket, revision = candidate.revision, "reset invalid lifecycle scan cursor");
+        tracing::warn!(
+            revision = candidate.revision,
+            "reset invalid lifecycle scan cursor"
+        );
         None
     });
     Ok(Some(ClaimedLifecycleScan {

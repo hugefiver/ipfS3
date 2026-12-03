@@ -1194,9 +1194,7 @@ async fn release_failed_mutation(
         .await
         {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "failed mutation cleanup deferred to lease expiry")
-            }
+            Ok(Err(_)) => tracing::warn!("failed mutation cleanup deferred to lease expiry"),
             Err(_) => tracing::warn!("failed mutation cleanup timed out; deferred to lease expiry"),
         }
     }

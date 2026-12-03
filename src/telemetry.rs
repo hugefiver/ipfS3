@@ -113,8 +113,12 @@ mod tests {
     use std::{
         io::{self, Write},
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
+    use ipfs_s3_gateway::{kubo::KuboClient, maintenance, store::Store};
+    use sea_orm::{ConnectionTrait as _, Database};
+    use tokio_util::sync::CancellationToken;
     use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
     use super::{is_application_target, is_safe_application_event};
@@ -152,8 +156,8 @@ mod tests {
         assert!(!is_application_target("reqwest::connect"));
     }
 
-    #[test]
-    fn hard_filter_rejects_sensitive_app_fields_and_dependency_targets() {
+    #[tokio::test]
+    async fn hard_filter_keeps_safe_worker_alerts_and_rejects_sensitive_events() {
         let output = Arc::new(Mutex::new(Vec::new()));
         let layer = tracing_subscriber::fmt::layer()
             .without_time()
@@ -163,28 +167,61 @@ mod tests {
                 is_safe_application_event,
             ));
         let subscriber = tracing_subscriber::registry().with(layer);
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(
-                target: "ipfs_s3_gateway::test",
-                error = "FREE_FORM_ERROR_SENTINEL",
-                "unsafe app event"
-            );
-            tracing::warn!(
-                target: "ipfs_s3_gateway::test",
-                failure_class = "database",
-                "safe app event"
-            );
-            tracing::warn!(
-                target: "s3s::service",
-                failure_class = "dependency",
-                "dependency event"
-            );
-        });
+        let _default = tracing::subscriber::set_default(subscriber);
+        tracing::warn!(
+            target: "ipfs_s3_gateway::test",
+            error = "FREE_FORM_ERROR_SENTINEL",
+            "unsafe app event"
+        );
+        tracing::warn!(
+            target: "s3s::service",
+            failure_class = "dependency",
+            "dependency event"
+        );
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        ipfs_s3_gateway::store::run_migrations(&db).await.unwrap();
+        let mut store = Store::new(db.clone());
+        let participant = store.join_repo().await.unwrap();
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_handshake BEFORE UPDATE OF parked ON repo_gateways \
+             BEGIN SELECT RAISE(FAIL, 'HANDSHAKE_DATABASE_ERROR_SENTINEL'); END",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("UPDATE repo_maintenance SET owner = 'test-window' WHERE id = 1")
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let worker = maintenance::start(
+            participant,
+            db,
+            KuboClient::new("http://127.0.0.1:1".to_owned()),
+            maintenance::MaintenanceConfig::default(),
+            stop.clone(),
+        );
+        let alert = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if String::from_utf8_lossy(&output.lock().unwrap())
+                    .contains("repository handshake failed")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.cancel();
+        worker.await.unwrap();
+        alert.expect("missing maintenance handshake alert");
 
         let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        assert!(logs.contains("safe app event"), "logs: {logs}");
-        assert!(logs.contains("failure_class=\"database\""), "logs: {logs}");
+        assert!(
+            !logs.contains("HANDSHAKE_DATABASE_ERROR_SENTINEL"),
+            "logs: {logs}"
+        );
         assert!(!logs.contains("FREE_FORM_ERROR_SENTINEL"), "logs: {logs}");
+        assert!(!logs.contains("unsafe app event"), "logs: {logs}");
         assert!(!logs.contains("dependency event"), "logs: {logs}");
     }
 }

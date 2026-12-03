@@ -100,7 +100,7 @@ pub(super) async fn run(
                 }
                 Ok((i, Rescan::Cleanup)) => lanes[i].wake(),
                 Ok((_, Rescan::None)) => {}
-                Err(error) => tracing::error!(%error, "pin request task stopped unexpectedly"),
+                Err(_) => tracing::error!("pin request task stopped unexpectedly"),
             }
         }
         let free = (width - tasks.len()).min(MAX_CANDIDATES);
@@ -151,8 +151,8 @@ pub(super) async fn run(
         .await
         {
             Ok(batch) => batch,
-            Err(error) => {
-                tracing::warn!(%error, "could not claim pin actions");
+            Err(_) => {
+                tracing::warn!("could not claim pin actions");
                 for (row, i) in offer.rows.into_iter().zip(offer.lanes).rev() {
                     lanes[i].page.push_front(row);
                     lanes[i].eligible_at = Instant::now() + idle;
@@ -209,8 +209,8 @@ pub(super) async fn run(
         }
     }
     while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "pin request task stopped unexpectedly");
+        if result.is_err() {
+            tracing::error!("pin request task stopped unexpectedly during shutdown");
         }
     }
 }
@@ -299,8 +299,8 @@ impl Lane {
                 }
                 self.page = rows.into();
             }
-            Err(error) => {
-                tracing::warn!(%error, provider=name, "could not read pin candidates");
+            Err(_) => {
+                tracing::warn!("could not read pin candidates");
                 self.eligible_at = Instant::now() + idle;
             }
         }

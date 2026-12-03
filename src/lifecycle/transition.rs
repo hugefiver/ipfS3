@@ -355,8 +355,12 @@ pub(super) async fn settle_failure(
                 return Err(AppError::StaleContentMutation);
             }
             txn.commit().await?;
-            tracing::warn!(bucket = %action.bucket, key = %action.object_key, exhausted, stale,
-                failure_class = "transition_cancelled");
+            tracing::warn!(
+                exhausted,
+                stale,
+                failure_class = "transition_cancelled",
+                "lifecycle transition cancelled"
+            );
             return Ok(());
         }
     }
@@ -383,7 +387,10 @@ pub(super) async fn settle_failure(
     )
     .await?;
     txn.commit().await?;
-    tracing::warn!(bucket = %action.bucket, key = %action.object_key, failure_class = "transition_dependency");
+    tracing::warn!(
+        failure_class = "transition_dependency",
+        "lifecycle transition scheduled for retry"
+    );
     Ok(())
 }
 

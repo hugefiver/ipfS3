@@ -58,7 +58,7 @@ pub fn start_worker(store: Store, kubo: KuboClient, parent: CancellationToken) -
                 _ = worker_cancel.cancelled() => break,
                 Some(joined) = roots.join_next(), if !roots.is_empty() => match joined {
                     Ok(false) if pending.len() == 0 => continue,
-                    Err(error) => tracing::warn!(%error, "ZIP root recovery task failed"),
+                    Err(_) => tracing::warn!("ZIP root recovery task failed"),
                     _ => {}
                 },
                 _ = interval.tick(), if roots.len() < MAX_IN_FLIGHT => {}
@@ -66,8 +66,8 @@ pub fn start_worker(store: Store, kubo: KuboClient, parent: CancellationToken) -
             if pending.len() == 0 {
                 match durable::due_page(store.db()).await {
                     Ok(ids) => pending = ids.into_iter(),
-                    Err(error) => {
-                        tracing::warn!(%error, "ZIP root recovery scan failed");
+                    Err(_) => {
+                        tracing::warn!("ZIP root recovery scan failed");
                         continue;
                     }
                 }
@@ -122,8 +122,8 @@ async fn recover_one(
     let Ok(claim) = zip::claim_root(db, &id, &worker, LEASE_SECONDS).await else {
         return false;
     };
-    if let Err(error) = recover_claimed(db, kubo, cancel, &claim).await {
-        tracing::warn!(%error, batch_id = %id, "ZIP root recovery claim interrupted; lease will expire");
+    if recover_claimed(db, kubo, cancel, &claim).await.is_err() {
+        tracing::warn!("ZIP root recovery claim interrupted; lease will expire");
     }
     true
 }
