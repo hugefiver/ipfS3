@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +22,7 @@ impl CallerLimits {
 }
 
 const CALLER_IDLE: Duration = Duration::from_secs(60);
+const MAX_ANONYMOUS_CALLERS: usize = 8_192;
 const MAX_SLICE: u64 = 64 * 1024;
 const UNITS_PER_TOKEN: u128 = 1_000_000_000;
 
@@ -36,14 +37,9 @@ pub(crate) struct DownloadBudget {
     slice_len: usize,
 }
 
-#[derive(Eq, Hash, PartialEq)]
-enum CallerKey {
-    User(String),
-    Peer(IpAddr),
-}
-
 struct CallerState {
-    callers: HashMap<CallerKey, Caller>,
+    authenticated: HashMap<String, Caller>,
+    anonymous: HashMap<IpAddr, Caller>,
     next_cleanup: Instant,
 }
 
@@ -68,7 +64,8 @@ impl RateLimiter {
         Some(Self {
             config,
             state: Mutex::new(CallerState {
-                callers: HashMap::new(),
+                authenticated: HashMap::new(),
+                anonymous: HashMap::new(),
                 next_cleanup: Instant::now() + CALLER_IDLE,
             }),
         })
@@ -88,10 +85,36 @@ impl RateLimiter {
         if !limits.applies_to(get_object) {
             return Ok(None);
         }
-        let key = match (user, peer) {
-            (Some(user), _) => CallerKey::User(user.into()),
-            (None, Some(peer)) => CallerKey::Peer(peer.to_canonical()),
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if now >= state.next_cleanup {
+            state.authenticated.retain(|_, caller| !caller.is_idle(now));
+            state.anonymous.retain(|_, caller| !caller.is_idle(now));
+            state.next_cleanup = now + CALLER_IDLE;
+        }
+        let new_caller = || Caller {
+            requests: limits.requests_per_second.map(|rate| {
+                let rate = u64::from(rate.get());
+                TokenBucket::new(rate, rate, now)
+            }),
+            download: None,
+            last_request: now,
+        };
+        let caller = match (user, peer) {
+            (Some(user), _) => state
+                .authenticated
+                .entry(user.into())
+                .or_insert_with(new_caller),
+            (None, Some(peer)) => {
+                let full = state.anonymous.len() >= MAX_ANONYMOUS_CALLERS;
+                match state.anonymous.entry(peer.to_canonical()) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(_) if full => return Err(slow_down()),
+                    Entry::Vacant(entry) => entry.insert(new_caller()),
+                }
+            }
             (None, None) => {
+                drop(state);
                 tracing::error!("anonymous S3 request is missing its peer IP for rate limiting");
                 return Err(S3Error::with_message(
                     S3ErrorCode::InternalError,
@@ -99,31 +122,12 @@ impl RateLimiter {
                 ));
             }
         };
-        let mut state = self.state.lock().unwrap();
-        let now = Instant::now();
-        if now >= state.next_cleanup {
-            state.callers.retain(|_, caller| !caller.is_idle(now));
-            state.next_cleanup = now + CALLER_IDLE;
-        }
-        let caller = state.callers.entry(key).or_insert_with(|| Caller {
-            requests: limits.requests_per_second.map(|rate| {
-                let rate = u64::from(rate.get());
-                TokenBucket::new(rate, rate, now)
-            }),
-            download: None,
-            last_request: now,
-        });
         caller.last_request = now;
         if let Some(requests) = &mut caller.requests
             && requests.try_take(1, now).is_err()
         {
             drop(state);
-            let mut error = S3Error::with_message(S3ErrorCode::SlowDown, "request rate exceeded");
-            error.set_status_code(StatusCode::SERVICE_UNAVAILABLE);
-            let mut headers = HeaderMap::new();
-            headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
-            error.set_headers(headers);
-            return Err(error);
+            return Err(slow_down());
         }
         if get_object && let Some(rate) = limits.proxy_download_bytes_per_second {
             return Ok(Some(
@@ -137,9 +141,18 @@ impl RateLimiter {
     }
 }
 
+fn slow_down() -> S3Error {
+    let mut error = S3Error::with_message(S3ErrorCode::SlowDown, "request rate exceeded");
+    error.set_status_code(StatusCode::SERVICE_UNAVAILABLE);
+    let mut headers = HeaderMap::new();
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    error.set_headers(headers);
+    error
+}
+
 impl Caller {
     fn is_idle(&self, now: Instant) -> bool {
-        now - self.last_request >= CALLER_IDLE
+        now.saturating_duration_since(self.last_request) >= CALLER_IDLE
             && self.download.as_ref().is_none_or(|download| {
                 Arc::strong_count(&download.bucket) == 1
                     && now.saturating_duration_since(download.bucket.lock().unwrap().updated_at)
@@ -208,7 +221,10 @@ impl TokenBucket {
 
     fn try_take(&mut self, count: u64, now: Instant) -> Result<(), u128> {
         // Fixed-point units retain fractional tokens; every bucket refills in at most one second.
-        let elapsed = (now - self.updated_at).as_nanos().min(UNITS_PER_TOKEN);
+        let elapsed = now
+            .saturating_duration_since(self.updated_at)
+            .as_nanos()
+            .min(UNITS_PER_TOKEN);
         self.available = self.capacity.min(self.available + elapsed * self.rate);
         self.updated_at = now;
         let cost = u128::from(count) * UNITS_PER_TOKEN;

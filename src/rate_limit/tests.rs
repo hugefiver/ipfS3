@@ -122,7 +122,9 @@ fn disabled_limits_and_missing_anonymous_peer() {
     assert!(limiter.admit(None, Some(PEER_A), false).unwrap().is_none());
     assert!(limiter.admit(Some("alice"), None, false).unwrap().is_none());
     assert!(limiter.admit(None, None, false).unwrap().is_none());
-    assert!(limiter.state.lock().unwrap().callers.is_empty());
+    let state = limiter.state.lock().unwrap();
+    assert!(state.authenticated.is_empty());
+    assert!(state.anonymous.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -290,29 +292,51 @@ async fn cancelled_waiter_does_not_reserve_bytes_and_live_waiters_recheck() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn lazy_cleanup_preserves_live_downloads_and_reclaims_expired_callers() {
+async fn anonymous_capacity_preserves_live_downloads_and_reclaims_expired_callers() {
     let limiter = limiter(0, 1);
-    drop(limiter.admit(Some("idle"), None, true).unwrap());
     let mut live = limiter
-        .admit(Some("live"), None, true)
+        .admit(None, Some(PEER_A), true)
         .unwrap()
         .unwrap()
         .wrap(body(b"ab"));
+    for address in 1..8_192u32 {
+        drop(
+            limiter
+                .admit(None, Some(Ipv4Addr::from(address).into()), true)
+                .unwrap(),
+        );
+    }
+    let error = limiter.admit(None, Some(PEER_B), true).err().unwrap();
+    assert_eq!(error.code().as_str(), "SlowDown");
+    assert_eq!(error.status_code(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(error.headers().unwrap()[RETRY_AFTER], "1");
+    assert!(limiter.admit(None, Some(PEER_A), true).is_ok());
+    assert!(limiter.admit(Some("signed"), None, true).is_ok());
 
     advance(CALLER_IDLE).await;
     let mut same = limiter
-        .admit(Some("live"), None, true)
+        .admit(None, Some(PEER_A), true)
         .unwrap()
         .unwrap()
         .wrap(body(b"c"));
-    assert_eq!(limiter.state.lock().unwrap().callers.len(), 1);
     assert_eq!(ready_chunk(&mut live).as_ref(), b"a");
     assert!(same.next().now_or_never().is_none());
+    let new = limiter.admit(None, Some(PEER_B), true).unwrap().unwrap();
+    assert_eq!(ready_chunk(&mut new.wrap(body(b"d"))).as_ref(), b"d");
     drop(live);
     drop(same);
 
     advance(CALLER_IDLE).await;
-    let new = limiter.admit(Some("new"), None, true).unwrap().unwrap();
-    assert_eq!(limiter.state.lock().unwrap().callers.len(), 1);
-    assert_eq!(ready_chunk(&mut new.wrap(body(b"d"))).as_ref(), b"d");
+    assert!(limiter.admit(Some("new"), None, true).is_ok());
+    {
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.authenticated.len(), 1);
+        assert_eq!(state.anonymous.len(), 1);
+        assert!(state.anonymous.contains_key(&PEER_B));
+    }
+
+    drop(new);
+    advance(CALLER_IDLE).await;
+    assert!(limiter.admit(Some("new"), None, true).is_ok());
+    assert!(limiter.state.lock().unwrap().anonymous.is_empty());
 }
