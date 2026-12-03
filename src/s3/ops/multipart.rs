@@ -1534,14 +1534,10 @@ pub async fn finalize_completed_multipart_zip_batch(
                 crate::store::pinning::publication::ReconciledPublicationOutcome::NotCommitted => {
                     Err(source.into())
                 }
-                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(
-                    reconcile_error,
-                ) => {
-                    let source = bounded_diagnostic(&source);
-                    let reconcile_error = bounded_diagnostic(&reconcile_error);
+                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(_) => {
                     Err(s3s::s3_error!(
                         InternalError,
-                        "commit outcome unknown ({source}); reconciliation failed ({reconcile_error})"
+                        "commit outcome unknown; reconciliation failed"
                     ))
                 }
             }
@@ -1614,30 +1610,14 @@ pub(crate) async fn finalize_completed_multipart_zip_with_store<
                 crate::store::pinning::publication::ReconciledPublicationOutcome::NotCommitted => {
                     Err(source.into())
                 }
-                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(
-                    reconcile_error,
-                ) => {
-                    let source = bounded_diagnostic(&source);
-                    let reconcile_error = bounded_diagnostic(&reconcile_error);
+                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(_) => {
                     Err(s3s::s3_error!(
                         InternalError,
-                        "commit outcome unknown ({source}); reconciliation failed ({reconcile_error})"
+                        "commit outcome unknown; reconciliation failed"
                     ))
                 }
             }
         }
-    }
-}
-
-fn bounded_diagnostic(error: &impl std::fmt::Display) -> String {
-    const MAX_CHARS: usize = 512;
-    let diagnostic = error.to_string();
-    let mut chars = diagnostic.chars();
-    let bounded = chars.by_ref().take(MAX_CHARS).collect::<String>();
-    if chars.next().is_some() {
-        format!("{bounded}…")
-    } else {
-        bounded
     }
 }
 
@@ -1725,14 +1705,10 @@ async fn finalize_completed_multipart_archive_with_store<
                 crate::store::pinning::publication::ReconciledPublicationOutcome::NotCommitted => {
                     Err(source.into())
                 }
-                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(
-                    reconcile_error,
-                ) => {
-                    let source = bounded_diagnostic(&source);
-                    let reconcile_error = bounded_diagnostic(&reconcile_error);
+                crate::store::pinning::publication::ReconciledPublicationOutcome::Unknown(_) => {
                     Err(s3s::s3_error!(
                         InternalError,
-                        "commit outcome unknown ({source}); reconciliation failed ({reconcile_error})"
+                        "commit outcome unknown; reconciliation failed"
                     ))
                 }
             }
@@ -3260,10 +3236,7 @@ mod tests {
                 FakeReconcileResult::NotCommitted => {
                     let error = result.unwrap_err();
                     assert_eq!(error.code().as_str(), "InternalError");
-                    assert_eq!(
-                        error.message(),
-                        Some("internal error: forced unknown commit outcome")
-                    );
+                    assert!(!error.to_string().contains("forced unknown commit outcome"));
                 }
                 FakeReconcileResult::Unknown => {
                     let error = result.unwrap_err();
@@ -4556,7 +4529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinning_finalizer_outcome_unknown_not_committed_returns_original_error() {
+    async fn pinning_finalizer_outcome_unknown_not_committed_redacts_internal_detail() {
         let kubo = MockServer::start().await;
         let archive = completed_archive("attempt-1");
         let store = FakeFinalizerStore::new(
@@ -4573,7 +4546,7 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.code().as_str(), "InternalError");
-        assert!(error.to_string().contains("forced unknown commit outcome"));
+        assert!(!error.to_string().contains("forced unknown commit outcome"));
         assert_eq!(store.commit_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.reconcile_calls.load(Ordering::SeqCst), 1);
         assert_no_pin_removes(&kubo, &["QmRoot", "QmPart"]).await;
@@ -4597,8 +4570,8 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.code().as_str(), "InternalError");
-        assert!(error.to_string().contains("forced unknown commit outcome"));
-        assert!(error.to_string().contains("forced query failure"));
+        assert!(!error.to_string().contains("forced unknown commit outcome"));
+        assert!(!error.to_string().contains("forced query failure"));
         assert!(error.to_string().contains("reconciliation failed"));
         assert!(error.to_string().len() < 1_200);
         assert_eq!(store.commit_calls.load(Ordering::SeqCst), 1);
@@ -4830,12 +4803,11 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let winner = crate::store::entities::object::Entity::find_by_id("attempt-b")
-            .one(state.store.db())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(winner.is_latest);
+        let winner =
+            crate::store::object::get_latest(state.store.db(), &archive_b.bucket, &archive_b.key)
+                .await
+                .unwrap();
+        assert_eq!(winner.id, "attempt-b");
         assert_eq!(winner.cid, "QmRoot");
         assert!(
             crate::store::multipart::get_upload(state.store.db(), "upload-1")

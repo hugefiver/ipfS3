@@ -365,7 +365,10 @@ impl From<AppError> for S3Error {
             AppError::KuboRpc { .. } | AppError::Tier(_) => {
                 s3_error!(InternalError, "internal storage backend error")
             }
-            _ => s3_error!(InternalError, "{}", e),
+            AppError::Internal(_) | AppError::Crypto(_) => {
+                s3_error!(InternalError, "internal error")
+            }
+            AppError::ManagementBudget => s3_error!(InternalError, "{}", e),
         }
     }
 }
@@ -426,6 +429,15 @@ mod tests {
 
         assert_eq!(err.code().as_str(), "InternalError");
         assert_eq!(err.message(), Some(INTERNAL_STORAGE_BACKEND_ERROR));
+
+        for internal in [
+            AppError::Crypto("private crypto detail".into()),
+            AppError::Internal("private worker detail".into()),
+        ] {
+            let error: S3Error = internal.into();
+            assert_eq!(error.code().as_str(), "InternalError");
+            assert!(!error.message().unwrap_or_default().contains("private"));
+        }
     }
 
     #[test]
