@@ -16,6 +16,7 @@ use crate::{
     error::AppError,
     iam::Action,
     pinning::tags::ObjectTag,
+    s3::ops::multipart,
     state::AppState,
     store::{
         self,
@@ -27,10 +28,7 @@ use crate::{
         },
         zip::{self, execution},
     },
-    zip::{
-        batch::{FinalZipManifest, ManifestFailure, ManifestFile},
-        options::ZipTargets,
-    },
+    zip::batch::{FinalZipManifest, ManifestFailure, ManifestFile},
 };
 
 const LEASE_SECONDS: i64 = 60;
@@ -135,6 +133,7 @@ async fn retained_manifest(
     state: &AppState,
     intake: &Record,
     claim: &execution::Claim,
+    publish_source: bool,
 ) -> S3Result<(FinalZipManifest, Option<StandardMutationGuard>)> {
     let execution = execution::read(state.store.db(), &claim.batch_id)
         .await
@@ -158,8 +157,7 @@ async fn retained_manifest(
     {
         return Err(conflict());
     }
-    let options = intake.options().map_err(|_| conflict())?;
-    let source_guard = if options.publish_source {
+    let source_guard = if publish_source {
         let generation = retained
             .batch
             .input_identity
@@ -295,15 +293,9 @@ pub(super) async fn complete(
     let historical =
         crate::zip::options::decode_historical_zip_options(&intake.captured_options, None)
             .map_err(|_| conflict())?;
-    let options = intake.options().map_err(|_| conflict())?;
-    if (!options.publish_source && !options.publish_extracted)
-        || options.result_version != 2
-        || options.token != intake.token
-        || (matches!(options.targets, ZipTargets::Source | ZipTargets::Both)
-            && !options.publish_source)
-        || (matches!(options.targets, ZipTargets::Extracted | ZipTargets::Both)
-            && !options.publish_extracted)
-    {
+    let options = &historical.options;
+    let intent = intake.zip_intent().map_err(|_| conflict())?;
+    if options.token != intake.token {
         return Err(conflict());
     }
     super::replay_controls::verify(
@@ -341,10 +333,11 @@ pub(super) async fn complete(
     let scope = access::scope(state, &req, Some(&intake.bucket))
         .await?
         .without_public_grants();
-    if req.headers.contains_key("x-amz-tagging") || !scope.is_unrestricted() {
+    let has_tagging = req.headers.contains_key("x-amz-tagging");
+    let parsed_contract = if has_tagging || !scope.is_unrestricted() {
         let contract: serde_json::Value =
             serde_json::from_str(&admitted.request_contract).map_err(|_| conflict())?;
-        if req.headers.contains_key("x-amz-tagging") {
+        if has_tagging {
             let mut tags = super::parse_publication_tags(&req.headers)?;
             tags.sort_by(|left, right| left.key.cmp(&right.key));
             if contract.get("tags") != Some(&serde_json::json!(tags)) {
@@ -360,27 +353,19 @@ pub(super) async fn complete(
                 Action::CompleteMultipartUpload,
                 &intake.archive_key,
                 Some(&intake.target_prefix),
-                Some(&options),
+                Some(options),
                 Some(&tags),
             )?;
         }
-    }
+        Some(contract)
+    } else {
+        None
+    };
     if super::has_sse_header(&req.headers) {
         return Err(s3s::s3_error!(
             InvalidArgument,
             "ZIP multipart cannot use server-side encryption"
         ));
-    }
-    let intent = intake.zip_intent().map_err(|_| conflict())?;
-    if let Some(intent) = &intent
-        && (intent.bucket() != intake.bucket
-            || intent.source_key() != intake.archive_key
-            || intent.target_prefix() != intake.target_prefix
-            || intent.origin().principal_id != principal
-            || intent.origin().request_id != *id
-            || intent.v2_options().as_ref() != Some(&options))
-    {
-        return Err(conflict());
     }
     let parts = req
         .input
@@ -440,12 +425,24 @@ pub(super) async fn complete(
         super::v2::preflight_current(state, &intent, &claim, None).await?;
     }
     let (manifest, source_guard) = if snapshot.state == "admitted" {
-        retained_manifest(state, &intake, &claim).await?
+        retained_manifest(state, &intake, &claim, options.publish_source).await?
     } else {
-        // The assembler validates upload identity, exact stored part ETags and
-        // checksums, size and complete CAT EOF before returning a SHA/CID.
         let archive = tokio::select! {
-            result = crate::s3::ops::multipart::assemble_zip_v2_archive(state, &req, &intake) => result?,
+            result = async {
+                let execution = multipart::zip_v2_assembly_execution(state, &req, &intake).await?;
+                if execution.request_contract != admitted.request_contract {
+                    return Err(conflict());
+                }
+                let contract = match parsed_contract {
+                    Some(contract) => contract,
+                    None => serde_json::from_str(&execution.request_contract).map_err(|_| {
+                        s3s::s3_error!(InternalError, "invalid captured ZIP multipart contract")
+                    })?,
+                };
+                multipart::assemble_captured_zip_v2_archive(
+                    state, &req, &intake, &execution, &historical, &intent, &contract,
+                ).await
+            } => result?,
             _ = lease.cancelled.cancelled() => return Err(conflict()),
         };
         execution::bind_clean_input(

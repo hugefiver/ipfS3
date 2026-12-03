@@ -963,6 +963,43 @@ pub async fn assemble_zip_v2_archive(
     req: &S3Request<CompleteMultipartUploadInput>,
     intake: &crate::store::multipart::v2_zip::Record,
 ) -> S3Result<ZipV2AssembledArchive> {
+    let execution = zip_v2_assembly_execution(state, req, intake).await?;
+    if execution.request_fingerprint
+        != hex::encode(Sha256::digest(execution.request_contract.as_bytes()))
+    {
+        return Err(s3s::s3_error!(
+            OperationAborted,
+            "ZIP multipart capture or execution mismatch"
+        ));
+    }
+    let historical =
+        crate::zip::options::decode_historical_zip_options(&intake.captured_options, None)
+            .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart options"))?;
+    let intent = intake.zip_intent()?.ok_or_else(|| {
+        s3s::s3_error!(
+            OperationAborted,
+            "ZIP capture needs_attention: missing original multipart intent"
+        )
+    })?;
+    let contract = serde_json::from_str(&execution.request_contract)
+        .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart contract"))?;
+    assemble_captured_zip_v2_archive(
+        state,
+        req,
+        intake,
+        &execution,
+        &historical,
+        &intent,
+        &contract,
+    )
+    .await
+}
+
+pub(in crate::s3) async fn zip_v2_assembly_execution(
+    state: &Arc<AppState>,
+    req: &S3Request<CompleteMultipartUploadInput>,
+    intake: &crate::store::multipart::v2_zip::Record,
+) -> S3Result<crate::store::zip::execution::Snapshot> {
     crate::s3::http::reject_write_conditions(
         &req.headers,
         req.input.if_match.is_some() || req.input.if_none_match.is_some(),
@@ -1004,20 +1041,6 @@ pub async fn assemble_zip_v2_archive(
     let execution = crate::store::zip::execution::read(db, &intake.execution_id)
         .await?
         .ok_or_else(|| s3s::s3_error!(OperationAborted, "ZIP multipart execution missing"))?;
-    let historical =
-        crate::zip::options::decode_historical_zip_options(&intake.captured_options, None)
-            .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart options"))?;
-    let options = intake.options()?;
-    let intent = intake.zip_intent()?.ok_or_else(|| {
-        s3s::s3_error!(
-            OperationAborted,
-            "ZIP capture needs_attention: missing original multipart intent"
-        )
-    })?;
-    let captured_config: serde_json::Value = serde_json::from_str(&intake.captured_config)
-        .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart config"))?;
-    let contract: serde_json::Value = serde_json::from_str(&execution.request_contract)
-        .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart contract"))?;
     if execution.id != *id
         || execution.source != "mpu"
         || execution.owner != principal
@@ -1028,24 +1051,35 @@ pub async fn assemble_zip_v2_archive(
         || execution.terminal_result.is_some()
         || execution.request_fingerprint != intake.request_fingerprint
         || execution.captured_options != intake.captured_options
-        || execution.request_fingerprint
-            != hex::encode(Sha256::digest(execution.request_contract.as_bytes()))
-        || options.token != intake.token
-        || (!options.publish_source && !options.publish_extracted)
-        || (matches!(
-            options.targets,
-            crate::zip::options::ZipTargets::Source | crate::zip::options::ZipTargets::Both
-        ) && !options.publish_source)
-        || (matches!(
-            options.targets,
-            crate::zip::options::ZipTargets::Extracted | crate::zip::options::ZipTargets::Both
-        ) && !options.publish_extracted)
+    {
+        return Err(s3s::s3_error!(
+            OperationAborted,
+            "ZIP multipart capture or execution mismatch"
+        ));
+    }
+    Ok(execution)
+}
+
+pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
+    state: &Arc<AppState>,
+    req: &S3Request<CompleteMultipartUploadInput>,
+    intake: &crate::store::multipart::v2_zip::Record,
+    execution: &crate::store::zip::execution::Snapshot,
+    historical: &crate::zip::options::HistoricalZipOptions,
+    intent: &crate::pinning::zip_policy::CapturedZipIntent,
+    contract: &serde_json::Value,
+) -> S3Result<ZipV2AssembledArchive> {
+    let db = state.store.db();
+    let id = &req.input.upload_id;
+    let options = &historical.options;
+    let captured_config: serde_json::Value = serde_json::from_str(&intake.captured_config)
+        .map_err(|_| s3s::s3_error!(InternalError, "invalid captured ZIP multipart config"))?;
+    if options.token != intake.token
         || captured_config["root_default"]
             .as_bool()
             .is_none_or(|default| options.root_enabled != options.root_override.unwrap_or(default))
-        || options.result_version != 2
         || contract["version"] != 2
-        || contract["owner"] != principal
+        || contract["owner"] != intake.owner
         || contract["bucket"] != req.input.bucket
         || contract["key"] != req.input.key
         || contract["target_prefix"] != intake.target_prefix
@@ -1087,7 +1121,7 @@ pub async fn assemble_zip_v2_archive(
             .map(crate::store::pinning::publication::decode_zip_capture_json)
             .transpose()?
             .as_ref()
-            != Some(&intent)
+            != Some(intent)
         || contract["content_type"] != serde_json::json!(upload.content_type)
         || contract["metadata"] != serde_json::json!(upload.metadata)
         || contract["tags"] != captured_tags
