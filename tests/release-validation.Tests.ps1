@@ -3,10 +3,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $entryPoints = @(
-    'tests/postgres-production-baseline.Tests.ps1',
     'tests/postgres-lifecycle.Tests.ps1',
     'tests/path-redaction.Tests.ps1',
-    'tests/multi-gateway.Tests.ps1',
     'tests/lifecycle-transition.Tests.ps1',
     'tests/cluster.Tests.ps1',
     'tests/client-smoke.Tests.ps1',

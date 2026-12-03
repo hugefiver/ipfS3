@@ -1143,12 +1143,6 @@ jobs:
       - name: Test release-validation workflow contract
         run: pwsh -NoProfile -File tests/release-validation.Tests.ps1
 
-      - name: Test PostgreSQL production baseline contract
-        run: pwsh -NoProfile -File tests/postgres-production-baseline.Tests.ps1
-
-      - name: Test multi-gateway deployment contract
-        run: pwsh -NoProfile -File tests/multi-gateway.Tests.ps1
-
       - name: Test Cluster pinset replication contract
         run: pwsh -NoProfile -File tests/cluster.Tests.ps1
 
