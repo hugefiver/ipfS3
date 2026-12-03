@@ -20,10 +20,6 @@ param([string]$OutputParent = (Join-Path ([IO.Path]::GetTempPath()) 'opencode'))
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 Set-StrictMode -Version Latest
-$parseTokens = $null
-$parseErrors = $null
-[void][Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$parseTokens, [ref]$parseErrors)
-if ($parseErrors.Count -ne 0) { throw 'Runner Parser check failed; no resources were created.' }
 if (-not (Test-Path -LiteralPath $OutputParent -PathType Container)) { throw 'Output parent must already exist.' }
 $OutputParent = (Resolve-Path -LiteralPath $OutputParent).Path
 $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
