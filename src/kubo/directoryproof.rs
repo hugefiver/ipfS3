@@ -121,33 +121,9 @@ impl LocalDirectoryVerificationReceipt {
     pub fn budgets(&self) -> DirectoryProofBudgets {
         self.budgets
     }
-    pub(crate) fn valid_shape(&self) -> bool {
-        self.budgets.valid()
-            && !self.node_identity.is_empty()
-            && cid::Cid::try_from(self.cid.as_str()).is_ok()
-            && self.stored_block_bytes > 0
-            && self.stored_block_bytes <= self.budgets.max_payload_bytes
-            && self.serialized_car_bytes > self.stored_block_bytes
-            && self.serialized_car_bytes <= self.budgets.max_car_bytes
-            && self.block_count > 0
-            && self.block_count <= self.budgets.max_blocks
-    }
 }
 
 impl KuboClient {
-    /// Current source fence for replaying a new directory RID; no CAR re-read or
-    /// TTL extension. Unlike legacy reads, redirects cannot substitute a peer.
-    pub(crate) async fn directory_proof_node_identity(
-        &self,
-        cancel: &CancellationToken,
-    ) -> AppResult<String> {
-        let control = proof_http(self.stream_idle_timeout(), false)?;
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(super::canceled_rpc_error()),
-            result = offline_node_identity(&control, self.base_url()) => result,
-        }
-    }
     /// Export the exact requested root with offline=true, never materializing
     /// files or importing blocks. Pin/locality and node checks bracket the body;
     /// root type comes from the hashed UnixFS block, not Kubo's stat fields.
