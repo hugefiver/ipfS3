@@ -2,10 +2,11 @@
 mod factory;
 pub use factory::build_cluster_provider;
 
-use super::provider::{ClusterFailureCode, ClusterProvider, ClusterWriteFailure};
+use super::provider::{ClusterFailureCode, ClusterProvider, WriteError};
 use crate::pinning::provider::{
     PinningProvider, ProviderError, ProviderErrorClass, RemotePin, RemotePinStatus, SubmitPin,
 };
+use tokio_util::sync::CancellationToken;
 
 struct ClusterAdapter {
     name: String,
@@ -19,7 +20,11 @@ impl PinningProvider for ClusterAdapter {
     }
 
     async fn submit(&self, request: SubmitPin) -> Result<RemotePin, ProviderError> {
-        let receipt = self.leaf.submit(request).await.map_err(write_error)?;
+        let receipt = self
+            .leaf
+            .submit_with_details(request, &CancellationToken::new())
+            .await
+            .map_err(write_error)?;
         Ok(RemotePin {
             request_id: receipt.request_id,
             cid: receipt.resource.cid,
@@ -30,11 +35,18 @@ impl PinningProvider for ClusterAdapter {
     }
 
     async fn unpin(&self, request_id: &str) -> Result<(), ProviderError> {
-        self.leaf.unpin(request_id).await.map_err(write_error)
+        self.leaf
+            .unpin_with_details(request_id)
+            .await
+            .map_err(write_error)
     }
 }
 
-fn write_error(error: ClusterWriteFailure) -> ProviderError {
+fn write_error(error: impl Into<WriteError>) -> ProviderError {
+    let WriteError {
+        failure: error,
+        retry_after,
+    } = error.into();
     let class = match error.http_status {
         Some(401) => ProviderErrorClass::Authentication,
         Some(403) => ProviderErrorClass::UnknownForbidden,
@@ -57,6 +69,6 @@ fn write_error(error: ClusterWriteFailure) -> ProviderError {
             || error.to_string(),
             |status| format!("provider returned HTTP status {status}"),
         ),
-        retry_after: None,
+        retry_after,
     }
 }

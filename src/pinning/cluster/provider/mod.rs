@@ -22,6 +22,21 @@ use ClusterFailureCode as Code;
 use ClusterWriteFailure as Failure;
 use cid::Cid;
 use http::Http;
+use std::time::Duration;
+
+pub(crate) struct WriteError {
+    pub failure: Failure,
+    pub retry_after: Option<Duration>,
+}
+
+impl From<Failure> for WriteError {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            retry_after: None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct ClusterWriteReceipt {

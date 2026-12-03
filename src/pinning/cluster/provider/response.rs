@@ -1,5 +1,6 @@
 use super::{
     ClusterFailureCode as Code, ClusterProtocol, ClusterProvider, ClusterWriteFailure as Failure,
+    WriteError,
     http::{self, Body},
     stream::Progress,
 };
@@ -22,7 +23,7 @@ impl ClusterProvider {
         &self,
         response: reqwest::Response,
         progress: &Progress,
-    ) -> Result<Cid, Failure> {
+    ) -> Result<Cid, WriteError> {
         http::check(&response)?;
         let content_type = response
             .headers()
@@ -35,17 +36,18 @@ impl ClusterProvider {
                     .get("x-chunked-output")
                     .is_none_or(|v| v != "1"))
         {
-            return Err(Failure::new(Code::Protocol));
+            return Err(Failure::new(Code::Protocol).into());
         }
         let body = self.read_ack(response, progress).await?;
         super::add_response::parse(self.options.protocol, &body, self.options.stream_channels)
+            .map_err(WriteError::from)
     }
 
     pub(super) async fn parse_pin(
         &self,
         response: reqwest::Response,
         progress: &Progress,
-    ) -> Result<Cid, Failure> {
+    ) -> Result<Cid, WriteError> {
         http::check(&response)?;
         let body = self.read_ack(response, progress).await?;
         let cid = match self.options.protocol {
@@ -56,7 +58,7 @@ impl ClusterProvider {
             ClusterProtocol::Rest => serde_json::from_slice::<Pin>(&body).map(|v| v.cid),
         }
         .map_err(|_| Failure::new(Code::Protocol))?;
-        cid.parse().map_err(|_| Failure::new(Code::Protocol))
+        cid.parse().map_err(|_| Failure::new(Code::Protocol).into())
     }
 
     pub(super) async fn read_ack(

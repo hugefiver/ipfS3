@@ -1,6 +1,6 @@
 use super::{
-    ClusterFailureCode as Code, ClusterTransferLimits, ClusterWriteFailure as Failure, car::Car,
-    http::Body,
+    ClusterFailureCode as Code, ClusterTransferLimits, ClusterWriteFailure as Failure, WriteError,
+    car::Car, http::Body,
 };
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
@@ -28,19 +28,19 @@ impl Progress {
         &self,
         idle: Duration,
         cancel: &CancellationToken,
-        future: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, Failure> {
+        future: impl Future<Output = Result<T, WriteError>>,
+    ) -> Result<T, WriteError> {
         let mut updates = self.0.subscribe();
         tokio::pin!(future);
         loop {
             let deadline = *updates.borrow_and_update() + idle;
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(Failure::new(Code::Cancelled)),
+                _ = cancel.cancelled() => return Err(Failure::new(Code::Cancelled).into()),
                 result = &mut future => return result,
                 _ = updates.changed() => {},
                 _ = tokio::time::sleep_until(deadline) => {
-                    if Instant::now() >= *updates.borrow() + idle { return Err(Failure::new(Code::IdleTimeout)); }
+                    if Instant::now() >= *updates.borrow() + idle { return Err(Failure::new(Code::IdleTimeout).into()); }
                 }
             }
         }

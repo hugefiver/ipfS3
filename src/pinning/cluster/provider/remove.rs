@@ -1,6 +1,6 @@
 use super::{
     ClusterFailureCode as Code, ClusterProtocol, ClusterProvider, ClusterWriteFailure as Failure,
-    canonical_cid, stream::Progress,
+    WriteError, canonical_cid, stream::Progress,
 };
 use cid::Cid;
 use reqwest::Method;
@@ -8,6 +8,12 @@ use tokio_util::sync::CancellationToken;
 
 impl ClusterProvider {
     pub async fn unpin(&self, request_id: &str) -> Result<(), Failure> {
+        self.unpin_with_details(request_id)
+            .await
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) async fn unpin_with_details(&self, request_id: &str) -> Result<(), WriteError> {
         let handle: Cid = request_id
             .parse()
             .map_err(|_| Failure::new(Code::InvalidCid))?;
@@ -34,13 +40,13 @@ impl ClusterProvider {
                         && matches!(response.status().as_u16(), 202 | 204)
                     {
                         if !self.read_ack(response, &progress).await?.is_empty() {
-                            return Err(Failure::new(Code::Protocol));
+                            return Err(Failure::new(Code::Protocol).into());
                         }
                         return Ok(());
                     }
                     let reported = self.parse_pin(response, &progress).await?;
                     if canonical_cid(&reported) != canonical_cid(&handle) {
-                        return Err(Failure::new(Code::CidMismatch));
+                        return Err(Failure::new(Code::CidMismatch).into());
                     }
                     Ok(())
                 },

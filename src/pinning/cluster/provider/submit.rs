@@ -1,6 +1,7 @@
 use super::{
     ClusterFailureCode as Code, ClusterProtocol, ClusterProvider, ClusterResourceKey,
-    ClusterStrategy, ClusterWriteFailure as Failure, ClusterWriteReceipt, canonical_cid,
+    ClusterStrategy, ClusterWriteFailure as Failure, ClusterWriteReceipt, WriteError,
+    canonical_cid,
     car::Car,
     http::Body,
     stream::{Progress, Transfer},
@@ -30,6 +31,16 @@ impl ClusterProvider {
         request: SubmitPin,
         cancel: &CancellationToken,
     ) -> Result<ClusterWriteReceipt, Failure> {
+        self.submit_with_details(request, cancel)
+            .await
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) async fn submit_with_details(
+        &self,
+        request: SubmitPin,
+        cancel: &CancellationToken,
+    ) -> Result<ClusterWriteReceipt, WriteError> {
         let requested: Cid = request
             .cid
             .parse()
@@ -37,7 +48,7 @@ impl ClusterProvider {
         let canonical = canonical_cid(&requested);
         let cid = canonical.to_string();
         if cancel.is_cancelled() {
-            return Err(Failure::new(Code::Cancelled));
+            return Err(Failure::new(Code::Cancelled).into());
         }
         let progress = Progress::new();
         let mut transfer = None;
@@ -89,14 +100,14 @@ impl ClusterProvider {
         if let Some(transfer) = &transfer
             && let Some(error) = transfer.failure()
         {
-            return Err(error);
+            return Err(error.into());
         }
         let reported = result?;
         if let Some(transfer) = &transfer {
             transfer.complete()?;
         }
         if canonical_cid(&reported) != canonical {
-            return Err(Failure::new(Code::CidMismatch));
+            return Err(Failure::new(Code::CidMismatch).into());
         }
         Ok(ClusterWriteReceipt {
             resource: ClusterResourceKey {
@@ -111,7 +122,7 @@ impl ClusterProvider {
         &self,
         cid: &str,
         requested: &Cid,
-    ) -> Result<(reqwest::Request, Transfer), Failure> {
+    ) -> Result<(reqwest::Request, Transfer), WriteError> {
         let source = self
             .source
             .as_ref()
@@ -125,6 +136,7 @@ impl ClusterProvider {
                 Body::new(stat, self.options.transfer_limits.max_response_bytes as u64)?
                     .collect()
                     .await
+                    .map_err(WriteError::from)
             })
             .await
             .map_err(|_| Failure::new(Code::ControlTimeout))??;
@@ -135,13 +147,13 @@ impl ClusterProvider {
                 .parse()
                 .map_err(|_| Failure::new(Code::Protocol))?;
             if canonical_cid(&stat_cid) != canonical_cid(requested) {
-                return Err(Failure::new(Code::CidMismatch));
+                return Err(Failure::new(Code::CidMismatch).into());
             }
             if matches!(stat.kind.as_str(), "directory" | "hamt-sharded-directory") {
-                return Err(Failure::new(Code::DirectoryRequiresCar));
+                return Err(Failure::new(Code::DirectoryRequiresCar).into());
             }
             if !matches!(stat.kind.as_str(), "file" | "raw") {
-                return Err(Failure::new(Code::Protocol));
+                return Err(Failure::new(Code::Protocol).into());
             }
         }
         let response = if car {
@@ -187,7 +199,7 @@ impl ClusterProvider {
         ];
         if !car {
             if !matches!(requested.codec(), 0x55 | 0x70) || requested.hash().code() != 0x12 {
-                return Err(Failure::new(Code::InvalidConfiguration));
+                return Err(Failure::new(Code::InvalidConfiguration).into());
             }
             query.extend([
                 (

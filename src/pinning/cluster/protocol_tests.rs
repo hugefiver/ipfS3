@@ -170,6 +170,71 @@ async fn lost_malformed_and_wrong_root_submit_responses_do_not_retry_or_cleanup(
 }
 
 #[tokio::test]
+async fn registered_cluster_writes_pass_rate_limit_delay_to_worker_boundary() {
+    use crate::{
+        config::Config,
+        pinning::{
+            cluster::build_cluster_provider, config::ValidatedPinningConfig,
+            provider::ProviderErrorClass,
+        },
+    };
+
+    let server = MockServer::start().await;
+    let raw: Config = toml::from_str(&format!(
+        r#"
+        [[pinning.providers]]
+        name = "backup"
+        kind = "cluster"
+        strategy = "cid"
+        priority = 1
+        max_bytes = 1
+        max_pins = 1
+        [pinning.providers.cluster]
+        protocol = "rest"
+        rest_endpoint = "{}"
+        allow_private_network = true
+        [pinning_identity]
+        primary_storage_domain = "kubo:primary"
+        [[pinning_identity.providers]]
+        config_name = "backup"
+        provider_id = "cluster-backup"
+        display_name = "Cluster backup"
+        backend = "cluster"
+        scope = "pinset"
+        storage_domain = "remote"
+        credential_revision = 1
+        endpoint_revision = 1
+        api_profile = "cluster-rest"
+        strategy = "cid"
+        "#,
+        server.uri()
+    ))
+    .unwrap();
+    let config = ValidatedPinningConfig::from_config(&raw, |_| None).unwrap();
+    let provider = build_cluster_provider(&config.providers[0], None).unwrap();
+
+    for (verb, cid, header, seconds) in [
+        ("POST", RAW_EMPTY, "17", Some(17)),
+        ("DELETE", RAW_EMPTY, "21", Some(21)),
+        ("DELETE", CID_V0, "invalid", None),
+    ] {
+        Mock::given(method(verb))
+            .and(path(format!("/pins/{cid}")))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", header))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = if verb == "POST" {
+            provider.submit(request(cid)).await.unwrap_err()
+        } else {
+            provider.unpin(cid).await.unwrap_err()
+        };
+        assert_eq!(error.class, ProviderErrorClass::RateLimited);
+        assert_eq!(error.retry_after, seconds.map(Duration::from_secs));
+    }
+}
+
+#[tokio::test]
 async fn proxy_removal_requires_one_matching_cid_and_rejects_invalid_handles_locally() {
     for (body, expected) in [
         (json!({"Pins": [CID_V0]}), ClusterFailureCode::CidMismatch),

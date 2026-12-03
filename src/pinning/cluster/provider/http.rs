@@ -1,13 +1,16 @@
 use super::super::{ClusterAuth, ClusterNetworkPolicy, network};
-use super::{ClusterFailureCode as Code, ClusterTransferLimits, ClusterWriteFailure as Failure};
+use super::{
+    ClusterFailureCode as Code, ClusterTransferLimits, ClusterWriteFailure as Failure, WriteError,
+};
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
-use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderValue};
+use reqwest::{Client, Method, RequestBuilder, Response, Url, header};
+use std::time::Duration;
 
 pub(super) struct Http {
     client: Client,
     base: Url,
-    authorization: Option<HeaderValue>,
+    authorization: Option<header::HeaderValue>,
     limits: ClusterTransferLimits,
 }
 impl Http {
@@ -48,7 +51,11 @@ impl Http {
         };
         self.request(Method::POST, &format!("{prefix}/{command}"), query)
     }
-    pub async fn source(&self, command: &str, query: &[(&str, &str)]) -> Result<Response, Failure> {
+    pub async fn source(
+        &self,
+        command: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Response, WriteError> {
         let response =
             tokio::time::timeout(self.limits.idle_timeout, self.rpc(command, query).send())
                 .await
@@ -65,19 +72,32 @@ impl Http {
     }
 }
 
-pub(super) fn check(response: &Response) -> Result<(), Failure> {
+pub(super) fn check(response: &Response) -> Result<(), WriteError> {
     let status = response.status().as_u16();
-    if status != 200 {
-        return Err(Failure {
+    if status == 200 {
+        return Ok(());
+    }
+    let retry_after = if status == 429 {
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_secs)
+    } else {
+        None
+    };
+    Err(WriteError {
+        failure: Failure {
             code: if (300..400).contains(&status) {
                 Code::RedirectRejected
             } else {
                 Code::HttpStatus
             },
             http_status: Some(status),
-        });
-    }
-    Ok(())
+        },
+        retry_after,
+    })
 }
 
 pub(super) struct Body {
