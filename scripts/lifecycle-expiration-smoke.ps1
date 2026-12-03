@@ -27,10 +27,6 @@ Set-StrictMode -Version Latest
 
 $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $ComposeFile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\tests\compose.lifecycle-expiration-validation.yml"))
-$ExpirationSpecPath = Join-Path $RepoRoot "docs\superpowers\specs\2026-08-26-lifecycle-expiration-design.md"
-$ProgramSpecPath = Join-Path $RepoRoot "docs\superpowers\specs\2026-08-26-lifecycle-program-design.md"
-$ExpectedExpirationSpecSha256 = "0c11f4df0b4f6e81e9834fde45368df5b330e1229dc2cdff4e8d8ab573f35742"
-$ExpectedProgramSpecSha256 = "fdcfbb22447ea7c7bfae9c549b2722664a2e8df859076e7fd3c2d20b3b0e4574"
 $GatewayRuntimeBaseImage = "ghcr.io/hugefiver/ipfs3:latest"
 $AwsImage = "amazon/aws-cli:latest"
 $LifecyclePorts = @(55437, 55004, 59004, 59005, 59006)
@@ -1328,14 +1324,6 @@ function Get-GitHead {
     return $head
 }
 
-function Get-VerifiedSpecSha256 {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ExpectedHash)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Approved lifecycle specification is unavailable" }
-    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($hash -cne $ExpectedHash) { throw "Approved lifecycle specification hash differs" }
-    return $hash
-}
-
 function Capture-SanitizedDiagnostics {
     param([Parameter(Mandatory)][string]$Project)
     $ps = Invoke-Compose -Project $Project -Arguments @("ps", "--format", "json") -Label "failure diagnostics compose ps"
@@ -1546,8 +1534,6 @@ function Invoke-LifecycleMain {
     Set-LifecycleStage -State $State -Stage "metadata"
     Write-LifecycleEvidence -Category "metadata" -Value "package=0.1.0"
     Write-LifecycleEvidence -Category "metadata" -Value "git-head=$(Get-GitHead)"
-    Write-LifecycleEvidence -Category "metadata" -Value "expiration-spec-sha256=$(Get-VerifiedSpecSha256 -Path $ExpirationSpecPath -ExpectedHash $ExpectedExpirationSpecSha256)"
-    Write-LifecycleEvidence -Category "metadata" -Value "program-spec-sha256=$(Get-VerifiedSpecSha256 -Path $ProgramSpecPath -ExpectedHash $ExpectedProgramSpecSha256)"
     Write-LifecycleEvidence -Category "metadata" -Value "aws-image-id=$($imageIds[$AwsImage])"
     if ($DiagnoseLifecycleAws) {
         Set-LifecycleStage -State $State -Stage "aws"

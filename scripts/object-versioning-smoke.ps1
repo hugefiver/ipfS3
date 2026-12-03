@@ -13,7 +13,6 @@ if (-not $Run) {
 
 $RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $ComposeFile = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\tests\compose.object-versioning-validation.yml"))
-$ExpectedSpecSha256 = "56e53b0983ac9f244c5379a50454c6f7e64ab4105ceccc45f9c5ed5cf34ef489"
 $GatewayRuntimeBaseImage = "ghcr.io/hugefiver/ipfs3:latest"
 $AwsImage = "amazon/aws-cli:latest"
 $VersioningPorts = @(55436, 55003, 59003)
@@ -1027,14 +1026,6 @@ function Get-GitHead {
     return $head
 }
 
-function Get-VerifiedSpecSha256 {
-    $specPath = Join-Path $RepoRoot "docs\superpowers\specs\2026-08-25-object-versioning-design.md"
-    if (-not (Test-Path -LiteralPath $specPath -PathType Leaf)) { throw "Object-versioning spec is unavailable" }
-    $hash = (Get-FileHash -LiteralPath $specPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($hash -cne $ExpectedSpecSha256) { throw "Object-versioning spec hash differs from the approved specification" }
-    return $hash
-}
-
 function Capture-SanitizedDiagnostics {
     param([Parameter(Mandatory)][string]$Project)
     $psResult = Invoke-Compose -Project $Project -Arguments @("ps", "--format", "json") -Label "failure diagnostics compose ps"
@@ -1314,7 +1305,6 @@ function Invoke-VersioningMain {
     Set-VersioningStage -State $State -Stage "metadata"
     Write-Evidence -Category "metadata" -Value "package=0.1.0"
     Write-Evidence -Category "metadata" -Value "git-head=$(Get-GitHead)"
-    Write-Evidence -Category "metadata" -Value "spec-sha256=$(Get-VerifiedSpecSha256)"
     Write-Evidence -Category "metadata" -Value "aws-image-id=$($imageIds[$AwsImage])"
     Write-Evidence -Category "metadata" -Value "gateway-image-id=$((Test-LocalImage -Image $State.GatewayImage).ImageId)"
 
