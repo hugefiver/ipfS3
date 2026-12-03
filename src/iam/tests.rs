@@ -314,9 +314,8 @@ fn anonymous_only_deny_restricts_unsigned_requests_without_blocking_signed_calle
 
     let list = context(Action::ListObjectsV2, Resource::Prefix(""));
     let get = context(Action::GetObject, Resource::Object("pastebin/id/file.txt"));
-    let public = |user| {
-        policies.bucket_scope(user, "pastebin", Some("owner"), Some("public-read-write"))
-    };
+    let public =
+        |user| policies.bucket_scope(user, "pastebin", Some("owner"), Some("public-read-write"));
 
     assert!(!public(None).allows(&list));
     assert!(public(None).allows(&get));
@@ -341,9 +340,8 @@ fn anonymous_only_deny_restricts_unsigned_requests_without_blocking_signed_calle
     "#,
     )
     .unwrap();
-    let auth_scope = |user| {
-        auth_only.bucket_scope(user, "pastebin", Some("owner"), Some("public-read"))
-    };
+    let auth_scope =
+        |user| auth_only.bucket_scope(user, "pastebin", Some("owner"), Some("public-read"));
     assert!(auth_scope(None).allows(&list));
     assert!(!auth_scope(Some("owner")).allows(&list));
     assert!(!auth_scope(Some("reader")).allows(&list));

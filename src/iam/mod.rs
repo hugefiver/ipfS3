@@ -175,9 +175,10 @@ impl Scope<'_> {
 
     fn has_applicable_bucket_rules(&self) -> bool {
         self.bucket.is_some_and(|rules| {
-            rules
-                .iter()
-                .any(|rule| rule.anonymous.is_none_or(|expected| self.anonymous == expected))
+            rules.iter().any(|rule| {
+                rule.anonymous
+                    .is_none_or(|expected| self.anonymous == expected)
+            })
         })
     }
 
