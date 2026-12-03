@@ -1,5 +1,4 @@
 //! Predecessor schema fixtures for shared storage migrations.
-use crate::store::migrations::bridge;
 
 /// The common deployed file-pin layout, before the ACL, quota and primary-pin upgrades.
 pub async fn install_file_pin_fixture(

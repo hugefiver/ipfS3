@@ -7,8 +7,6 @@ mod hot_reprotect;
 mod remove_legacy;
 
 #[cfg(any(test, feature = "historical-fixtures"))]
-pub(crate) mod bridge;
-#[cfg(any(test, feature = "historical-fixtures"))]
 #[path = "../../../tests/support/historical_migrations/mod.rs"]
 mod fixtures;
 #[cfg(any(test, feature = "historical-fixtures"))]

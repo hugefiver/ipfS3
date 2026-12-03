@@ -8,7 +8,7 @@ pub(super) enum Command {
     Query(Statement),
     Begin,
     Commit(u64),
-    #[cfg(any(test, feature = "historical-fixtures"))]
+    #[cfg(test)]
     Rollback(u64),
 }
 pub(super) enum Response {
@@ -59,16 +59,12 @@ pub(crate) struct GuardedTransaction {
     finished: bool,
 }
 impl GuardedTransaction {
-    #[cfg(any(test, feature = "historical-fixtures"))]
-    pub(crate) fn connection(&self) -> &Guarded {
-        &self.connection
-    }
     pub(crate) async fn commit(mut self) -> Result<(), DbErr> {
         self.connection.request(Command::Commit(self.id)).await?;
         self.finished = true;
         Ok(())
     }
-    #[cfg(any(test, feature = "historical-fixtures"))]
+    #[cfg(test)]
     pub(crate) async fn rollback(mut self) -> Result<(), DbErr> {
         self.connection.request(Command::Rollback(self.id)).await?;
         self.finished = true;

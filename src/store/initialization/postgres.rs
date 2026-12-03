@@ -8,9 +8,7 @@ mod binding;
 mod connection;
 mod executor;
 
-pub(crate) use connection::Guarded;
-#[cfg(any(test, feature = "historical-fixtures"))]
-pub(crate) use connection::GuardedTransaction;
+use connection::Guarded;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr};
 use std::sync::{
     Arc,

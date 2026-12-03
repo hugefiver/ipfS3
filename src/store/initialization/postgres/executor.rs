@@ -193,7 +193,7 @@ impl Startup {
         self.stop.check()?;
         // An aborted transaction must be rolled back directly, without SET first.
         match &command {
-            #[cfg(any(test, feature = "historical-fixtures"))]
+            #[cfg(test)]
             Command::Rollback(_) => {}
             _ => self.configure().await?,
         }
@@ -265,7 +265,7 @@ impl Startup {
                 self.stack.pop();
                 Ok(Response::Done)
             }
-            #[cfg(any(test, feature = "historical-fixtures"))]
+            #[cfg(test)]
             Command::Rollback(id) => {
                 if self.stack.last() != Some(&id) {
                     return Err(failed());

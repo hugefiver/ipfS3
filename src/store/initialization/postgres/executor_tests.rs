@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::migrations::bridge::Manager;
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, Value};
 
 async fn pool() -> Option<PgPool> {
@@ -25,7 +24,7 @@ async fn pid(pool: &PgPool) -> i32 {
 }
 
 #[tokio::test]
-async fn postgres_executor_preserves_bindings_rows_probes_and_session_settings() {
+async fn postgres_executor_preserves_bindings_rows_and_session_settings() {
     let Some(pool) = pool().await else {
         return;
     };
@@ -70,16 +69,7 @@ async fn postgres_executor_preserves_bindings_rows_probes_and_session_settings()
         assert_eq!(row.try_get::<chrono::NaiveTime>("", "time")?, instant.time());
         assert_eq!(row.try_get::<chrono::NaiveDateTime>("", "naive")?, instant.naive_utc());
 
-        let schema = format!("migration_probe_{}", uuid::Uuid::new_v4().simple());
-        let other = format!("migration_probe_{}", uuid::Uuid::new_v4().simple());
-        db.execute_unprepared(&format!("CREATE SCHEMA {schema}; CREATE SCHEMA {other}; SET LOCAL search_path TO {schema}; CREATE TABLE rows (n INTEGER); CREATE VIEW visible_view AS SELECT n FROM rows; CREATE TABLE {other}.hidden (n INTEGER)")).await?;
-        let manager = Manager::guarded(db.clone());
-        assert!(manager.has_table("rows").await?);
-        assert!(!manager.has_table("visible_view").await?);
-        assert!(!manager.has_table("hidden").await?);
-        assert!(manager.has_column("rows", "n").await?);
-        assert!(!manager.has_column("rows", "missing").await?);
-        assert!(!manager.has_column("hidden", "n").await?);
+        db.execute_unprepared("CREATE TEMP TABLE rows (n INTEGER)").await?;
         assert_eq!(db.execute(statement("INSERT INTO rows VALUES (1),(2),(3)")).await?.rows_affected(), 3);
         let nested = db.begin().await?;
         assert_eq!(db.execute(statement("UPDATE rows SET n=n+10 WHERE n>1")).await?.rows_affected(), 2);
