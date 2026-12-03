@@ -597,30 +597,14 @@ jobs:
         shell: pwsh
         run: |
           "CLUSTER_PINSET_ATTEMPTED=true" | Add-Content -LiteralPath $env:GITHUB_ENV
-          function Protect-ClusterDiagnosticLine {
-              param([AllowEmptyString()][string]$Line)
-              $safe = $Line
-              $safe = [regex]::Replace($safe, '(Swarm key fingerprint: )[0-9a-f]{32}(?=\s*$)', '$1[redacted]')
-              $safe = [regex]::Replace($safe, '(?m)^/key/swarm/psk/1\.0\.0/\s*$', '[REDACTED_SWARM_KEY_HEADER]')
-              $safe = [regex]::Replace($safe, '(?m)^/base16/\s*$', '[REDACTED_SWARM_KEY_HEADER]')
-              $safe = [regex]::Replace($safe, '(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])', '[REDACTED_HEX]')
-              $safe = [regex]::Replace($safe, '(?i)((?:"?)(?:PeerID|peer_id|peer-id)(?:"?)\s*[:=]\s*)(?:"[^"]*"|''[^'']*''|[^\s,;]+)', '$1[REDACTED_PEER_ID]')
-              $safe = [regex]::Replace($safe, '(?i)(/p2p/)[1-9A-HJ-NP-Za-km-z]+', '$1[REDACTED_PEER_ID]')
-              $safe = [regex]::Replace($safe, '(?<![1-9A-HJ-NP-Za-km-z])12D3Koo[1-9A-HJ-NP-Za-km-z]{20,}(?![1-9A-HJ-NP-Za-km-z])', '[REDACTED_PEER_ID]')
-              if ($safe -match '(?i)\b(?:peer(?:[_-]?id)?|peerid|identity|peerstore)\b') {
-                  $safe = [regex]::Replace($safe, '(?<![1-9A-HJ-NP-Za-km-z])Qm[1-9A-HJ-NP-Za-km-z]{44}(?![1-9A-HJ-NP-Za-km-z])', '[REDACTED_PEER_ID]')
-              }
-              return $safe
-          }
           function Invoke-PrivateSwarmNegative {
               param([Parameter(Mandatory)][string[]]$RunArgs)
               $rawLines = @(docker compose --project-name $env:COMPOSE_PROJECT_NAME -f docker-compose.cluster.yml -f tests/compose.cluster-validation.yml run --no-deps --rm @RunArgs kubo-a 2>&1)
               $exitCode = $LASTEXITCODE
-              $safeLines = @($rawLines | ForEach-Object { Protect-ClusterDiagnosticLine -Line "$_" })
-              $safeText = $safeLines -join "`n"
+              $rawText = $rawLines -join "`n"
               if ($exitCode -eq 0) { throw "Private swarm negative probe unexpectedly succeeded" }
-              if (([regex]::Matches($safeText, [regex]::Escape('private swarm startup rejected'))).Count -ne 1) { throw "Private swarm negative probe did not produce its fixed rejection" }
-              if ($safeText -match '(?i)\b(?:ready|readiness|swarm key|/key/swarm)\b|(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])') { throw "Private swarm negative probe emitted forbidden output" }
+              if (([regex]::Matches($rawText, [regex]::Escape('private swarm startup rejected'))).Count -ne 1) { throw "Private swarm negative probe did not produce its fixed rejection" }
+              if ($rawText -match '\b(?:ready|readiness|swarm key)\b|/key/swarm/|/base16/|(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])') { throw "Private swarm negative probe emitted forbidden output" }
               [Console]::Out.WriteLine('private swarm startup rejected')
           }
           function Invoke-PrivateSwarmSupervisorProof {
@@ -668,9 +652,8 @@ jobs:
               if ($stateExit -ne 0 -or $stateValues.Count -ne 1 -or $stateValues[0] -cne "0 $ExpectedExit") { throw "Private swarm supervisor proof must finish with PID 0 and its exact exit" }
               $proofLogs = @(docker logs $name 2>&1)
               $logsExit = $LASTEXITCODE
-              $safeProofLogs = @($proofLogs | ForEach-Object { Protect-ClusterDiagnosticLine -Line "$_" })
-              $safeProofText = $safeProofLogs -join "`n"
-              if ($logsExit -ne 0 -or $safeProofText -match '(?m)^Swarm key fingerprint: [0-9a-f]{32}\s*$' -or $safeProofText -notmatch [regex]::Escape('Swarm key fingerprint: [redacted]')) { throw "Private swarm supervisor proof did not filter its fingerprint" }
+              $rawProofText = $proofLogs -join "`n"
+              if ($logsExit -ne 0 -or $rawProofText -match 'Swarm key fingerprint: [0-9a-f]{32}\b' -or $rawProofText -cnotmatch '(?m)^Swarm key fingerprint: \[redacted\]\r?$') { throw "Private swarm supervisor proof did not filter its fingerprint" }
               $proofDiff = @(docker diff $name 2>&1)
               if ($LASTEXITCODE -ne 0 -or ($proofDiff -join "`n") -match '(?im)(?:fifo|daemon-log)') { throw "Private swarm supervisor proof retained a FIFO" }
           }
