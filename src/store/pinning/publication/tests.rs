@@ -640,6 +640,9 @@ async fn execute_lifecycle_current_expiration(
 #[tokio::test]
 async fn lifecycle_current_expiration_applies_each_current_versioning_state() {
     let db = setup().await;
+    db.execute_unprepared("UPDATE buckets SET quota_bytes=100 WHERE name='bucket'")
+        .await
+        .unwrap();
 
     publish_object(
         &db,
@@ -1474,7 +1477,7 @@ async fn sqlite_publication_waits_for_existing_writer_before_starting_read_snaps
         (
             "write-intent-publication",
             fixture_cid("bafy-write-intent").as_str(),
-            true
+            false
         )
     );
 }
@@ -1596,6 +1599,26 @@ async fn unversioned_publication_replaces_hidden_null_and_ends_displaced_lease()
         0
     );
     assert!(targets_for_object(&db, "unversioned-old").await.is_empty());
+
+    db.execute_unprepared("INSERT INTO hot_unpin_buckets VALUES ('bucket')")
+        .await
+        .unwrap();
+    let displaced_cid = fixture_cid("bafy-new");
+    db.execute(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO hot_unpin_candidates(bucket,cid,available_at) VALUES ('bucket',$1,4102444800)",
+        [displaced_cid.into()],
+    ))
+    .await
+    .unwrap();
+    publish_object(
+        &db,
+        request(object("third", "key", "bafy-third", 5), vec![], vec![]),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    assert!(crate::store::hot_unpin::has_due(&db).await.unwrap());
 }
 
 #[tokio::test]
@@ -2004,6 +2027,13 @@ async fn exact_marker_delete_has_no_lease_work() {
 #[tokio::test]
 async fn exact_latest_delete_promotes_next_object_or_marker() {
     let db = setup().await;
+    db.execute_unprepared(
+        "INSERT INTO hot_unpin_buckets VALUES ('bucket');
+        CREATE TRIGGER reject_latest_flag_update BEFORE UPDATE OF is_latest ON objects
+        BEGIN SELECT RAISE(ABORT, 'indexed paths must not update legacy flags'); END",
+    )
+    .await
+    .unwrap();
     set_versioning(&db, BucketVersioningState::Enabled).await;
     let base = publish_object(
         &db,
@@ -2049,6 +2079,20 @@ async fn exact_latest_delete_promotes_next_object_or_marker() {
         crate::store::object::get_latest(&db, "bucket", "key").await,
         Err(AppError::NoSuchKey(_))
     ));
+    let queued = db
+        .query_all(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT cid FROM hot_unpin_candidates",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        queued
+            .iter()
+            .map(|r| r.try_get::<String>("", "cid").unwrap())
+            .collect::<Vec<_>>(),
+        [fixture_cid("bafy-latest")]
+    );
     let promoted_marker = versions_for(&db, "key")
         .await
         .into_iter()
@@ -2079,6 +2123,68 @@ async fn exact_latest_delete_promotes_next_object_or_marker() {
         .unwrap();
     assert_eq!(promoted_object.kind, "object");
     assert_eq!(promoted_object.version_id.as_deref(), Some(base.as_str()));
+}
+
+#[tokio::test]
+async fn first_indexed_publication_retires_only_the_covered_legacy_current() {
+    let db = setup().await;
+    db.execute_unprepared(
+        "INSERT INTO objects(id,bucket,key,cid,size,etag,is_latest) VALUES
+         ('legacy-old','bucket','key','old',7,'old',TRUE),
+         ('legacy-hidden','bucket','hidden','hidden',7,'hidden',FALSE),
+         ('legacy-kept','bucket','kept','kept',7,'kept',TRUE)",
+    )
+    .await
+    .unwrap();
+    let list = crate::store::object::list(&db, "bucket", None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        list.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["legacy-kept", "legacy-old"]
+    );
+    set_versioning(&db, BucketVersioningState::Enabled).await;
+    let latest = publish_object(
+        &db,
+        request(object("indexed", "key", "bafy-indexed", 9), vec![], vec![]),
+        &limits(),
+    )
+    .await
+    .unwrap()
+    .version_id
+    .unwrap();
+    let current = crate::store::object::get_latest(&db, "bucket", "key")
+        .await
+        .unwrap();
+    assert_eq!(current.id, "indexed");
+    let first_page = crate::store::object::list(&db, "bucket", Some("k"), None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first_page[0].id, "legacy-kept");
+    let next_page =
+        crate::store::object::list(&db, "bucket", Some("k"), Some(&first_page[0].key), 1)
+            .await
+            .unwrap();
+    assert_eq!(next_page[0].id, "indexed");
+    guarded_delete(
+        &db,
+        "key",
+        VersionSelector::Exact(PublicVersionId::parse_s3(&latest).unwrap()),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        crate::store::object::get_latest(&db, "bucket", "key").await,
+        Err(AppError::NoSuchKey(_))
+    ));
+    let list = crate::store::object::list(&db, "bucket", None, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        list.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["legacy-kept"]
+    );
 }
 
 #[tokio::test]
@@ -3302,5 +3408,47 @@ async fn completed_publication_reconciliation_uses_exact_attempt_and_upload_abse
     assert!(matches!(
         reconcile_completed_publication(&db, "upload-reconcile", &mismatched).await,
         ReconciledPublicationOutcome::Unknown(AppError::Internal(_))
+    ));
+    publish_object(
+        &db,
+        request(
+            object("replacement", "root.bin", "bafy-new", 7),
+            vec![],
+            vec![],
+        ),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reconcile_completed_publication(&db, "upload-reconcile", &expected).await,
+        ReconciledPublicationOutcome::Unknown(AppError::Internal(_))
+    ));
+
+    set_versioning(&db, BucketVersioningState::Enabled).await;
+    let upload = seed_upload(&db, "upload-retained", "retained.bin").await;
+    let retained = object("attempt-retained", "retained.bin", "bafy-retained", 7);
+    let original = publish_completed_upload(
+        &db,
+        &upload,
+        request(retained.clone(), vec![], vec![]),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    publish_object(
+        &db,
+        request(
+            object("retained-successor", "retained.bin", "bafy-successor", 7),
+            vec![],
+            vec![],
+        ),
+        &limits(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reconcile_completed_publication(&db, "upload-retained", &retained).await,
+        ReconciledPublicationOutcome::Committed(result) if result == original
     ));
 }

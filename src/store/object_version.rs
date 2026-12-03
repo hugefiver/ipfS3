@@ -265,7 +265,6 @@ mod snapshot_tests;
 async fn resolved_from_row<C: ConnectionTrait>(
     db: &C,
     row: object_version::Model,
-    validate_current_projection: bool,
 ) -> AppResult<ResolvedVersion> {
     let kind = version_kind(&row)?;
     let version_id = public_version_id(&row)?.as_s3_str().to_owned();
@@ -281,9 +280,6 @@ async fn resolved_from_row<C: ConnectionTrait>(
             if object.bucket != row.bucket || object.key != row.key {
                 return Err(invalid_version_index());
             }
-            if validate_current_projection && (!row.is_latest || !object.is_latest) {
-                return Err(invalid_version_index());
-            }
             ResolvedVersion::new(
                 row_id,
                 row.key,
@@ -297,34 +293,18 @@ async fn resolved_from_row<C: ConnectionTrait>(
                 row.created_at,
             )
         }
-        VersionKind::DeleteMarker => {
-            if validate_current_projection {
-                if !row.is_latest {
-                    return Err(invalid_version_index());
-                }
-                let current_count = object::Entity::find()
-                    .filter(object::Column::Bucket.eq(&row.bucket))
-                    .filter(object::Column::Key.eq(&row.key))
-                    .filter(object::Column::IsLatest.eq(true))
-                    .count(db)
-                    .await?;
-                if current_count != 0 {
-                    return Err(invalid_version_index());
-                }
-            }
-            ResolvedVersion::new(
-                row_id,
-                row.key,
-                version_id,
-                kind,
-                None,
-                row.is_latest,
-                row.sequence,
-                lifecycle_age_started_at,
-                became_noncurrent_at,
-                row.created_at,
-            )
-        }
+        VersionKind::DeleteMarker => ResolvedVersion::new(
+            row_id,
+            row.key,
+            version_id,
+            kind,
+            None,
+            row.is_latest,
+            row.sequence,
+            lifecycle_age_started_at,
+            became_noncurrent_at,
+            row.created_at,
+        ),
     }
 }
 
@@ -348,7 +328,7 @@ async fn resolve_with_lock<C: ConnectionTrait>(
                 let row = one_version(db, bucket_name, key, selector, locked)
                     .await?
                     .ok_or_else(|| no_such_key(bucket_name, key))?;
-                resolved_from_row(db, row, true).await
+                resolved_from_row(db, row).await
             }
             VersionSelector::Exact(_) => Err(AppError::InvalidArgument(
                 "version IDs are unavailable for an unversioned bucket".to_owned(),
@@ -365,7 +345,7 @@ async fn resolve_with_lock<C: ConnectionTrait>(
             return Err(no_such_version(bucket_name, key, version_id));
         }
     };
-    resolved_from_row(db, row, matches!(selector, VersionSelector::Current)).await
+    resolved_from_row(db, row).await
 }
 
 pub async fn resolve_version<C: ConnectionTrait>(
@@ -419,13 +399,12 @@ pub(crate) async fn lock_indexed_version<C: ConnectionTrait>(
     let Some(row) = row else {
         return Ok(None);
     };
-    let resolved = resolved_from_row(db, row.clone(), false).await?;
+    let resolved = resolved_from_row(db, row.clone()).await?;
     Ok(Some((row, resolved)))
 }
 
-/// The caller must hold the bucket ownership fence in the surrounding write
-/// transaction. That fence serializes allocation even when this key has no
-/// versions; locking historical rows cannot protect an empty key.
+/// The caller must serialize publication for this key, including an empty
+/// key where there is no version row to lock.
 pub(crate) async fn allocate_next_sequence<C: ConnectionTrait>(
     db: &C,
     bucket_name: &str,
@@ -481,6 +460,7 @@ pub(crate) async fn remove_null_slot<C: ConnectionTrait>(
         .select_only()
         .column(object_version::Column::Id)
         .column(object::Column::Size)
+        .column(object::Column::Cid)
         .filter(object_version::Column::Bucket.eq(bucket_name))
         .filter(object_version::Column::Key.eq(key))
         .filter(object_version::Column::VersionId.is_null());
@@ -489,8 +469,9 @@ pub(crate) async fn remove_null_slot<C: ConnectionTrait>(
     } else {
         query
     };
-    let removed = query.into_tuple::<(String, i64)>().one(db).await?;
-    if let Some((id, _)) = &removed {
+    let removed = query.into_tuple::<(String, i64, String)>().one(db).await?;
+    if let Some((id, _, cid)) = &removed {
+        super::hot_unpin::enqueue(db, bucket_name, cid).await?;
         super::residency::release_version_reference_in_transaction(db, id).await?;
     }
     let result = object_version::Entity::delete_many()
@@ -502,7 +483,7 @@ pub(crate) async fn remove_null_slot<C: ConnectionTrait>(
     if result.rows_affected > 1 {
         return Err(invalid_version_index());
     }
-    Ok(removed.map_or(0, |(_, size)| size))
+    Ok(removed.map_or(0, |(_, size, _)| size))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -511,27 +492,24 @@ async fn insert_version_row<C: ConnectionTrait>(
     bucket_name: &str,
     key: &str,
     version_id: PublicVersionId,
-    kind: VersionKind,
-    object_id: Option<String>,
+    object: Option<&object::Model>,
     sequence: i64,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    if matches!(kind, VersionKind::Object) != object_id.is_some() {
-        return Err(invalid_version_index());
-    }
     let row_id = uuid::Uuid::new_v4().to_string();
-    let content_object_id = object_id.clone();
-    let kind = match kind {
-        VersionKind::Object => "object",
-        VersionKind::DeleteMarker => "delete_marker",
+    let kind = if object.is_some() {
+        "object"
+    } else {
+        "delete_marker"
     };
     object_version::Entity::insert(object_version::ActiveModel {
-        id: Set(row_id.clone()),
+        id: Set(row_id),
+        storage_tier: Set("hot".into()),
         bucket: Set(bucket_name.to_owned()),
         key: Set(key.to_owned()),
         version_id: Set(version_id.as_db_value()),
         kind: Set(kind.to_owned()),
-        object_id: Set(object_id),
+        object_id: Set(object.map(|o| o.id.clone())),
         pin_decision: Set(None),
         sequence: Set(sequence),
         is_latest: Set(true),
@@ -542,17 +520,8 @@ async fn insert_version_row<C: ConnectionTrait>(
     })
     .exec(db)
     .await?;
-    if let Some(object_id) = content_object_id {
-        let object = object::Entity::find_by_id(&object_id)
-            .one(db)
-            .await?
-            .ok_or_else(invalid_version_index)?;
-        super::residency::attach_hot_in_transaction(
-            db,
-            &crate::residency::VersionResidencyIdentity::new(row_id, object_id, object.cid),
-            &crate::residency::PhysicalVerification::Pending,
-        )
-        .await?;
+    if let Some(object) = object {
+        super::hot_unpin::reacquire(db, &[&object.cid]).await?;
     }
     Ok(())
 }
@@ -564,7 +533,6 @@ async fn prepare_install<C: ConnectionTrait>(
     key: &str,
     now: DateTime<Utc>,
 ) -> AppResult<(i64, PublicVersionId, i64)> {
-    let _ = lock_current_row(db, bucket_name, key).await?;
     let sequence = allocate_next_sequence(db, bucket_name, key).await?;
     demote_current_version(db, bucket_name, key, now).await?;
     let (version_id, removed_bytes) = match state {
@@ -586,11 +554,18 @@ pub(crate) async fn install_content_version<C: ConnectionTrait>(
     object: &object::Model,
     now: DateTime<Utc>,
 ) -> AppResult<String> {
+    if lock_current_row(db, &object.bucket, &object.key)
+        .await?
+        .is_none()
+    {
+        super::object::retire_legacy_current(db, &object.bucket, &object.key).await?;
+    }
     let (version, delta) = install_content_version_with_delta(db, state, object, now).await?;
     bucket::settle_usage(db, &object.bucket, delta).await?;
     Ok(version)
 }
 
+/// The publication transaction must lock current and retire any legacy object first.
 pub(crate) async fn install_content_version_with_delta<C: ConnectionTrait>(
     db: &C,
     state: BucketVersioningState,
@@ -605,13 +580,11 @@ pub(crate) async fn install_content_version_with_delta<C: ConnectionTrait>(
         &object.bucket,
         &object.key,
         version_id,
-        VersionKind::Object,
-        Some(object.id.clone()),
+        Some(object),
         sequence,
         now,
     )
     .await?;
-    super::object::set_only_latest(db, &object.bucket, &object.key, Some(&object.id)).await?;
     Ok((public_version_id, object.size - removed_bytes))
 }
 
@@ -622,22 +595,14 @@ pub(crate) async fn install_delete_marker<C: ConnectionTrait>(
     key: &str,
     now: DateTime<Utc>,
 ) -> AppResult<String> {
+    if lock_current_row(db, bucket_name, key).await?.is_none() {
+        super::object::retire_legacy_current(db, bucket_name, key).await?;
+    }
     let (sequence, version_id, removed_bytes) =
         prepare_install(db, state, bucket_name, key, now).await?;
     bucket::settle_usage(db, bucket_name, -removed_bytes).await?;
     let public_version_id = version_id.as_s3_str().to_owned();
-    insert_version_row(
-        db,
-        bucket_name,
-        key,
-        version_id,
-        VersionKind::DeleteMarker,
-        None,
-        sequence,
-        now,
-    )
-    .await?;
-    super::object::set_only_latest(db, bucket_name, key, None).await?;
+    insert_version_row(db, bucket_name, key, version_id, None, sequence, now).await?;
     Ok(public_version_id)
 }
 
@@ -730,6 +695,12 @@ pub(crate) async fn remove_and_promote<C: ConnectionTrait>(
                     .unwrap_or_else(|| NULL_VERSION_ID.to_owned()),
             })?;
     if version_kind(&selected)? == VersionKind::Object {
+        super::hot_unpin::release_from(
+            db,
+            "SELECT bucket,cid FROM objects WHERE id=$1",
+            vec![selected.object_id.clone().into()],
+        )
+        .await?;
         super::residency::release_version_reference_in_transaction(db, &selected.id).await?;
     }
 
@@ -753,8 +724,7 @@ pub(crate) async fn remove_and_promote<C: ConnectionTrait>(
     let query = object_version::Entity::find()
         .filter(object_version::Column::Bucket.eq(&selected.bucket))
         .filter(object_version::Column::Key.eq(&selected.key))
-        .order_by_desc(object_version::Column::Sequence)
-        .order_by_asc(object_version::Column::VersionId);
+        .order_by_desc(object_version::Column::Sequence);
     let promoted = if db.get_database_backend() == DatabaseBackend::Postgres {
         query.lock_exclusive().one(db).await?
     } else {
@@ -762,26 +732,9 @@ pub(crate) async fn remove_and_promote<C: ConnectionTrait>(
     };
 
     let Some(mut promoted) = promoted else {
-        super::object::set_only_latest(db, &selected.bucket, &selected.key, None).await?;
         return Ok(None);
     };
     let now = super::database_clock::database_now(db).await?;
-
-    let cleared = object_version::Entity::update_many()
-        .col_expr(object_version::Column::IsLatest, Expr::value(false))
-        .col_expr(
-            object_version::Column::BecameNoncurrentAt,
-            Expr::value(Some(now)),
-        )
-        .col_expr(object_version::Column::UpdatedAt, Expr::value(now))
-        .filter(object_version::Column::Bucket.eq(&selected.bucket))
-        .filter(object_version::Column::Key.eq(&selected.key))
-        .filter(object_version::Column::IsLatest.eq(true))
-        .exec(db)
-        .await?;
-    if cleared.rows_affected > 1 {
-        return Err(invalid_version_index());
-    }
     let made_latest = object_version::Entity::update_many()
         .col_expr(object_version::Column::IsLatest, Expr::value(true))
         .col_expr(
@@ -800,20 +753,7 @@ pub(crate) async fn remove_and_promote<C: ConnectionTrait>(
     promoted.became_noncurrent_at = None;
     promoted.updated_at = now;
 
-    match version_kind(&promoted)? {
-        VersionKind::Object => {
-            let object_id = promoted
-                .object_id
-                .as_deref()
-                .ok_or_else(invalid_version_index)?;
-            super::object::set_only_latest(db, &selected.bucket, &selected.key, Some(object_id))
-                .await?;
-        }
-        VersionKind::DeleteMarker => {
-            super::object::set_only_latest(db, &selected.bucket, &selected.key, None).await?;
-        }
-    }
-    resolved_from_row(db, promoted, true).await.map(Some)
+    resolved_from_row(db, promoted).await.map(Some)
 }
 
 const KEY_BOUNDARY_SEQUENCE: i64 = i64::MIN;
@@ -927,13 +867,12 @@ pub async fn scan_versions<C: ConnectionTrait>(
     let rows = query
         .order_by_asc(object_version::Column::Key)
         .order_by_desc(object_version::Column::Sequence)
-        .order_by_asc(object_version::Column::VersionId)
         .limit(limit)
         .all(db)
         .await?;
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
-        versions.push(resolved_from_row(db, row, false).await?);
+        versions.push(resolved_from_row(db, row).await?);
     }
     Ok(versions)
 }
@@ -972,24 +911,26 @@ mod tests {
     }
 
     async fn insert_object(db: &sea_orm::DatabaseConnection, id: &str, key: &str) -> object::Model {
-        object_store::upsert(
+        object_store::insert_immutable_in_transaction(
             db,
-            id,
-            "versioned",
-            key,
-            &format!("Qm{id}"),
-            7,
-            None,
-            &format!("Qm{id}"),
-            None,
-            false,
-            None,
-            None,
-            false,
+            object_store::LatestObjectRow {
+                id: id.to_owned(),
+                bucket: "versioned".to_owned(),
+                key: key.to_owned(),
+                cid: format!("Qm{id}"),
+                size: 7,
+                content_type: None,
+                etag: format!("Qm{id}"),
+                metadata: None,
+                encrypted: false,
+                key_wrap: None,
+                sse_c_key_fingerprint: None,
+                multipart: false,
+                created_at: Utc::now(),
+            },
         )
         .await
-        .unwrap();
-        object_store::get_by_id(db, id).await.unwrap()
+        .unwrap()
     }
 
     async fn install(
@@ -1365,6 +1306,7 @@ mod tests {
         let third = insert_object(&db, &Uuid::new_v4().to_string(), "key").await;
         install(&db, BucketVersioningState::Enabled, third.clone()).await;
         let other = insert_object(&db, &Uuid::new_v4().to_string(), "other").await;
+        install(&db, BucketVersioningState::Enabled, other.clone()).await;
 
         let selected = object_version::Entity::find()
             .filter(object_version::Column::Bucket.eq("versioned"))

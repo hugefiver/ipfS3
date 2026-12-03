@@ -1100,7 +1100,7 @@ function Invoke-LifecycleSql {
         "noncurrent-age" { "UPDATE object_versions SET became_noncurrent_at = clock_timestamp() - interval '2 days' WHERE bucket = '$Bucket' AND key = '$Key' AND NOT is_latest" }
         "marker-age" { "UPDATE object_versions SET lifecycle_age_started_at = clock_timestamp() - interval '2 days' WHERE bucket = '$Bucket' AND key = '$Key' AND is_latest AND kind = 'delete_marker'" }
         "sole-marker-age" { "UPDATE object_versions SET lifecycle_age_started_at = clock_timestamp() - interval '2 days' WHERE bucket = '$Bucket' AND key = '$Key' AND is_latest AND kind = 'delete_marker'" }
-        "revision" { "SELECT revision::text FROM bucket_lifecycle_configs WHERE bucket = '$Bucket'" }
+        "revision" { "SELECT lifecycle_revision::text FROM buckets WHERE name = '$Bucket' AND lifecycle_revision IS NOT NULL" }
     }
     $result = Invoke-Compose -Project $State.Project -Arguments @(
         "exec", "-T", "postgres", "psql", "-X", "-U", "ipfs3", "-d", "ipfs3", "-v", "ON_ERROR_STOP=1", "-A", "-t",

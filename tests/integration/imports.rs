@@ -46,7 +46,7 @@ async fn import_destination(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn standard_content_mutations_supersede_import() {
+async fn only_guarded_content_mutations_supersede_import() {
     let (put, mut put_block) =
         start_blocking_harness(scripted(&["QmTask5Put"], vec![]), KuboBlockTarget::Add).await;
     seed_running_import(&put, "put-import", "put.txt", None).await;
@@ -62,10 +62,11 @@ async fn standard_content_mutations_supersede_import() {
         .await
     });
     put_block.wait_until_blocked().await;
-    assert_import_state(&put, "put-import", "superseded").await;
+    assert_import_state(&put, "put-import", "running").await;
     put_block.release();
     let response = put_task.await.expect("join blocked PutObject");
     assert_eq!(response.status(), StatusCode::OK);
+    assert_import_state(&put, "put-import", "running").await;
 
     let invalid_put = start_harness(standard_script(0)).await;
     seed_running_import(&invalid_put, "invalid-put-import", "invalid-put.txt", None).await;
@@ -1219,7 +1220,10 @@ async fn test_new_import_supersedes_blocked_old_worker() {
         .expect("load race target objects");
     assert_eq!(race_objects.len(), 1);
     assert_eq!(race_objects[0].cid, IMPORT_CID);
-    assert!(race_objects[0].is_latest);
+    let current = store::object::get_latest(harness.state.store.db(), &harness.bucket, "race.txt")
+        .await
+        .expect("load current race winner");
+    assert_eq!(current.id, race_objects[0].id);
     assert_eq!(
         store::entities::object::Entity::find()
             .filter(store::entities::object::Column::Cid.eq(IMPORT_TEST_CID_V0))
@@ -1392,45 +1396,60 @@ async fn assert_mutation_canceled_blocked_import(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_put_copy_delete_and_complete_supersede_blocked_import() {
-    // PutObject admission supersedes the CID import before final Pins arrive.
-    let put_body = b"put-wins".to_vec();
-    let put_config = ImportHarnessConfig {
-        streaming_kubo_add: true,
-        worker_concurrency: 1,
-        lease_duration_secs: 20,
-        kubo_script: KuboScript {
-            add_replies: vec![AddReply::Ok(IMPORT_CID)],
-            cat_bodies: HashMap::from([(IMPORT_CID.to_owned(), put_body.clone())]),
-        },
-        ..Default::default()
-    };
-    let put_harness = start_import_harness(put_config).await;
-    let (put_job, mut put_blocked) = submit_pin_blocked_import(&put_harness, "put-race.txt").await;
-    let put = signed_put(
-        &put_harness,
-        "put-race.txt",
-        &[],
-        put_body.clone(),
-        HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(put.status(), StatusCode::OK);
-    assert_mutation_canceled_blocked_import(
-        &put_harness,
-        &put_job,
-        "put-race.txt",
-        "probe-put.txt",
-        &mut put_blocked,
-    )
-    .await;
-    assert_eq!(
-        put_harness.captured_add_file_bytes(),
-        vec![put_body.clone()]
-    );
-    assert_signed_body(&put_harness, "put-race.txt", &put_body).await;
-    put_harness.shutdown().await;
+async fn blocked_import_can_commit_after_successful_or_failed_put() {
+    let key = "put-race.txt";
+    let put_body = b"put body";
+    let import_body = b"cid import body";
+    for reply in [
+        AddReply::Ok(IMPORT_CID),
+        AddReply::Error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "scripted PUT add failure",
+        ),
+    ] {
+        let put_commits = matches!(&reply, AddReply::Ok(_));
+        let harness = start_import_harness(ImportHarnessConfig {
+            streaming_kubo_add: true,
+            worker_concurrency: 1,
+            lease_duration_secs: 20,
+            kubo_script: KuboScript {
+                add_replies: vec![reply],
+                cat_bodies: HashMap::from([
+                    (IMPORT_CID.to_owned(), put_body.to_vec()),
+                    (IMPORT_TEST_CID_V0.to_owned(), import_body.to_vec()),
+                ]),
+            },
+            ..Default::default()
+        })
+        .await;
+        let (job_id, mut blocked_pin) = submit_pin_blocked_import(&harness, key).await;
+        let put = signed_put(&harness, key, &[], put_body.to_vec(), HeaderMap::new()).await;
+        if put_commits {
+            assert_eq!(put.status(), StatusCode::OK);
+            assert_signed_body(&harness, key, put_body).await;
+        } else {
+            assert_s3_error(put, StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "").await;
+            assert_s3_error(
+                signed_get(&harness, key).await,
+                StatusCode::NOT_FOUND,
+                "NoSuchKey",
+                "",
+            )
+            .await;
+        }
+        blocked_pin.assert_not_disconnected();
+        blocked_pin.release();
+        let completed = wait_for_import_state(&harness, &job_id, &["completed"]).await;
+        assert_eq!(completed.final_cid.as_deref(), Some(IMPORT_TEST_CID_V0));
+        assert_eq!(import_result_count(&harness, &job_id).await, 1);
+        assert_signed_body(&harness, key, import_body).await;
+        assert_eq!(harness.captured_add_file_bytes(), vec![put_body.to_vec()]);
+        harness.shutdown().await;
+    }
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_copy_delete_and_complete_supersede_blocked_import() {
     // CopyObject copies the committed source mapping over the stale CID import.
     let source_body = b"copy-source".to_vec();
     let copy_config = ImportHarnessConfig {

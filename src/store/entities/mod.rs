@@ -3,7 +3,6 @@ pub mod bucket_cors_config;
 pub mod bucket_lifecycle_config;
 pub mod import_destination;
 pub mod import_job;
-pub mod import_job_request;
 pub mod import_job_result;
 pub mod import_job_target;
 pub mod import_prefix_claim;

@@ -689,8 +689,8 @@ async fn test_client_compat_delete_objects_continues_after_store_error() {
         .store
         .db()
         .execute_unprepared(
-            "CREATE TRIGGER fail_one_batch_delete BEFORE UPDATE OF is_latest ON objects \
-             WHEN OLD.bucket = 'test-bkt' AND OLD.key = 'fail' AND NEW.is_latest = FALSE \
+            "CREATE TRIGGER fail_one_batch_delete BEFORE DELETE ON object_versions \
+             WHEN OLD.bucket = 'test-bkt' AND OLD.key = 'fail' AND OLD.is_latest = TRUE \
              BEGIN SELECT RAISE(FAIL, 'injected delete failure'); END",
         )
         .await

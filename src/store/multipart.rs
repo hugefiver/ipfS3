@@ -3,8 +3,9 @@ use crate::lifecycle::model::MultipartUploadTargetIdentity;
 use chrono::Utc;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionError, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionError,
+    TransactionTrait,
 };
 use serde_json::Value as JsonValue;
 
@@ -256,15 +257,72 @@ pub(crate) async fn get_upload_for_key<C: ConnectionTrait>(
         .ok_or_else(|| AppError::NoSuchUpload(upload_id.to_owned()))
 }
 
-pub async fn delete_upload<C: ConnectionTrait>(db: &C, upload_id: &str) -> AppResult<()> {
-    let result = multipart_upload::Entity::delete_by_id(upload_id.to_owned())
-        .exec(db)
+/// The caller holds the upload's bucket ownership lock in `tx`.
+pub async fn delete_upload(tx: &DatabaseTransaction, upload_id: &str) -> AppResult<()> {
+    let upload = lock_upload(tx, upload_id)
+        .await?
+        .ok_or_else(|| AppError::NoSuchUpload(upload_id.to_owned()))?;
+    delete_locked_upload(tx, &upload).await
+}
+
+async fn lock_upload(
+    tx: &impl ConnectionTrait,
+    upload_id: &str,
+) -> AppResult<Option<multipart_upload::Model>> {
+    let query = multipart_upload::Entity::find_by_id(upload_id.to_owned());
+    let query = if tx.get_database_backend() == DatabaseBackend::Postgres {
+        query.lock_exclusive()
+    } else {
+        query
+    };
+    Ok(query.one(tx).await?)
+}
+
+async fn delete_locked_upload(
+    tx: &impl ConnectionTrait,
+    upload: &multipart_upload::Model,
+) -> AppResult<()> {
+    let batch = "FROM zip_batches b WHERE b.id=$1 AND b.bucket=$2 AND b.archive_key=$3
+                 AND b.source='mpu' AND b.state='open' AND b.execution_id IS NULL";
+    let values = vec![
+        upload.upload_id.as_str().into(),
+        upload.bucket.as_str().into(),
+        upload.key.as_str().into(),
+    ];
+    let backend = tx.get_database_backend();
+    if backend == DatabaseBackend::Postgres {
+        // Read staging in a new snapshot after any writer holding the batch lock commits.
+        tx.query_one(Statement::from_sql_and_values(
+            backend,
+            format!("SELECT b.id {batch} FOR UPDATE OF b"),
+            values.clone(),
+        ))
         .await?;
-
-    if result.rows_affected == 0 {
-        return Err(AppError::NoSuchUpload(upload_id.to_owned()));
     }
-
+    super::hot_unpin::release_from(
+        tx,
+        &format!(
+            "WITH staged AS (
+               SELECT b.id,b.bucket,b.token,b.input_identity,b.manifest_prepared {batch}
+             )
+             SELECT u.bucket,p.cid FROM multipart_parts p
+             JOIN multipart_uploads u ON u.upload_id=p.upload_id WHERE u.upload_id=$1
+             UNION ALL SELECT s.bucket,r.prepared_archive_cid FROM staged s
+             JOIN zip_mpu_replays r ON r.batch_id=s.id
+             WHERE s.token=s.id AND s.input_identity=s.id AND r.archive_cid IS NULL
+             UNION ALL SELECT s.bucket,m.cid FROM staged s
+             JOIN zip_manifest_entries m ON m.batch_id=s.id
+             WHERE s.manifest_prepared AND m.version_row_id IS NULL"
+        ),
+        values,
+    )
+    .await?;
+    let result = multipart_upload::Entity::delete_by_id(&upload.upload_id)
+        .exec(tx)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(AppError::NoSuchUpload(upload.upload_id.clone()));
+    }
     Ok(())
 }
 
@@ -282,30 +340,39 @@ pub async fn abort_exact_incomplete_upload_in_transaction<C: ConnectionTrait>(
     txn: &C,
     target: &MultipartUploadTargetIdentity,
 ) -> AppResult<AbortExactIncompleteUploadResult> {
-    let deleted = multipart_upload::Entity::delete_many()
-        .filter(multipart_upload::Column::UploadId.eq(&target.upload_id))
-        .filter(multipart_upload::Column::Bucket.eq(&target.bucket))
-        .filter(multipart_upload::Column::Key.eq(&target.key))
-        .filter(multipart_upload::Column::CreatedAt.eq(target.initiated_at))
-        .exec(txn)
-        .await?;
-    if deleted.rows_affected == 1 {
-        return Ok(AbortExactIncompleteUploadResult::Applied);
+    let Some(upload) = lock_upload(txn, &target.upload_id).await? else {
+        return Ok(AbortExactIncompleteUploadResult::AlreadySatisfied);
+    };
+    if upload.bucket != target.bucket
+        || upload.key != target.key
+        || upload.created_at != target.initiated_at
+    {
+        return Ok(AbortExactIncompleteUploadResult::Stale);
     }
-
-    let upload_exists = multipart_upload::Entity::find_by_id(target.upload_id.clone())
-        .one(txn)
-        .await?
-        .is_some();
-    Ok(if upload_exists {
-        AbortExactIncompleteUploadResult::Stale
-    } else {
-        AbortExactIncompleteUploadResult::AlreadySatisfied
-    })
+    delete_locked_upload(txn, &upload).await?;
+    Ok(AbortExactIncompleteUploadResult::Applied)
 }
 
-pub async fn upsert_part<C: ConnectionTrait>(
-    db: &C,
+pub async fn upsert_part(
+    db: &DatabaseConnection,
+    upload_id: &str,
+    part_number: i32,
+    cid: &str,
+    size: i64,
+    etag: &str,
+) -> AppResult<()> {
+    let upload = get_upload(db, upload_id).await?;
+    let target = MultipartUploadTargetIdentity {
+        bucket: upload.bucket,
+        key: upload.key,
+        upload_id: upload.upload_id,
+        initiated_at: upload.created_at,
+    };
+    upsert_part_for_active_upload(db, &target, part_number, cid, size, etag).await
+}
+
+async fn write_part_row(
+    tx: &DatabaseTransaction,
     upload_id: &str,
     part_number: i32,
     cid: &str,
@@ -335,9 +402,33 @@ pub async fn upsert_part<C: ConnectionTrait>(
             ])
             .to_owned(),
         )
-        .exec(db)
+        .exec(tx)
         .await?;
     Ok(())
+}
+
+async fn write_locked_part(
+    tx: &DatabaseTransaction,
+    upload: &multipart_upload::Model,
+    part_number: i32,
+    cid: &str,
+    size: i64,
+    etag: &str,
+) -> AppResult<()> {
+    super::hot_unpin::release_from(
+        tx,
+        "SELECT u.bucket,p.cid FROM multipart_parts p
+         JOIN multipart_uploads u ON u.upload_id=p.upload_id
+         WHERE p.upload_id=$1 AND p.part_number=$2 AND p.cid<>$3",
+        vec![
+            upload.upload_id.as_str().into(),
+            part_number.into(),
+            cid.into(),
+        ],
+    )
+    .await?;
+    write_part_row(tx, &upload.upload_id, part_number, cid, size, etag).await?;
+    super::hot_unpin::reacquire(tx, &[cid]).await
 }
 
 pub async fn upsert_part_for_active_upload(
@@ -355,13 +446,7 @@ pub async fn upsert_part_for_active_upload(
         Box::pin(async move {
             crate::store::import::ownership::lock_bucket_for_ownership(txn, &target.bucket).await?;
 
-            let query = multipart_upload::Entity::find_by_id(target.upload_id.clone());
-            let upload = if txn.get_database_backend() == DatabaseBackend::Postgres {
-                query.lock_exclusive().one(txn).await?
-            } else {
-                query.one(txn).await?
-            };
-            let Some(upload) = upload else {
+            let Some(upload) = lock_upload(txn, &target.upload_id).await? else {
                 return Err(AppError::NoSuchUpload(target.upload_id.clone()));
             };
             if upload.bucket != target.bucket
@@ -371,7 +456,7 @@ pub async fn upsert_part_for_active_upload(
                 return Err(AppError::NoSuchUpload(target.upload_id.clone()));
             }
 
-            upsert_part(txn, &target.upload_id, part_number, &cid, size, &etag).await
+            write_locked_part(txn, &upload, part_number, &cid, size, &etag).await
         })
     })
     .await
@@ -485,8 +570,7 @@ pub(crate) fn classify_completion_attempt_state(
         && row.encrypted == expected.encrypted
         && row.key_wrap == expected.key_wrap
         && row.sse_c_key_fingerprint == expected.sse_c_key_fingerprint
-        && row.multipart == expected.multipart
-        && row.is_latest;
+        && row.multipart == expected.multipart;
     if exact && upload.is_none() {
         ReconciledCommitOutcome::Committed
     } else {
@@ -581,7 +665,7 @@ mod tests {
             key_wrap: attempt.key_wrap.clone(),
             sse_c_key_fingerprint: attempt.sse_c_key_fingerprint.clone(),
             multipart: attempt.multipart,
-            is_latest: true,
+            is_latest: false,
             created_at: attempt.created_at,
         }
     }
@@ -593,6 +677,44 @@ mod tests {
             .await
             .unwrap();
         db
+    }
+
+    async fn setup_with_hot_unpin() -> DatabaseConnection {
+        let db = setup().await;
+        db.execute_unprepared("INSERT INTO hot_unpin_buckets(bucket) VALUES ('test-bucket')")
+            .await
+            .unwrap();
+        db
+    }
+
+    async fn hot_candidates(db: &impl ConnectionTrait) -> Vec<(String, String)> {
+        db.query_all(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT bucket,cid FROM hot_unpin_candidates ORDER BY bucket,cid",
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get("", "bucket").unwrap(),
+                row.try_get("", "cid").unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    async fn upload_target(
+        db: &DatabaseConnection,
+        upload_id: &str,
+    ) -> MultipartUploadTargetIdentity {
+        let upload = get_upload(db, upload_id).await.unwrap();
+        MultipartUploadTargetIdentity {
+            bucket: upload.bucket,
+            key: upload.key,
+            upload_id: upload.upload_id,
+            initiated_at: upload.created_at,
+        }
     }
 
     #[tokio::test]
@@ -619,7 +741,7 @@ mod tests {
         }
         let txn = db.begin().await.unwrap();
         for part_number in 1..=405 {
-            upsert_part(
+            write_part_row(
                 &txn,
                 "selected",
                 part_number,
@@ -630,10 +752,10 @@ mod tests {
             .await
             .unwrap();
         }
-        upsert_part(&txn, "other", 1, "other-cid", 99, "other-etag")
+        write_part_row(&txn, "other", 1, "other-cid", 99, "other-etag")
             .await
             .unwrap();
-        upsert_part(&txn, "selected", 3, "replacement", 17, "replacement-etag")
+        write_part_row(&txn, "selected", 3, "replacement", 17, "replacement-etag")
             .await
             .unwrap();
         let meter = crate::store::object::query_meter::QueryMeter::new(&txn);
@@ -840,18 +962,29 @@ mod tests {
 
     #[tokio::test]
     async fn abort_exact_upload_applies_cascades_and_distinguishes_missing_from_stale() {
-        let db = setup().await;
+        let db = setup_with_hot_unpin().await;
         crate::store::bucket::create(&db, "other-bucket", None)
             .await
             .unwrap();
         seed_upload_and_part(&db).await;
-        let upload = get_upload(&db, "upload-1").await.unwrap();
-        let target = MultipartUploadTargetIdentity {
-            bucket: upload.bucket,
-            key: upload.key,
-            upload_id: upload.upload_id,
-            initiated_at: upload.created_at,
-        };
+        db.execute_unprepared(
+            "INSERT INTO hot_unpin_buckets(bucket) VALUES ('other-bucket');
+             INSERT INTO multipart_uploads(upload_id,object_id,bucket,key)
+               VALUES ('other-upload','other-object','other-bucket','archive.zip');
+             INSERT INTO multipart_parts(upload_id,part_number,cid,size,etag)
+               VALUES ('upload-1',2,'QmOld',3,'QmOld'),('other-upload',1,'QmOld',3,'QmOld');
+             INSERT INTO zip_batches(id,owner,source,token,fingerprint,bucket,archive_key,input_identity,
+                 captured_options,manifest_prepared,created_at,updated_at)
+               VALUES ('upload-1','owner','mpu','upload-1','fingerprint','test-bucket','archive.zip',
+                 'upload-1','{}',TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO zip_mpu_replays(batch_id,request_fingerprint,request_contract,prepared_archive_cid)
+               VALUES ('upload-1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}','QmLegacyArchive');
+             INSERT INTO zip_manifest_entries(batch_id,path,object_key,cid,size,created_at)
+               VALUES ('upload-1','entry','out/entry','QmLegacyEntry',2,CURRENT_TIMESTAMP);",
+        )
+        .await
+        .unwrap();
+        let target = upload_target(&db, "upload-1").await;
 
         let mut missing = target.clone();
         missing.upload_id = "missing-upload".to_owned();
@@ -872,8 +1005,20 @@ mod tests {
                 AbortExactIncompleteUploadResult::Stale
             );
             assert!(get_upload(&db, "upload-1").await.is_ok());
-            assert_eq!(list_parts(&db, "upload-1").await.unwrap().len(), 1);
+            assert_eq!(list_parts(&db, "upload-1").await.unwrap().len(), 2);
         }
+        assert!(hot_candidates(&db).await.is_empty());
+
+        let tx = db.begin().await.unwrap();
+        crate::store::import::ownership::lock_bucket_for_ownership(&tx, &target.bucket)
+            .await
+            .unwrap();
+        delete_upload(&tx, &target.upload_id).await.unwrap();
+        let expected = ["QmLegacyArchive", "QmLegacyEntry", "QmOld"]
+            .map(|cid| ("test-bucket".to_owned(), cid.to_owned()));
+        assert_eq!(hot_candidates(&tx).await, expected);
+        tx.rollback().await.unwrap();
+        assert!(hot_candidates(&db).await.is_empty());
 
         assert_eq!(
             abort_with_bucket_lock(&db, &target).await,
@@ -884,9 +1029,67 @@ mod tests {
             Err(AppError::NoSuchUpload(_))
         ));
         assert!(list_parts(&db, "upload-1").await.unwrap().is_empty());
+        assert_eq!(list_parts(&db, "other-upload").await.unwrap().len(), 1);
+        assert_eq!(hot_candidates(&db).await, expected);
         assert_eq!(
             abort_with_bucket_lock(&db, &target).await,
             AbortExactIncompleteUploadResult::AlreadySatisfied
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_active_zip_upload_releases_its_execution_staging() {
+        let db = setup_with_hot_unpin().await;
+        seed_upload_and_part(&db).await;
+        db.execute_unprepared(
+            "INSERT INTO zip_batches(id,execution_id,owner,source,token,fingerprint,bucket,archive_key,
+                 input_identity,captured_options,root_status,root_cid,created_at,updated_at,v2_created_at,
+                 v2_updated_at,v2_state,epoch,request_fingerprint,request_contract,input_sha256,input_art_cid,input_art_size)
+               VALUES ('upload-1','upload-1','owner','mpu','token','pending','test-bucket','archive.zip',
+                 'pending','{}','complete','QmRoot',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,
+                 CURRENT_TIMESTAMP,'admitted',0,
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}',
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','QmArtifact',9);
+             INSERT INTO zip_v2_mpu_intakes(original_upload_id,active_upload_id,execution_id,owner,token,
+                 bucket,archive_key,target_prefix,request_fingerprint,captured_options,captured_config,created_at)
+               VALUES ('upload-1','upload-1','upload-1','owner','token','test-bucket','archive.zip','out/',
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}','{}',CURRENT_TIMESTAMP);
+             INSERT INTO zip_manifest_entries(batch_id,execution_id,path,object_key,cid,size,created_at,v2_created_at)
+               VALUES ('upload-1','upload-1','entry','out/entry','QmEntry',2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);",
+        )
+        .await
+        .unwrap();
+        let target = upload_target(&db, "upload-1").await;
+        let tx = db.begin().await.unwrap();
+        crate::store::import::ownership::lock_bucket_for_ownership(&tx, &target.bucket)
+            .await
+            .unwrap();
+        let mut stale = target.clone();
+        stale.initiated_at += chrono::Duration::seconds(1);
+        assert_eq!(
+            cancel_exact_incomplete_upload_in_transaction(&tx, &stale)
+                .await
+                .unwrap(),
+            AbortExactIncompleteUploadResult::Stale
+        );
+        assert!(hot_candidates(&tx).await.is_empty());
+        assert_eq!(
+            cancel_exact_incomplete_upload_in_transaction(&tx, &target)
+                .await
+                .unwrap(),
+            AbortExactIncompleteUploadResult::Applied
+        );
+        tx.commit().await.unwrap();
+
+        let execution = crate::store::zip::execution::read(&db, "upload-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(execution.state, "fenced");
+        assert_eq!(
+            hot_candidates(&db).await,
+            ["QmArtifact", "QmEntry", "QmOld", "QmRoot"]
+                .map(|cid| ("test-bucket".to_owned(), cid.to_owned()))
         );
     }
 
@@ -1198,10 +1401,19 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_part_replaces_all_mutable_fields_atomically() {
-        let db = setup().await;
+        let db = setup_with_hot_unpin().await;
         let original = seed_upload_and_part(&db).await;
+        let target = upload_target(&db, "upload-1").await;
+        db.execute_unprepared("INSERT INTO primary_pins(cid,state) VALUES ('QmNew','released')")
+            .await
+            .unwrap();
 
-        upsert_part(&db, "upload-1", 1, "QmNew", 7, "QmNew")
+        upsert_part_for_active_upload(&db, &target, 1, "QmOld", 4, "QmOld")
+            .await
+            .unwrap();
+        assert!(hot_candidates(&db).await.is_empty());
+
+        upsert_part(&db, &target.upload_id, 1, "QmNew", 7, "QmNew")
             .await
             .unwrap();
 
@@ -1212,12 +1424,20 @@ mod tests {
         assert_eq!(replacement.size, 7);
         assert_eq!(replacement.etag, "QmNew");
         assert!(replacement.uploaded_at >= original.uploaded_at);
+        assert_eq!(
+            hot_candidates(&db).await,
+            vec![("test-bucket".to_owned(), "QmOld".to_owned())]
+        );
+        let claimed = crate::store::primary_pins::claim(&db, 1, 0).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].cid, "QmNew");
     }
 
     #[tokio::test]
     async fn upsert_part_failure_preserves_previous_row() {
-        let db = setup().await;
+        let db = setup_with_hot_unpin().await;
         let original = seed_upload_and_part(&db).await;
+        let target = upload_target(&db, "upload-1").await;
         db.execute(Statement::from_string(
             DatabaseBackend::Sqlite,
             "CREATE TRIGGER fail_part_upsert BEFORE UPDATE ON multipart_parts \
@@ -1226,12 +1446,13 @@ mod tests {
         .await
         .unwrap();
 
-        let error = upsert_part(&db, "upload-1", 1, "QmNew", 7, "QmNew")
+        let error = upsert_part_for_active_upload(&db, &target, 1, "QmNew", 7, "QmNew")
             .await
             .unwrap_err();
 
         assert!(matches!(error, AppError::Database(_)));
         assert_eq!(get_part(&db, "upload-1", 1).await.unwrap(), original);
+        assert!(hot_candidates(&db).await.is_empty());
     }
 
     #[test]

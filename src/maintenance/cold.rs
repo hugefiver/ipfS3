@@ -60,7 +60,7 @@ SELECT
 const QUEUE_UNCONFIRMED: &str = "
 INSERT INTO primary_pins(cid)
     SELECT DISTINCT cid FROM (
-        SELECT cid FROM version_residencies WHERE primary_tier='hot'
+        SELECT o.cid FROM objects o JOIN object_versions v ON v.object_id=o.id WHERE v.storage_tier='hot'
         UNION ALL
         SELECT cid FROM residency_references WHERE tier='hot'
         UNION ALL
@@ -72,9 +72,8 @@ INSERT INTO primary_pins(cid)
         SELECT o.cid FROM objects o JOIN pin_refs r ON r.owner_object_id=o.id WHERE r.expires_at>$1
         UNION ALL
         SELECT o.cid FROM objects o
-        LEFT JOIN object_versions v ON v.bucket=o.bucket AND v.key=o.key AND v.object_id=o.id
-        LEFT JOIN version_residencies r ON r.version_row_id=v.id
-        WHERE r.version_row_id IS NULL AND (v.id IS NOT NULL OR o.is_latest=TRUE)
+        WHERE o.is_latest=TRUE AND NOT EXISTS (
+            SELECT 1 FROM object_versions v WHERE v.bucket=o.bucket AND v.key=o.key)
     ) AS live
     WHERE NOT EXISTS (SELECT 1 FROM physical_residencies p
                       WHERE p.tier='hot' AND p.cid=live.cid AND p.verification_state='verified')

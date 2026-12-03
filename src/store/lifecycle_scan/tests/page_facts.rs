@@ -139,7 +139,8 @@ async fn page_facts_match_fresh_for_marker_legacy_hot_and_cold() {
     .await
     .unwrap();
     db.execute_unprepared(
-        "UPDATE version_residencies SET primary_tier = 'cold', storage_class = 'STANDARD_IA' WHERE version_row_id = 'cold'",
+        "UPDATE version_residencies SET primary_tier = 'cold', storage_class = 'STANDARD_IA' WHERE version_row_id = 'cold'; \
+         UPDATE object_versions SET storage_tier = 'cold' WHERE id = 'cold'",
     )
     .await
     .unwrap();
@@ -191,6 +192,7 @@ async fn fresh_evaluation_observes_changes_after_candidate_scan() {
     insert_candidate(&db, "version", "key", 1, true, Some("object"), None).await;
     attach(&db, "version", true).await;
     let page = scan_candidate_page(&db, "bucket", None, 1).await.unwrap();
+    assert!(page.cycle_complete);
     let LifecycleCandidate::Version(candidate) = &page.candidates[0] else {
         panic!()
     };
@@ -222,6 +224,34 @@ async fn fresh_evaluation_observes_changes_after_candidate_scan() {
 }
 
 #[tokio::test]
+async fn scan_lookahead_defers_invalid_versions_until_they_enter_the_page() {
+    for is_latest in [true, false] {
+        let db = setup().await;
+        insert_candidate(&db, "first", "a", 1, true, Some("first-object"), None).await;
+        insert_candidate(
+            &db,
+            "invalid",
+            "b",
+            2,
+            is_latest,
+            Some("invalid-object"),
+            Some("not-a-version-id".to_owned()),
+        )
+        .await;
+
+        let page = scan_candidate_page(&db, "bucket", None, 1).await.unwrap();
+        assert_eq!(page.candidates.len(), 1);
+        assert!(!page.cycle_complete);
+        let cursor = page.next_cursor.unwrap();
+        assert_eq!(cursor_signature(&cursor), "Current:first");
+        assert!(matches!(
+            scan_candidate_page(&db, "bucket", Some(&cursor), 1).await,
+            Err(AppError::Internal(_))
+        ));
+    }
+}
+
+#[tokio::test]
 async fn page_reads_are_batched_and_shared_physical_locations_are_deduplicated() {
     let db = setup().await;
     for index in 0..401 {
@@ -245,12 +275,20 @@ async fn page_reads_are_batched_and_shared_physical_locations_are_deduplicated()
     )
     .await;
     attach(&db, "history", false).await;
-    for (limit, expected) in [(1, 1), (20, 20), (402, 402)] {
+    for (limit, expected, version_reads) in [
+        (1, 1, 2),
+        (20, 20, 2),
+        (401, 401, 2),
+        (402, 402, 3),
+        (403, 402, 2),
+    ] {
         let counted = CountReads::new(&db);
         let page = scan_candidate_page(&counted, "bucket", None, limit)
             .await
             .unwrap();
         assert_eq!(page.candidates.len(), expected);
+        assert_eq!(page.cycle_complete, limit >= 402);
+        assert_eq!(counted.count("object_versions"), version_reads);
         assert_eq!(counted.count("buckets"), 1);
         assert!(counted.count("version_residencies") <= 4);
         assert!(counted.count("physical_residencies") <= 2);
@@ -259,11 +297,17 @@ async fn page_reads_are_batched_and_shared_physical_locations_are_deduplicated()
         for statement in reads.iter() {
             assert!(statement.values.as_ref().map_or(0, |values| values.0.len()) <= 400);
         }
+        let version_bind_count: usize = reads
+            .iter()
+            .filter(|statement| statement.sql.contains("FROM \"version_residencies\""))
+            .map(|statement| statement.values.as_ref().unwrap().0.len())
+            .sum();
+        assert_eq!(version_bind_count, expected);
         let physical_bind_count: usize = reads
             .iter()
             .filter(|statement| statement.sql.contains("FROM \"physical_residencies\""))
             .map(|statement| statement.values.as_ref().unwrap().0.len())
             .sum();
-        assert_eq!(physical_bind_count, if limit == 402 { 4 } else { 2 });
+        assert_eq!(physical_bind_count, if limit >= 402 { 4 } else { 2 });
     }
 }

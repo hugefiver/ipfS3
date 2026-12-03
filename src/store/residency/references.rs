@@ -1,8 +1,7 @@
 use sea_orm::{
-    ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
-    sea_query::{Expr, OnConflict},
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    sea_query::OnConflict,
 };
 
 use crate::{
@@ -23,45 +22,7 @@ use crate::{
 const OWNER_VERSION: &str = "version";
 const OWNER_TRANSITION: &str = "transition";
 
-/// Reserve shared hot physical rows in CID order after the publication's
-/// ownership/version/lease frontier. This also orders inserts of previously
-/// unseen CIDs, which a SELECT FOR UPDATE on missing rows cannot protect.
-pub(crate) async fn prepare_hot_publication_frontier<C: ConnectionTrait>(
-    txn: &C,
-    cids: Vec<String>,
-) -> AppResult<()> {
-    prepare_hot_publication_frontier_with_maintenance(txn, cids, None).await
-}
-
-pub(crate) async fn prepare_hot_publication_frontier_with_maintenance<C: ConnectionTrait>(
-    txn: &C,
-    mut cids: Vec<String>,
-    mut maintenance: Option<&mut crate::store::zip::publication_lease::PublicationLease<'_>>,
-) -> AppResult<()> {
-    cids.sort();
-    cids.dedup();
-    let now = database_now(txn).await?;
-    for cid in cids {
-        if let Some(lease) = maintenance.as_deref_mut() {
-            lease.checkpoint(txn).await?;
-        }
-        attach_physical_hot(txn, &cid, &PhysicalVerification::Pending, now).await?;
-        if txn.get_database_backend() == DatabaseBackend::Postgres {
-            physical_residency::Entity::find_by_id(("hot".to_owned(), cid))
-                .lock_exclusive()
-                .one(txn)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-/// Applies a verified hot receipt at the final publication boundary.
-///
-/// The caller must already hold the publication ownership/version/lease
-/// frontiers and the hot physical row lock acquired by
-/// `prepare_hot_publication_frontier`. A verified row can be reused only when
-/// its node binding and receipt are identical; it is never rebound.
+/// Verified bindings are shared by CID and must never be rebound.
 pub(crate) async fn apply_hot_publication_verification<C: ConnectionTrait>(
     txn: &C,
     cid: &str,
@@ -82,29 +43,9 @@ pub(crate) async fn apply_hot_publication_verification<C: ConnectionTrait>(
         ));
     }
 
-    let existing = physical_residency::Entity::find_by_id((
-        KuboTier::Hot.as_db_str().to_owned(),
-        cid.to_owned(),
-    ))
-    .one(txn)
-    .await?
-    .ok_or_else(|| corrupt("hot publication frontier is missing"))?;
-    let snapshot = physical_snapshot(existing)?;
-    match snapshot.verification_state {
-        VerificationState::Pending | VerificationState::Failed => {
-            let now = database_now(txn).await?;
-            mark_physical_verified(txn, cid, node_identity, receipt, now).await
-        }
-        VerificationState::Verified
-            if snapshot.node_identity.as_deref() == Some(node_identity)
-                && snapshot.verification_receipt.as_deref() == Some(receipt) =>
-        {
-            Ok(())
-        }
-        VerificationState::Verified => {
-            Err(corrupt("conflicting hot physical verification receipt"))
-        }
-    }
+    store_hot_receipt(txn, cid, node_identity, receipt)
+        .await
+        .map(|_| ())
 }
 
 pub async fn attach_hot_in_transaction<C: ConnectionTrait>(
@@ -114,6 +55,9 @@ pub async fn attach_hot_in_transaction<C: ConnectionTrait>(
 ) -> AppResult<ResolvedVersionResidency> {
     validate_identity(identity)?;
     let (version, object) = lock_and_validate_version(txn, identity).await?;
+    if version.storage_tier != "hot" {
+        return Err(corrupt("cannot attach a hot residency to a cold version"));
+    }
     let now = database_now(txn).await?;
     attach_physical_hot(txn, &identity.cid, verification, now).await?;
 
@@ -161,6 +105,7 @@ pub async fn attach_hot_in_transaction<C: ConnectionTrait>(
     .exec_without_returning(txn)
     .await?;
 
+    crate::store::hot_unpin::reacquire(txn, &[&identity.cid]).await?;
     resolve_version_residency(txn, &identity.version_row_id).await
 }
 
@@ -171,66 +116,37 @@ pub async fn resolve_version_residency<C: ConnectionTrait>(
     if version_row_id.is_empty() {
         return Err(corrupt("empty version identity"));
     }
-    let residency = version_residency::Entity::find_by_id(version_row_id)
-        .one(db)
-        .await?
-        .ok_or_else(|| corrupt("content version has no residency"))?;
-    let version = object_version::Entity::find_by_id(version_row_id)
-        .one(db)
+    use super::{RESIDENCY_COLUMNS, RESIDENCY_JOINS, decode_residency};
+    use sea_orm::FromQueryResult;
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            format!(
+                "SELECT o.*, {RESIDENCY_COLUMNS} FROM object_versions v JOIN objects o
+            ON o.id=v.object_id AND o.bucket=v.bucket AND o.key=v.key {RESIDENCY_JOINS}
+            WHERE v.id=$1 AND v.kind='object'"
+            ),
+            [version_row_id.into()],
+        ))
         .await?
         .ok_or_else(|| corrupt("residency owner version is missing"))?;
-    if version.kind != "object" || version.object_id.as_deref() != Some(&residency.object_id) {
-        return Err(corrupt("residency owner is not the exact content version"));
-    }
-    let object = object::Entity::find_by_id(&residency.object_id)
-        .one(db)
-        .await?
-        .ok_or_else(|| corrupt("residency object is missing"))?;
-    if object.cid != residency.cid || object.bucket != version.bucket || object.key != version.key {
-        return Err(corrupt(
-            "residency identity does not match immutable object metadata",
-        ));
-    }
-
-    let tier = KuboTier::from_db_str(&residency.primary_tier)?;
-    let storage_class = StorageClass::from_db_str(&residency.storage_class)?;
-    if !matches!(
-        (tier, storage_class),
-        (KuboTier::Hot, StorageClass::Standard) | (KuboTier::Cold, StorageClass::StandardIa)
-    ) || residency.revision <= 0
-    {
-        return Err(corrupt("invalid primary residency"));
-    }
-    let physical = physical_residency::Entity::find_by_id((
-        residency.primary_tier.clone(),
-        residency.cid.clone(),
-    ))
-    .one(db)
-    .await?
-    .ok_or_else(|| corrupt("primary physical residency is missing"))?;
-    let physical = physical_snapshot(physical)?;
-
-    Ok(ResolvedVersionResidency {
-        identity: VersionResidencyIdentity::new(
-            residency.version_row_id,
-            residency.object_id,
-            residency.cid,
-        ),
-        primary: ResidencyLocation::new(tier, physical.location.cid.clone()),
-        storage_class,
-        revision: residency.revision,
-        physical,
-    })
+    decode_residency(
+        &row,
+        version_row_id,
+        &object::Model::from_query_result(&row, "")?,
+    )
 }
 
 pub async fn release_version_reference_in_transaction<C: ConnectionTrait>(
     txn: &C,
     version_row_id: &str,
 ) -> AppResult<bool> {
-    let residency = version_residency::Entity::find_by_id(version_row_id)
+    let Some(residency) = version_residency::Entity::find_by_id(version_row_id)
         .one(txn)
         .await?
-        .ok_or_else(|| corrupt("cannot release a version with no residency"))?;
+    else {
+        return Ok(false);
+    };
     let deleted = residency_reference::Entity::delete_many()
         .filter(residency_reference::Column::OwnerKind.eq(OWNER_VERSION))
         .filter(residency_reference::Column::OwnerId.eq(version_row_id))
@@ -299,6 +215,9 @@ pub async fn attach_transition_hold_in_transaction(
     )
     .exec_without_returning(txn)
     .await?;
+    if inserted == 1 && location.tier == KuboTier::Hot {
+        crate::store::hot_unpin::reacquire(txn, &[&location.cid]).await?;
+    }
     Ok(inserted == 1)
 }
 
@@ -317,6 +236,12 @@ pub async fn release_transition_hold_in_transaction(
         return Err(AppError::InvalidArgument(
             "invalid transition residency hold".to_owned(),
         ));
+    }
+    if location.tier == KuboTier::Hot {
+        crate::store::hot_unpin::release_from(txn,
+            "SELECT o.bucket,r.cid FROM residency_references r JOIN objects o ON o.id=r.object_id
+             WHERE r.owner_kind='transition' AND r.owner_id=$1 AND r.reason=$2 AND r.tier='hot' AND r.cid=$3",
+            vec![transition_id.into(), reason.as_db_str().into(), location.cid.as_str().into()]).await?;
     }
     let deleted = residency_reference::Entity::delete_many()
         .filter(residency_reference::Column::OwnerKind.eq(OWNER_TRANSITION))
@@ -392,7 +317,19 @@ pub async fn reference_summary_in_transaction(
             .filter(residency_reference::Column::Reason.eq(reason.as_db_str()))
             .count(txn)
     };
-    let retained_versions = count_reason(ReferenceReason::RetainedVersion).await?;
+    let explicit = count_reason(ReferenceReason::RetainedVersion).await?;
+    let implicit =
+        if location.tier == KuboTier::Hot {
+            txn.query_one(Statement::from_sql_and_values(txn.get_database_backend(),
+            "SELECT count(*) AS retained FROM object_versions v JOIN objects o ON o.id=v.object_id
+             WHERE v.storage_tier='hot' AND o.cid=$1 AND NOT EXISTS (
+                SELECT 1 FROM version_residencies r WHERE r.version_row_id=v.id)",
+            [location.cid.clone().into()])).await?.expect("aggregate always returns one row")
+            .try_get::<i64>("", "retained")? as u64
+        } else {
+            0
+        };
+    let retained_versions = explicit + implicit;
     let transition_staging_holds = count_reason(ReferenceReason::TransitionStaging).await?;
     let transition_cleanup_holds = count_reason(ReferenceReason::TransitionCleanupHold).await?;
 
@@ -436,46 +373,33 @@ pub async fn mark_hot_verified_in_transaction(
             "verified residency requires node identity and receipt".to_owned(),
         ));
     }
-    lock_and_validate_version(txn, identity).await?;
-    let residency = version_residency::Entity::find_by_id(&identity.version_row_id)
-        .one(txn)
-        .await?
-        .ok_or_else(|| corrupt("verification owner has no residency"))?;
-    validate_existing_version_residency(&residency, identity)?;
-    let now = database_now(txn).await?;
-    let updated = physical_residency::Entity::update_many()
-        .col_expr(
-            physical_residency::Column::VerificationState,
-            Expr::value("verified"),
-        )
-        .col_expr(
-            physical_residency::Column::NodeIdentity,
-            Expr::value(Some(node_identity.to_owned())),
-        )
-        .col_expr(
-            physical_residency::Column::VerificationReceipt,
-            Expr::value(Some(receipt.to_owned())),
-        )
-        .col_expr(
-            physical_residency::Column::VerifiedAt,
-            Expr::value(Some(now)),
-        )
-        .col_expr(physical_residency::Column::UpdatedAt, Expr::value(now))
-        .filter(physical_residency::Column::Tier.eq(KuboTier::Hot.as_db_str()))
-        .filter(physical_residency::Column::Cid.eq(&identity.cid))
-        .filter(physical_residency::Column::VerificationState.is_in(["pending", "failed"]))
-        .exec(txn)
-        .await?;
-    if updated.rows_affected == 1 {
+    let (version, _) = lock_and_validate_version(txn, identity).await?;
+    if version.storage_tier != "hot" {
+        return Err(corrupt("verification owner is no longer hot"));
+    }
+    store_hot_receipt(txn, &identity.cid, node_identity, receipt).await
+}
+
+async fn store_hot_receipt<C: ConnectionTrait>(
+    txn: &C,
+    cid: &str,
+    node_identity: &str,
+    receipt: &str,
+) -> AppResult<bool> {
+    let written = txn.execute(Statement::from_sql_and_values(txn.get_database_backend(),
+        "INSERT INTO physical_residencies(tier,cid,node_identity,verification_state,verification_receipt,verified_at,created_at,updated_at)
+         VALUES ('hot',$1,$2,'verified',$3,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+         ON CONFLICT(tier,cid) DO UPDATE SET node_identity=excluded.node_identity,
+            verification_state='verified', verification_receipt=excluded.verification_receipt,
+            verified_at=excluded.verified_at, updated_at=excluded.updated_at
+         WHERE physical_residencies.verification_state IN ('pending','failed')", [cid.into(),node_identity.into(),receipt.into()])).await?;
+    if written.rows_affected() == 1 {
         return Ok(true);
     }
-    let existing = physical_residency::Entity::find_by_id((
-        KuboTier::Hot.as_db_str().to_owned(),
-        identity.cid.clone(),
-    ))
-    .one(txn)
-    .await?
-    .ok_or_else(|| corrupt("verification physical residency is missing"))?;
+    let existing = physical_residency::Entity::find_by_id(("hot".to_owned(), cid.to_owned()))
+        .one(txn)
+        .await?
+        .ok_or_else(|| corrupt("verification physical residency is missing"))?;
     if existing.verification_state == "verified"
         && existing.node_identity.as_deref() == Some(node_identity)
         && existing.verification_receipt.as_deref() == Some(receipt)
@@ -520,30 +444,16 @@ async fn attach_physical_hot<C: ConnectionTrait>(
     verification: &PhysicalVerification,
     now: chrono::DateTime<chrono::Utc>,
 ) -> AppResult<()> {
-    let (state, node_identity, receipt, verified_at) = match verification {
-        PhysicalVerification::Pending => ("pending", None, None, None),
-        PhysicalVerification::Verified {
-            node_identity,
-            receipt,
-        } if !node_identity.is_empty() && !receipt.is_empty() => (
-            "verified",
-            Some(node_identity.clone()),
-            Some(receipt.clone()),
-            Some(now),
-        ),
-        PhysicalVerification::Verified { .. } => {
-            return Err(AppError::InvalidArgument(
-                "verified residency requires node identity and receipt".to_owned(),
-            ));
-        }
-    };
+    if matches!(verification, PhysicalVerification::Verified { .. }) {
+        return apply_hot_publication_verification(txn, cid, verification).await;
+    }
     physical_residency::Entity::insert(physical_residency::ActiveModel {
         tier: Set(KuboTier::Hot.as_db_str().to_owned()),
         cid: Set(cid.to_owned()),
-        node_identity: Set(node_identity.clone()),
-        verification_state: Set(state.to_owned()),
-        verification_receipt: Set(receipt.clone()),
-        verified_at: Set(verified_at),
+        node_identity: Set(None),
+        verification_state: Set("pending".into()),
+        verification_receipt: Set(None),
+        verified_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
     })
@@ -558,71 +468,7 @@ async fn attach_physical_hot<C: ConnectionTrait>(
     .exec_without_returning(txn)
     .await?;
 
-    let existing = physical_residency::Entity::find_by_id((
-        KuboTier::Hot.as_db_str().to_owned(),
-        cid.to_owned(),
-    ))
-    .one(txn)
-    .await?
-    .ok_or_else(|| corrupt("hot physical residency attach failed"))?;
-    match verification {
-        PhysicalVerification::Pending => physical_snapshot(existing).map(|_| ()),
-        PhysicalVerification::Verified {
-            node_identity,
-            receipt,
-        } if existing.verification_state == "verified"
-            && existing.node_identity.as_deref() == Some(node_identity)
-            && existing.verification_receipt.as_deref() == Some(receipt) =>
-        {
-            physical_snapshot(existing).map(|_| ())
-        }
-        PhysicalVerification::Verified {
-            node_identity,
-            receipt,
-        } if existing.verification_state == "pending" => {
-            mark_physical_verified(txn, cid, node_identity, receipt, now).await
-        }
-        PhysicalVerification::Verified { .. } => {
-            Err(corrupt("conflicting hot physical verification receipt"))
-        }
-    }
-}
-
-async fn mark_physical_verified<C: ConnectionTrait>(
-    txn: &C,
-    cid: &str,
-    node_identity: &str,
-    receipt: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> AppResult<()> {
-    let updated = physical_residency::Entity::update_many()
-        .col_expr(
-            physical_residency::Column::VerificationState,
-            Expr::value("verified"),
-        )
-        .col_expr(
-            physical_residency::Column::NodeIdentity,
-            Expr::value(Some(node_identity.to_owned())),
-        )
-        .col_expr(
-            physical_residency::Column::VerificationReceipt,
-            Expr::value(Some(receipt.to_owned())),
-        )
-        .col_expr(
-            physical_residency::Column::VerifiedAt,
-            Expr::value(Some(now)),
-        )
-        .col_expr(physical_residency::Column::UpdatedAt, Expr::value(now))
-        .filter(physical_residency::Column::Tier.eq(KuboTier::Hot.as_db_str()))
-        .filter(physical_residency::Column::Cid.eq(cid))
-        .filter(physical_residency::Column::VerificationState.is_in(["pending", "failed"]))
-        .exec(txn)
-        .await?;
-    if updated.rows_affected == 1 {
-        Ok(())
-    } else {
-        Err(corrupt("hot physical verification compare-and-set failed"))
-    }
+    Ok(())
 }
 
 fn validate_identity(identity: &VersionResidencyIdentity) -> AppResult<()> {

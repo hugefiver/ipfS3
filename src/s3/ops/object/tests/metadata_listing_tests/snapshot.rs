@@ -72,7 +72,7 @@ async fn listing_and_storage_class_share_snapshot_and_validate_cold_receipt() {
     .await
     .unwrap();
     db.execute_unprepared(
-        "INSERT INTO object_versions (id,bucket,key,kind,object_id,sequence,is_latest,lifecycle_age_started_at,created_at,updated_at) VALUES ('cold-version','bucket','写真/猫.png','object','cold-object',1,TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        "INSERT INTO object_versions (id,bucket,key,kind,object_id,storage_tier,sequence,is_latest,lifecycle_age_started_at,created_at,updated_at) VALUES ('cold-version','bucket','写真/猫.png','object','cold-object','cold',1,TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
     ).await.unwrap();
     let receipt = serde_json::to_string(&crate::kubo::LocalResidencyVerificationReceipt {
         cid: cid.to_owned(),

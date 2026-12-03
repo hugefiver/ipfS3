@@ -43,8 +43,8 @@ async fn behavior(db: &DatabaseConnection) {
         "UPDATE buckets SET quota_bytes=-1 WHERE name='semantics'",
         "UPDATE buckets SET quota_bytes=9223372036854775808 WHERE name='semantics'",
         "INSERT INTO object_tags(object_id,key,value) VALUES('missing','k','v')",
-        "INSERT INTO bucket_lifecycle_configs(bucket,canonical_json,revision,created_at,updated_at) VALUES('semantics','{bad',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
-        "INSERT INTO bucket_lifecycle_configs(bucket,canonical_json,revision,created_at,updated_at) VALUES('semantics','{}',0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        "UPDATE buckets SET lifecycle_json='{bad', lifecycle_revision=1, lifecycle_created_at=CURRENT_TIMESTAMP, lifecycle_updated_at=CURRENT_TIMESTAMP WHERE name='semantics'",
+        "UPDATE buckets SET lifecycle_json='{}', lifecycle_revision=0, lifecycle_created_at=CURRENT_TIMESTAMP, lifecycle_updated_at=CURRENT_TIMESTAMP WHERE name='semantics'",
         "UPDATE residency_backfill SET claim_epoch=-1",
         "UPDATE residency_backfill SET claimed_by='worker',lease_until=NULL",
     ] {
@@ -53,7 +53,7 @@ async fn behavior(db: &DatabaseConnection) {
             "accepted invalid mutation: {sql}"
         );
     }
-    db.execute_unprepared("INSERT INTO bucket_lifecycle_configs(bucket,canonical_json,revision,created_at,updated_at) VALUES('semantics','{}',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await.unwrap();
+    db.execute_unprepared("UPDATE buckets SET lifecycle_json='{}', lifecycle_revision=1, lifecycle_created_at=CURRENT_TIMESTAMP, lifecycle_updated_at=CURRENT_TIMESTAMP WHERE name='semantics'").await.unwrap();
     for (sequence, (id, version, accepted)) in [
         ("null-1", "NULL", true),
         ("null-2", "NULL", false),
@@ -88,7 +88,7 @@ async fn behavior(db: &DatabaseConnection) {
     let row = db
         .query_one(Statement::from_string(
             db.get_database_backend(),
-            "SELECT COUNT(*) AS n FROM bucket_lifecycle_configs",
+            "SELECT COUNT(*) AS n FROM buckets WHERE lifecycle_revision IS NOT NULL",
         ))
         .await
         .unwrap()

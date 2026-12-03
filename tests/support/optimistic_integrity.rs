@@ -76,13 +76,12 @@ async fn exercise(db: sea_orm::DatabaseConnection, trace: SqlTrace) {
     assert_eq!(put.status(), StatusCode::OK);
     assert_put_cid_headers(&put, TEST_CID);
     let put_sql = trace.take("first PUT after initialization", true);
-    let lease_releases = put_sql
-        .iter()
-        .filter(|sql| sql.starts_with("DELETE FROM \"standard_mutation_leases\""))
-        .count();
-    assert_eq!(
-        lease_releases, 1,
-        "only publication should release the lease"
+    assert!(
+        put_sql
+            .iter()
+            .all(|sql| !sql.contains("standard_mutation_leases")
+                && !sql.contains("import_destinations")),
+        "plain PUT must not reserve import ownership"
     );
     let put =
         signed_put_with_tagging(&harness, "warm.txt", b"body".to_vec(), "ipfs-s3%3Apin=true").await;

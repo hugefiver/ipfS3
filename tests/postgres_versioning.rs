@@ -552,34 +552,40 @@ async fn postgres_current_object_versioning_schema_has_indexes_and_checks() {
                 "updated_at".to_owned(),
                 "timestamp with time zone".to_owned(),
             ),
+            (
+                "object_versions".to_owned(),
+                "storage_tier".to_owned(),
+                "text".to_owned(),
+            ),
         ]
     );
     let indexes = fixture
         .db
         .query_all(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT indexname FROM pg_indexes \
-             WHERE schemaname = current_schema() AND tablename = 'object_versions'",
+            "SELECT c.relname AS indexname, i.indisunique FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             WHERE i.indrelid = 'object_versions'::regclass",
         ))
         .await
         .unwrap()
         .into_iter()
-        .map(|row| row.try_get::<String>("", "indexname").unwrap())
-        .collect::<Vec<_>>();
+        .map(|row| {
+            (
+                row.try_get::<String>("", "indexname").unwrap(),
+                row.try_get::<bool>("", "indisunique").unwrap(),
+            )
+        })
+        .collect::<HashMap<_, _>>();
     for index in [
         "uq_object_versions_latest",
         "uq_object_versions_sequence",
         "uq_object_versions_null_slot",
         "uq_object_versions_public_id",
-        "idx_object_versions_exact",
-        "idx_object_versions_key_order",
-        "idx_object_versions_bucket_order",
     ] {
-        assert!(
-            indexes.contains(&index.to_owned()),
-            "missing PostgreSQL index {index}"
-        );
+        assert_eq!(indexes.get(index), Some(&true), "unique index {index}");
     }
+    assert!(!indexes.contains_key("idx_object_versions_bucket_order"));
     assert_check_rejected(
         &fixture.db,
         "UPDATE buckets SET versioning_status = 'enabled' WHERE name = 'versioning-bucket'",
@@ -1037,16 +1043,11 @@ async fn postgres_synchronized_publish_exact_delete_tag_serializes_without_deadl
         .iter()
         .find(|version| version.is_latest)
         .expect("serialized race must retain one latest version");
-    let projections = object::Entity::find()
-        .filter(object::Column::Bucket.eq("versioning-bucket"))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
-        .all(&fixture.db)
+    let current = store::object::get_latest(&fixture.db, "versioning-bucket", key)
         .await
         .unwrap();
-    assert_eq!(projections.len(), 1);
     assert_eq!(
-        projections[0].id,
+        current.id,
         latest
             .object_id
             .as_deref()
@@ -1707,13 +1708,49 @@ async fn postgres_http_marker_restore_then_suspended_replacement_preserves_all_v
             object_two.id != object_four.id && object_two.cid == object_four.cid,
             "O2 and O4 must be distinct rows with the same CID"
         );
-        assert!(
-            !object_one.is_latest
-                && !object_two.is_latest
-                && !object_three.is_latest
-                && object_four.is_latest,
-            "only O4 must be the current immutable object"
-        );
+        let current = store::object::get_latest(test_state.store.db(), "versioning-bucket", KEY)
+            .await
+            .unwrap();
+        assert_eq!(current.id, object_four.id);
+        let legacy_key = format!("{KEY}/legacy");
+        store::object::upsert(
+            test_state.store.db(),
+            "legacy-listing",
+            "versioning-bucket",
+            &legacy_key,
+            "bafy-legacy-listing",
+            1,
+            None,
+            "bafy-legacy-listing",
+            None,
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let page = store::object::list(
+            test_state.store.db(),
+            "versioning-bucket",
+            Some(KEY),
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page[0].id, object_four.id);
+        let next_page = store::object::list(
+            test_state.store.db(),
+            "versioning-bucket",
+            Some(KEY),
+            Some(&page[0].key),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_page[0].id, "legacy-listing");
+        assert!(objects.iter().all(|object| !object.is_latest));
         let referenced_object_ids = rows
             .iter()
             .filter_map(|row| row.object_id.as_deref())

@@ -8,7 +8,15 @@ UPDATE buckets SET quota_bytes = 1073741824 WHERE name = 'paste';
 SELECT name, used_bytes, quota_bytes FROM buckets WHERE name = 'paste';
 ```
 
-Use a nonnegative integer for `quota_bytes`. Set it to `0` to stop net growth or `NULL` to remove the limit. The change takes effect when the SQL transaction commits. Lowering a limit leaves existing objects readable and allows deletions, smaller replacements and writes with no net growth. `used_bytes` is maintained by the gateway; read it for reporting and change only `quota_bytes`.
+Use a nonnegative integer for `quota_bytes`. Set it to `0` to stop net growth or `NULL` to remove the limit. The change takes effect when the SQL transaction commits. Lowering a limit leaves existing objects readable and allows deletions, smaller replacements and writes with no net growth. Change only `quota_bytes`. While the limit is `NULL`, `used_bytes` is not maintained: it can be zero or a historical count. Enabling a limit recalculates usage from all addressable versions before the update commits, including publications that finished while it waited. No write shutdown is required. Use PostgreSQL `READ COMMITTED` (the default) to enable a quota; `REPEATABLE READ` and `SERIALIZABLE` cannot refresh an earlier snapshot and reject this change.
+
+To read an unlimited bucket's actual logical usage at the query's snapshot without changing its quota, sum the published versions:
+
+```sql
+SELECT COALESCE(SUM(o.size), 0) AS live_used_bytes
+FROM object_versions v JOIN objects o ON o.id = v.object_id
+WHERE v.bucket = 'paste' AND v.kind = 'object';
+```
 
 ## What counts
 
@@ -18,6 +26,6 @@ A completed multipart upload counts only the selected parts' combined plaintext 
 
 ## When the limit is enforced
 
-PUT, CopyObject, import, multipart completion and ZIP publication settle the net change in their metadata transaction. Concurrent gateways sharing the database use the same bucket lock. A publication that reaches the exact limit succeeds. A positive net change above the limit returns S3 `QuotaExceeded` (HTTP 403); no new S3 versions become visible, and the previous versions and usage remain intact. Asynchronous imports record terminal failure `quota_exceeded`.
+For a quota-enabled bucket, PUT, CopyObject, import, multipart completion and ZIP publication settle their net byte change against the bucket counter in the same transaction that publishes the versions. Concurrent gateways cannot spend the same remaining quota twice. A publication that reaches the exact limit succeeds. A positive net change above the limit returns S3 `QuotaExceeded` (HTTP 403); no new S3 versions become visible, and the previous versions and usage remain intact. Asynchronous imports record terminal failure `quota_exceeded`.
 
-The quota protects published metadata, not upload bandwidth or physical Kubo space: content may already have reached Kubo before publication is rejected. Keep request-size and ZIP extraction limits for those resources. The gateway updates usage with each publication or deletion, without scanning the bucket.
+The quota protects published metadata, not upload bandwidth or physical Kubo space: content may already have reached Kubo before publication is rejected. Keep request-size and ZIP extraction limits for those resources. Once a limit is active, publications and deletions update usage by their net byte change without scanning the bucket.

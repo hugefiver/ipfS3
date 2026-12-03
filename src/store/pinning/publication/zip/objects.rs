@@ -1,9 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set, Statement,
-    sea_query::{CaseStatement, Expr, OnConflict},
+    sea_query::{CaseStatement, Expr},
 };
 use uuid::Uuid;
 
@@ -13,12 +13,8 @@ use crate::{
     pinning::zip_policy::{
         CapturedZipIntent, ZipBoundOutput, ZipSelectedLease, select_zip_intents,
     },
-    residency::{KuboTier, ReferenceReason, StorageClass},
     store::{
-        entities::{
-            object, object_tag, object_version, physical_residency, residency_reference,
-            version_residency,
-        },
+        entities::{object, object_tag, object_version},
         object_version::{BucketVersioningState, NULL_VERSION_ID, PublicationResult},
         zip::{VersionBinding, binding_for_published_object, publication_lease::PublicationLease},
     },
@@ -107,7 +103,6 @@ pub(super) async fn write_set<'a>(
     maintenance: &mut PublicationLease<'_>,
 ) -> AppResult<WrittenSet<'a>> {
     let existing = existing_keys(tx, bucket, &ordered, maintenance).await?;
-    prepare_hot_physical(tx, &ordered, now, maintenance).await?;
 
     let paths: HashMap<_, _> = manifest
         .successful
@@ -124,9 +119,13 @@ pub(super) async fn write_set<'a>(
         let path = paths.get(object.key.as_str()).copied();
         let (row_id, result) = if existing.contains(&object.key) {
             maintenance.checkpoint(tx).await?;
-            let (result, delta) =
-                super::super::write_object_version_and_update_lifecycle(tx, object, state, now)
+            let current =
+                crate::store::object_version::lock_current_row(tx, &object.bucket, &object.key)
                     .await?;
+            let (result, delta) = super::super::write_object_version_and_update_lifecycle(
+                tx, object, state, now, current,
+            )
+            .await?;
             net_bytes += i128::from(delta);
             let binding =
                 binding_for_published_object(tx, path.unwrap_or("source"), &object.id).await?;
@@ -226,7 +225,7 @@ async fn existing_keys(
         // Older objects can have a current object row without a version index row.
         let sql = format!(
             "SELECT key FROM object_versions WHERE bucket = $1 AND key IN ({slots}) \
-             UNION SELECT key FROM objects WHERE bucket = $1 AND key IN ({slots}) AND is_latest = TRUE"
+             UNION SELECT o.key FROM objects o WHERE o.bucket = $1 AND o.key IN ({slots}) AND o.is_latest = TRUE AND NOT EXISTS (SELECT 1 FROM object_versions v WHERE v.bucket=o.bucket AND v.key=o.key)"
         );
         let values =
             std::iter::once(bucket.into()).chain(chunk.iter().map(|o| o.key.as_str().into()));
@@ -244,49 +243,6 @@ async fn existing_keys(
     Ok(keys)
 }
 
-async fn prepare_hot_physical(
-    tx: &DatabaseTransaction,
-    ordered: &[&PublicationObject],
-    now: DateTime<Utc>,
-    maintenance: &mut PublicationLease<'_>,
-) -> AppResult<()> {
-    let cids = ordered
-        .iter()
-        .map(|o| o.cid.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    for chunk in cids.chunks(SQL_PARAMS / 8) {
-        maintenance.checkpoint(tx).await?;
-        physical_residency::Entity::insert_many(chunk.iter().map(|cid| {
-            physical_residency::ActiveModel {
-                tier: Set(KuboTier::Hot.as_db_str().to_owned()),
-                cid: Set((*cid).to_owned()),
-                node_identity: Set(None),
-                verification_state: Set("pending".to_owned()),
-                verification_receipt: Set(None),
-                verified_at: Set(None),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-        }))
-        // PostgreSQL locks conflicts in the same CID order as new rows, without
-        // changing an existing physical verification receipt or timestamp.
-        .on_conflict(
-            OnConflict::columns([
-                physical_residency::Column::Tier,
-                physical_residency::Column::Cid,
-            ])
-            .update_column(physical_residency::Column::UpdatedAt)
-            .action_and_where(Expr::cust("FALSE"))
-            .to_owned(),
-        )
-        .exec_without_returning(tx)
-        .await?;
-    }
-    Ok(())
-}
-
 async fn insert_new_objects(
     tx: &DatabaseTransaction,
     fresh: &[NewObject<'_>],
@@ -296,6 +252,11 @@ async fn insert_new_objects(
 ) -> AppResult<()> {
     for chunk in fresh.chunks(SQL_PARAMS / 14) {
         maintenance.checkpoint(tx).await?;
+        let cids = chunk
+            .iter()
+            .map(|row| row.object.cid.as_str())
+            .collect::<Vec<_>>();
+        crate::store::hot_unpin::reacquire(tx, &cids).await?;
         object::Entity::insert_many(chunk.iter().map(|planned| {
             let row = planned.object;
             object::ActiveModel {
@@ -311,7 +272,7 @@ async fn insert_new_objects(
                 key_wrap: Set(row.key_wrap.clone()),
                 sse_c_key_fingerprint: Set(row.sse_c_key_fingerprint.clone()),
                 multipart: Set(row.multipart),
-                is_latest: Set(true),
+                is_latest: Set(false),
                 created_at: Set(now),
             }
         }))
@@ -326,40 +287,13 @@ async fn insert_new_objects(
                 kind: Set("object".to_owned()),
                 object_id: Set(Some(planned.object.id.clone())),
                 pin_decision: Set(decisions.remove(&planned.row_id)),
+                storage_tier: Set("hot".into()),
                 sequence: Set(1),
                 is_latest: Set(true),
                 lifecycle_age_started_at: Set(now),
                 became_noncurrent_at: Set(None),
                 created_at: Set(now),
                 updated_at: Set(now),
-            }
-        }))
-        .exec_without_returning(tx)
-        .await?;
-        version_residency::Entity::insert_many(chunk.iter().map(|row| {
-            version_residency::ActiveModel {
-                version_row_id: Set(row.row_id.clone()),
-                object_id: Set(row.object.id.clone()),
-                primary_tier: Set(KuboTier::Hot.as_db_str().to_owned()),
-                storage_class: Set(StorageClass::Standard.as_db_str().to_owned()),
-                cid: Set(row.object.cid.clone()),
-                revision: Set(1),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-        }))
-        .exec_without_returning(tx)
-        .await?;
-        residency_reference::Entity::insert_many(chunk.iter().map(|row| {
-            residency_reference::ActiveModel {
-                owner_kind: Set("version".to_owned()),
-                owner_id: Set(row.row_id.clone()),
-                reason: Set(ReferenceReason::RetainedVersion.as_db_str().to_owned()),
-                version_row_id: Set(row.row_id.clone()),
-                object_id: Set(row.object.id.clone()),
-                tier: Set(KuboTier::Hot.as_db_str().to_owned()),
-                cid: Set(row.object.cid.clone()),
-                created_at: Set(now),
             }
         }))
         .exec_without_returning(tx)

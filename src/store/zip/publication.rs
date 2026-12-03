@@ -13,7 +13,10 @@ use super::{
 };
 use crate::{
     error::{AppError, AppResult},
-    store::entities::{object_version, zip_batch, zip_manifest_entry, zip_root_reference},
+    store::{
+        entities::{object_version, zip_batch, zip_manifest_entry, zip_root_reference},
+        multipart::v2_zip::{CompletionIntake, read_completion},
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -307,7 +310,7 @@ pub(super) async fn verify_root_retry_binding(
     };
     let terminal = batch.terminal_result.as_deref().ok_or_else(attention)?;
     let execution = super::execution::read(tx, &batch.id).await?;
-    let intake = crate::store::multipart::v2_zip::read_by_upload(tx, &batch.id).await?;
+    let intake = read_completion(tx, &batch.id).await?;
     if let Some(execution) = &execution {
         if execution.state != "completed"
             || execution.source != batch.source
@@ -357,24 +360,17 @@ pub(super) async fn verify_root_retry_binding(
         // Absence is not historical proof. The MPU legacy branch below still
         // requires its native original Complete/prepared-archive binding.
     }
-    verify_archive_binding(tx, batch, terminal, batch.source_published).await?;
-    if batch.source == "mpu" && intake.is_some() {
-        let backend = tx.get_database_backend();
-        let sql = if backend == DatabaseBackend::Postgres {
-            "SELECT part_contract,response_xml,response_headers FROM zip_v2_mpu_completions WHERE upload_id=$1"
-        } else {
-            "SELECT part_contract,response_xml,response_headers FROM zip_v2_mpu_completions WHERE upload_id=?"
-        };
-        let receipt = tx
-            .query_one(sea_orm::Statement::from_sql_and_values(
-                backend,
-                sql,
-                [batch.id.clone().into()],
-            ))
-            .await?
-            .ok_or_else(attention)?;
+    verify_archive_evidence(
+        tx,
+        batch,
+        terminal,
+        batch.source_published,
+        intake.as_ref().zip(execution.as_ref()),
+    )
+    .await?;
+    if let Some(receipt) = intake {
         let parts: Vec<serde_json::Value> =
-            serde_json::from_str(&receipt.try_get::<String>("", "part_contract")?)
+            serde_json::from_str(receipt.part_contract.as_deref().ok_or_else(attention)?)
                 .map_err(|_| attention())?;
         let number =
             |part: &serde_json::Value| part.get("part_number").and_then(serde_json::Value::as_i64);
@@ -387,12 +383,8 @@ pub(super) async fn verify_root_retry_binding(
         {
             return Err(attention());
         }
-        let xml = receipt
-            .try_get::<Option<String>>("", "response_xml")?
-            .ok_or_else(attention)?;
-        let headers = receipt
-            .try_get::<Option<String>>("", "response_headers")?
-            .ok_or_else(attention)?;
+        let xml = receipt.response_xml.ok_or_else(attention)?;
+        let headers = receipt.response_headers.ok_or_else(attention)?;
         let headers: std::collections::BTreeMap<String, String> =
             serde_json::from_str(&headers).map_err(|_| attention())?;
         if xml.is_empty() || headers.get("x-ipfs-s3-zip-batch-id") != Some(&batch.id) {
@@ -434,15 +426,39 @@ async fn verify_archive_binding(
     terminal_result: &str,
     source_published: bool,
 ) -> AppResult<()> {
+    if batch.source != "mpu" {
+        return Ok(());
+    }
+    if let Some(intake) = read_completion(tx, &batch.id).await? {
+        let execution = super::execution::read(tx, &batch.id)
+            .await?
+            .ok_or_else(stale)?;
+        verify_archive_evidence(
+            tx,
+            batch,
+            terminal_result,
+            source_published,
+            Some((&intake, &execution)),
+        )
+        .await
+    } else {
+        verify_archive_evidence(tx, batch, terminal_result, source_published, None).await
+    }
+}
+
+async fn verify_archive_evidence(
+    tx: &DatabaseTransaction,
+    batch: &zip_batch::Model,
+    terminal_result: &str,
+    source_published: bool,
+    v2: Option<(&CompletionIntake, &super::execution::Snapshot)>,
+) -> AppResult<()> {
     if batch.source == "mpu" {
         // ZIP v2 MPU binds the verified CAT/add EOF to its execution row. A
         // source publication is authorized only by its admitted exact guard;
         // outputs-only must never turn this into an implicit source write.
-        if let Some(intake) = crate::store::multipart::v2_zip::read_by_upload(tx, &batch.id).await?
-        {
-            let execution = crate::store::zip::execution::read(tx, &batch.id)
-                .await?
-                .ok_or_else(stale)?;
+        if let Some((completion, execution)) = v2 {
+            let intake = &completion.record;
             let marker: serde_json::Value =
                 serde_json::from_str(terminal_result).map_err(|_| stale())?;
             let options = intake.options().map_err(|_| stale())?;
@@ -511,7 +527,7 @@ async fn verify_archive_binding(
                     &[],
                 )
                 .await?;
-                crate::store::multipart::v2_zip::verify_published_source(tx, &execution, &marker)
+                crate::store::multipart::v2_zip::verify_published_source(tx, execution, &marker)
                     .await?;
             } else if !source_published
                 && [
@@ -555,32 +571,12 @@ async fn verify_archive_binding(
                     return Err(stale());
                 }
             }
-            let backend = tx.get_database_backend();
-            let sql = if backend == DatabaseBackend::Postgres {
-                "SELECT owner,token,execution_id,bucket,archive_key,part_contract,response_xml FROM zip_v2_mpu_completions WHERE upload_id=$1"
-            } else {
-                "SELECT owner,token,execution_id,bucket,archive_key,part_contract,response_xml FROM zip_v2_mpu_completions WHERE upload_id=?"
-            };
-            let row = tx
-                .query_one(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    sql,
-                    [batch.id.clone().into()],
-                ))
-                .await?
-                .ok_or_else(stale)?;
-            if row.try_get::<String>("", "owner")? != intake.owner
-                || row.try_get::<String>("", "token")? != intake.token
-                || row.try_get::<String>("", "execution_id")? != intake.execution_id
-                || row.try_get::<String>("", "bucket")? != intake.bucket
-                || row.try_get::<String>("", "archive_key")? != intake.archive_key
-                || row.try_get::<String>("", "part_contract")?.is_empty()
+            if completion.part_contract.is_none()
                 || (execution.state == "admitted"
                     && (intake.active_upload_id.as_deref() != Some(batch.id.as_str())
-                        || row.try_get::<Option<String>>("", "response_xml")?.is_some()))
+                        || completion.response_xml.is_some()))
                 || (execution.state == "completed"
-                    && (intake.active_upload_id.is_some()
-                        || row.try_get::<Option<String>>("", "response_xml")?.is_none()))
+                    && (intake.active_upload_id.is_some() || completion.response_xml.is_none()))
             {
                 return Err(stale());
             }
@@ -659,6 +655,11 @@ pub(crate) async fn publish_locked(
         lease.checkpoint(tx).await?;
     }
     let (status, error, cid) = root_fields(tx, batch, outcome, successes, failures, None).await?;
+    if let Some(old) = batch.root_cid.as_deref()
+        && Some(old) != cid.as_deref()
+    {
+        crate::store::hot_unpin::enqueue(tx, &batch.bucket, old).await?;
+    }
     use sea_orm::sea_query::Expr;
     let changed = zip_batch::Entity::update_many()
         .col_expr(zip_batch::Column::State, Expr::value("published"))
@@ -685,6 +686,20 @@ pub(crate) async fn publish_locked(
     if changed.rows_affected != 1 {
         return Err(stale());
     }
+    let input = crate::store::hot_unpin::legacy_input_cid(tx.get_database_backend());
+    let archive = serde_json::from_str::<serde_json::Value>(terminal_result)
+        .ok()
+        .and_then(|v| {
+            v.get("archive_cid")
+                .and_then(|cid| cid.as_str())
+                .map(str::to_owned)
+        });
+    crate::store::hot_unpin::release_from(tx, &format!(
+        "SELECT b.bucket,{input} AS cid FROM zip_batches b WHERE b.id=$1
+         UNION ALL SELECT b.bucket,CAST($2 AS TEXT) FROM zip_batches b WHERE b.id=$1
+         UNION ALL SELECT b.bucket,r.prepared_archive_cid FROM zip_mpu_replays r JOIN zip_batches b ON b.id=r.batch_id WHERE b.id=$1
+         UNION ALL SELECT b.bucket,m.cid FROM zip_manifest_entries m JOIN zip_batches b ON b.id=m.batch_id
+         WHERE b.id=$1 AND m.version_row_id IS NULL"), vec![batch.id.as_str().into(),archive.into()]).await?;
     Ok(())
 }
 

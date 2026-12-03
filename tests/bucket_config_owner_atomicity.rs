@@ -111,7 +111,7 @@ async fn cors_stale_owner_write_waiting_on_bucket_lock_cannot_modify_recreated_b
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
     }
-    .insert(&replacement)
+    .update(&replacement)
     .await
     .unwrap();
     replacement.commit().await.unwrap();
@@ -164,7 +164,7 @@ async fn lifecycle_owner_and_configuration_read_share_one_snapshot_during_recrea
         updated_at: Set(Utc::now()),
         last_scanned_at: Set(None),
     }
-    .insert(&replacement)
+    .update(&replacement)
     .await
     .unwrap();
 
@@ -217,7 +217,7 @@ async fn cors_owner_and_configuration_read_share_one_snapshot_during_recreation(
         created_at: Set(Utc::now()),
         updated_at: Set(Utc::now()),
     }
-    .insert(&replacement)
+    .update(&replacement)
     .await
     .unwrap();
 
@@ -276,7 +276,7 @@ async fn lifecycle_stale_owner_delete_waiting_on_bucket_lock_cannot_modify_recre
         updated_at: Set(Utc::now()),
         last_scanned_at: Set(None),
     }
-    .insert(&replacement)
+    .update(&replacement)
     .await
     .unwrap();
     replacement.commit().await.unwrap();

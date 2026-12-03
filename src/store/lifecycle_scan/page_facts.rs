@@ -41,9 +41,13 @@ impl PageFacts {
                 residencies.insert(row.version_row_id.clone(), row);
             }
         }
-        let locations: Vec<_> = residencies
-            .values()
-            .map(|row| (row.primary_tier.clone(), row.cid.clone()))
+        let locations: Vec<_> = rows
+            .iter()
+            .filter_map(|(row, object)| {
+                object
+                    .as_ref()
+                    .map(|o| (row.storage_tier.clone(), o.cid.clone()))
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -91,56 +95,36 @@ impl PageFacts {
                 "lifecycle content owner mismatch".to_owned(),
             ));
         }
-        let Some(residency) = self.residencies.get(&row.id) else {
-            return Ok((Some(StorageClass::Standard), false));
+        let tier = KuboTier::from_db_str(&row.storage_tier)?;
+        let storage_class = match tier {
+            KuboTier::Hot => StorageClass::Standard,
+            KuboTier::Cold => StorageClass::StandardIa,
         };
-        if row.id.is_empty() {
-            return Err(corrupt("empty version identity"));
+        let residency = self.residencies.get(&row.id);
+        if let Some(residency) = residency {
+            if residency.object_id != object.id
+                || residency.cid != object.cid
+                || residency.primary_tier != row.storage_tier
+                || residency.storage_class != storage_class.as_db_str()
+                || residency.revision <= 0
+            {
+                return Err(corrupt(
+                    "residency identity does not match version metadata",
+                ));
+            }
+        } else if tier == KuboTier::Cold {
+            return Err(corrupt("cold version has no published residency"));
         }
-        if row.object_id.as_deref() != Some(&residency.object_id) {
-            return Err(corrupt("residency owner is not the exact content version"));
-        }
-        if object.cid != residency.cid {
-            return Err(corrupt(
-                "residency identity does not match immutable object metadata",
-            ));
-        }
-        let tier = KuboTier::from_db_str(&residency.primary_tier)?;
-        let storage_class = StorageClass::from_db_str(&residency.storage_class)?;
-        if !matches!(
-            (tier, storage_class),
-            (KuboTier::Hot, StorageClass::Standard) | (KuboTier::Cold, StorageClass::StandardIa)
-        ) || residency.revision <= 0
-        {
-            return Err(corrupt("invalid primary residency"));
-        }
-        let physical = self
+        let verification = match self
             .physical
-            .get(&(residency.primary_tier.clone(), residency.cid.clone()))
-            .ok_or_else(|| corrupt("primary physical residency is missing"))?;
-        KuboTier::from_db_str(&physical.tier)?;
-        let verification = VerificationState::from_db_str(&physical.verification_state)?;
-        let valid_shape = match verification {
-            VerificationState::Verified => {
-                physical
-                    .node_identity
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-                    && physical
-                        .verification_receipt
-                        .as_deref()
-                        .is_some_and(|value| !value.is_empty())
-                    && physical.verified_at.is_some()
+            .get(&(row.storage_tier.clone(), object.cid.clone()))
+        {
+            Some(physical) => {
+                crate::store::residency::physical_snapshot(physical.clone())?.verification_state
             }
-            VerificationState::Pending | VerificationState::Failed => {
-                physical.node_identity.is_none()
-                    && physical.verification_receipt.is_none()
-                    && physical.verified_at.is_none()
-            }
+            None if residency.is_none() => VerificationState::Pending,
+            None => return Err(corrupt("primary physical residency is missing")),
         };
-        if !valid_shape {
-            return Err(corrupt("invalid physical verification shape"));
-        }
         Ok((
             Some(storage_class),
             tier == KuboTier::Hot && verification == VerificationState::Verified,

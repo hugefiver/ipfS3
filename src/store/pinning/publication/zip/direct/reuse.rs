@@ -134,11 +134,10 @@ async fn authorized(
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("SELECT o.id, o.key, o.cid, o.size, p.verification_state, p.node_identity
-            FROM objects o JOIN object_versions v ON v.object_id = o.id AND v.is_latest = TRUE AND v.kind = 'object'
-            JOIN version_residencies r ON r.version_row_id = v.id AND r.object_id = o.id AND r.cid = o.cid AND r.primary_tier = 'hot'
-            JOIN physical_residencies p ON p.tier = 'hot' AND p.cid = o.cid
-            WHERE o.id > $1 AND o.bucket = $2 AND o.cid IN ({slots}) AND o.is_latest = TRUE AND o.encrypted = FALSE AND p.verification_state IN ('pending', 'verified')
+        let sql = format!("SELECT o.id, o.key, o.cid, o.size, COALESCE(p.verification_state,'pending') AS verification_state, p.node_identity
+            FROM objects o JOIN object_versions v ON v.object_id = o.id AND v.bucket = o.bucket AND v.key = o.key AND v.is_latest = TRUE AND v.kind = 'object' AND v.storage_tier = 'hot'
+            LEFT JOIN physical_residencies p ON p.tier = 'hot' AND p.cid = o.cid
+            WHERE o.id > $1 AND o.bucket = $2 AND o.cid IN ({slots}) AND o.encrypted = FALSE AND (p.cid IS NULL OR p.verification_state IN ('pending', 'verified'))
             ORDER BY o.id LIMIT 256");
         let mut cursor = String::new();
         let mut found_spellings = 0;

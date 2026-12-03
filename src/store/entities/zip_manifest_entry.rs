@@ -13,6 +13,8 @@ pub struct Model {
     pub version_row_id: Option<String>,
     pub error_code: Option<String>,
     pub created_at: DateTimeUtc,
+    pub execution_id: Option<String>,
+    pub v2_created_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

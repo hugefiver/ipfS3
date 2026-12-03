@@ -6,8 +6,8 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, JoinType,
-    QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    FromQueryResult, QueryFilter, QuerySelect, TransactionTrait,
     sea_query::{Expr, Iden},
 };
 
@@ -97,9 +97,7 @@ pub(super) async fn get_for_path(
         Column::CreatedAt,
         Column::UpdatedAt,
     ];
-    let mut query = import_job::Entity::find_state()
-        .select_only()
-        .join(JoinType::InnerJoin, import_job::Relation::Request.def());
+    let mut query = import_job::Entity::find().select_only();
     let mut hot_large = Vec::new();
     for column in hot_columns {
         let limit = match column {
@@ -131,7 +129,7 @@ pub(super) async fn get_for_path(
     let mut large = Vec::new();
     for column in columns {
         let name = Iden::to_string(&column);
-        let field = format!("import_job_requests.\"{name}\"");
+        let field = format!("import_jobs.\"{name}\"");
         let bytes = if backend == DatabaseBackend::Sqlite {
             format!("length(CAST({field} AS BLOB))")
         } else {

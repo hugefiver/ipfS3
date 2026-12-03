@@ -16,10 +16,7 @@ use crate::{
     import::{ImportClaim, ImportFailure, ImportPhase, ImportProgress, ImportSource, ImportState},
     pinning::decision::ExtensionDecision,
     pinning::tags::{ObjectTag, ZipRootCapture, validate_tag_set},
-    store::{
-        entities::{import_job, import_job_request},
-        import::lease_clock,
-    },
+    store::{entities::import_job, import::lease_clock},
 };
 
 const STATE_QUEUED: &str = "queued";
@@ -136,7 +133,7 @@ pub(crate) async fn find_idempotent<C: ConnectionTrait>(
     } else {
         "octet_length(id)"
     };
-    let mut query = import_job::Entity::find_state()
+    let mut query = import_job::Entity::find()
         .select_only()
         .column_as(
             Expr::cust(format!("CASE WHEN {bytes}<=65536 THEN id END")),
@@ -218,11 +215,17 @@ pub(crate) async fn insert_queued_with_zip_intent<C: ConnectionTrait>(
         .transpose()?
         .flatten();
     let (source_type, source_value) = canonical_source(request.source)?;
+    if source_type == "cid" {
+        crate::store::hot_unpin::reacquire(txn, &[&source_value]).await?;
+    }
     let metadata_json = deterministic_metadata_json(&request.metadata)?;
     let tags_json = deterministic_tags_json(request.tags)?;
     let id = request.id.clone();
-    let frozen = import_job_request::ActiveModel {
-        job_id: Set(id.clone()),
+    import_job::Entity::insert(import_job::ActiveModel {
+        id: Set(request.id),
+        bucket: Set(request.bucket),
+        key: Set(request.key),
+        source_type: Set(source_type),
         source_value: Set(source_value),
         object_content_type: Set(request.object_content_type),
         metadata_json: Set(metadata_json),
@@ -235,12 +238,6 @@ pub(crate) async fn insert_queued_with_zip_intent<C: ConnectionTrait>(
             .map(|capture| {
                 serde_json::to_string(&capture).expect("ZIP root capture is serializable")
             })),
-    };
-    import_job::Entity::insert(import_job::ActiveModel {
-        id: Set(request.id),
-        bucket: Set(request.bucket),
-        key: Set(request.key),
-        source_type: Set(source_type),
         request_fingerprint: Set(request.request_fingerprint),
         client_token: Set(request.client_token),
         state: Set(STATE_QUEUED.to_owned()),
@@ -267,11 +264,9 @@ pub(crate) async fn insert_queued_with_zip_intent<C: ConnectionTrait>(
         created_at: Set(now),
         updated_at: Set(now),
         completed_at: Set(None),
-        ..Default::default()
     })
     .exec(txn)
     .await?;
-    import_job_request::Entity::insert(frozen).exec(txn).await?;
 
     load_one_payload(txn, id).await
 }
@@ -357,7 +352,7 @@ async fn claim_due_in_transaction<C: ConnectionTrait>(
     } else {
         "octet_length(id)<=1024"
     };
-    let mut query = import_job::Entity::find_state()
+    let mut query = import_job::Entity::find()
         .select_only()
         .columns([import_job::Column::Id, import_job::Column::SourceType])
         .filter(due_claim_condition(now))
@@ -399,7 +394,7 @@ async fn claim_due_in_transaction<C: ConnectionTrait>(
     };
     for (_, id) in claimed {
         if let Some(reason) = invalid.get(&id) {
-            let (attempts, epoch, bucket) = import_job::Entity::find_state()
+            let (attempts, epoch, bucket) = import_job::Entity::find()
                 .select_only()
                 .columns([
                     import_job::Column::Attempts,
@@ -482,11 +477,10 @@ async fn payload_pages<C: ConnectionTrait>(
     let measures = import_job::Column::iter()
         .map(|column| {
             let name = column.to_string();
-            let table = if column.is_request() { "r" } else { "j" };
             let bytes = if db.get_database_backend() == DatabaseBackend::Sqlite {
-                format!("length(CAST({table}.\"{name}\" AS BLOB))")
+                format!("length(CAST(\"{name}\" AS BLOB))")
             } else {
-                format!("octet_length(CAST({table}.\"{name}\" AS TEXT))")
+                format!("octet_length(CAST(\"{name}\" AS TEXT))")
             };
             (column.is_request(), format!("COALESCE({bytes},0)"))
         })
@@ -502,11 +496,6 @@ async fn payload_pages<C: ConnectionTrait>(
         .map(|(_, expression)| expression.clone())
         .collect::<Vec<_>>()
         .join("+");
-    let lock = if db.get_database_backend() == DatabaseBackend::Postgres {
-        " FOR SHARE OF r"
-    } else {
-        ""
-    };
     let mut pages = PayloadPages::default();
     let mut resident = 0_i64;
     for group in claimed.chunks(256) {
@@ -525,7 +514,7 @@ async fn payload_pages<C: ConnectionTrait>(
             "octet_length(j.id)"
         };
         let rows = db.query_all(Statement::from_sql_and_values(db.get_database_backend(),
-            format!("SELECT CASE WHEN {id_bytes}<=65536 THEN j.id END AS id,CAST(({lengths}) AS BIGINT) AS bytes,CAST(({hot_lengths}) AS BIGINT) AS hot_bytes FROM import_jobs j JOIN import_job_requests r ON r.job_id=j.id WHERE j.id IN ({slots}){lock}"),
+            format!("SELECT CASE WHEN {id_bytes}<=65536 THEN j.id END AS id,CAST(({lengths}) AS BIGINT) AS bytes,CAST(({hot_lengths}) AS BIGINT) AS hot_bytes FROM import_jobs j WHERE j.id IN ({slots})"),
             group.iter().map(|(_, id)| sea_orm::Value::from(id.clone())))).await?;
         let sizes = rows
             .into_iter()
@@ -542,12 +531,9 @@ async fn payload_pages<C: ConnectionTrait>(
         let mut page = Vec::new();
         let mut bytes = 0;
         for item in group {
-            let Some(&(size, hot_size)) = sizes.get(&item.1) else {
-                pages
-                    .rejected
-                    .insert(item.1.clone(), "frozen import request is missing");
-                continue;
-            };
+            let &(size, hot_size) = sizes
+                .get(&item.1)
+                .ok_or_else(|| sea_orm::DbErr::RecordNotFound("import job disappeared".into()))?;
             let job_bytes = size
                 .saturating_mul(2)
                 .saturating_add((item.1.len() as i64).saturating_mul(8))
@@ -1073,9 +1059,10 @@ mod tests {
         let db = setup().await;
         let now = time(0);
 
-        let inserted = insert_queued(&db, request("job-1", "key"), now)
-            .await
-            .unwrap();
+        let mut request = request("job-1", "key");
+        let large_value = "猫".repeat(30_000);
+        request.metadata.insert("zebra".into(), large_value.clone());
+        let inserted = insert_queued(&db, request, now).await.unwrap();
 
         assert_eq!(inserted.source_type, "cid");
         assert_eq!(
@@ -1084,8 +1071,10 @@ mod tests {
         );
         assert_eq!(
             inserted.metadata_json,
-            r#"{"apple":"first","zebra":"last"}"#
+            format!(r#"{{"apple":"first","zebra":"{large_value}"}}"#)
         );
+        let claimed = claim_one(&db, "worker", now).await;
+        assert_eq!(claimed.job.metadata_json, inserted.metadata_json);
         assert_eq!(
             inserted.tags_json,
             r#"[{"key":"apple","value":"first"},{"key":"zebra","value":"last"}]"#
@@ -1197,7 +1186,7 @@ mod tests {
             ("b", "exhausted-attempt"),
             ("c", "fractional-attempt"),
         ] {
-            let (state, epoch) = import_job::Entity::find_state()
+            let (state, epoch) = import_job::Entity::find()
                 .select_only()
                 .columns([import_job::Column::State, import_job::Column::ClaimEpoch])
                 .filter(import_job::Column::Id.eq(id))
@@ -1592,9 +1581,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_lookup_requires_all_three_identifiers() {
+    async fn status_is_path_bound_and_does_not_decode_private_request_fields() {
         let db = setup().await;
-        insert_queued(&db, request("job-1", "key"), time(0))
+        insert_queued(&db, url_request("job-1", "key"), time(0))
+            .await
+            .unwrap();
+        db.execute_unprepared("UPDATE import_jobs SET source_value=X'FF',object_content_type=X'FF',metadata_json=X'FF',tags_json=X'FF' WHERE id='job-1'")
             .await
             .unwrap();
 

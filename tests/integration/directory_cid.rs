@@ -103,7 +103,7 @@ async fn directory_rejects_unsigned_invalid_and_unrepresentable_snapshots() {
         .await
         .unwrap();
     db.execute_unprepared(&format!("INSERT INTO physical_residencies(tier,cid,node_identity,verification_state,verification_receipt,verified_at,created_at,updated_at) VALUES ('cold','{LEAF}','cold-node','verified','{{\"cid\":\"{LEAF}\",\"node_identity\":\"cold-node\"}}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)")).await.unwrap();
-    db.execute_unprepared("UPDATE version_residencies SET primary_tier='cold',storage_class='STANDARD_IA' WHERE object_id IN (SELECT id FROM objects WHERE key='p/z')").await.unwrap();
+    db.execute_unprepared("UPDATE object_versions SET storage_tier='cold' WHERE key='p/z'; INSERT INTO version_residencies(version_row_id,object_id,primary_tier,storage_class,cid,revision,created_at,updated_at) SELECT v.id,o.id,'cold','STANDARD_IA',o.cid,2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM object_versions v JOIN objects o ON o.id=v.object_id WHERE v.key='p/z' ON CONFLICT(version_row_id) DO UPDATE SET primary_tier='cold',storage_class='STANDARD_IA',revision=2").await.unwrap();
     let cold = list(&h.endpoint, &h.bucket, "p/", &[FLAG]).await;
     assert_eq!(
         crate::common::xml_text(&cold.text().await.unwrap(), "Code").as_deref(),

@@ -29,9 +29,7 @@ async fn postgres_batch_reserves_pin_and_byte_quotas_across_connections() {
         ("pg-batch-byte-quota", 3, 8, 4),
     ] {
         postgres::with_schema(|db| async move {
-            db.execute_unprepared(include_str!("../schema.sql"))
-                .await
-                .unwrap();
+            crate::store::run_migrations(&db).await.unwrap();
             let limits = BTreeMap::from([(
                 provider.to_owned(),
                 ProviderLimits {
@@ -150,9 +148,7 @@ async fn postgres_batch_reserves_pin_and_byte_quotas_across_connections() {
 #[ignore = "requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_batch_busy_submit_provider_does_not_block_delete_or_other_provider() {
     postgres::with_schema(|db| async move {
-        db.execute_unprepared(include_str!("../schema.sql"))
-            .await
-            .unwrap();
+        crate::store::run_migrations(&db).await.unwrap();
         let (busy, other) = ("pg-batch-busy", "pg-batch-other");
         let limits = BTreeMap::from([
             (busy.to_owned(), limits()["alpha"].clone()),
@@ -245,9 +241,7 @@ async fn postgres_batch_busy_submit_provider_does_not_block_delete_or_other_prov
 #[ignore = "requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_batch_skips_locked_stale_and_submit_rows() {
     postgres::with_schema(|db| async move {
-        db.execute_unprepared(include_str!("../schema.sql"))
-            .await
-            .unwrap();
+        crate::store::run_migrations(&db).await.unwrap();
         let provider = "pg-batch-skip-locked";
         let limits = BTreeMap::from([(provider.to_owned(), limits()["alpha"].clone())]);
         let budgets = BTreeMap::from([(provider.to_owned(), 3)]);

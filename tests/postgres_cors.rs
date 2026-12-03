@@ -177,99 +177,6 @@ async fn assert_supported_postgres_version(db: &DatabaseConnection) {
     );
 }
 
-async fn cors_columns(db: &DatabaseConnection) -> Vec<(String, String, String)> {
-    db.query_all(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT column_name, data_type, is_nullable \
-         FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = $1 \
-         ORDER BY ordinal_position",
-        ["bucket_cors_configs".to_owned().into()],
-    ))
-    .await
-    .expect("CORS column metadata query must succeed")
-    .into_iter()
-    .map(|row| {
-        (
-            row.try_get("", "column_name")
-                .expect("CORS column name must be present"),
-            row.try_get("", "data_type")
-                .expect("CORS column type must be present"),
-            row.try_get("", "is_nullable")
-                .expect("CORS column nullability must be present"),
-        )
-    })
-    .collect()
-}
-
-async fn cors_primary_key_columns(db: &DatabaseConnection) -> Vec<String> {
-    db.query_all(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT kcu.column_name \
-         FROM information_schema.table_constraints AS tc \
-         JOIN information_schema.key_column_usage AS kcu \
-           ON tc.constraint_name = kcu.constraint_name \
-          AND tc.constraint_schema = kcu.constraint_schema \
-          AND tc.table_schema = kcu.table_schema \
-         WHERE tc.table_schema = current_schema() \
-           AND tc.table_name = $1 \
-           AND tc.constraint_type = 'PRIMARY KEY' \
-         ORDER BY kcu.ordinal_position",
-        ["bucket_cors_configs".to_owned().into()],
-    ))
-    .await
-    .expect("CORS primary-key metadata query must succeed")
-    .into_iter()
-    .map(|row| {
-        row.try_get("", "column_name")
-            .expect("CORS primary-key column must be present")
-    })
-    .collect()
-}
-
-async fn cors_bucket_foreign_keys(
-    db: &DatabaseConnection,
-) -> Vec<(String, String, String, String)> {
-    db.query_all(Statement::from_sql_and_values(
-        DatabaseBackend::Postgres,
-        "SELECT kcu.column_name AS source_column, \
-                ccu.table_name AS referenced_table, \
-                ccu.column_name AS referenced_column, \
-                rc.delete_rule \
-         FROM information_schema.table_constraints AS tc \
-         JOIN information_schema.key_column_usage AS kcu \
-           ON tc.constraint_name = kcu.constraint_name \
-          AND tc.constraint_schema = kcu.constraint_schema \
-          AND tc.table_schema = kcu.table_schema \
-         JOIN information_schema.referential_constraints AS rc \
-           ON tc.constraint_name = rc.constraint_name \
-          AND tc.constraint_schema = rc.constraint_schema \
-         JOIN information_schema.constraint_column_usage AS ccu \
-           ON rc.unique_constraint_name = ccu.constraint_name \
-          AND rc.unique_constraint_schema = ccu.constraint_schema \
-         WHERE tc.table_schema = current_schema() \
-           AND tc.table_name = $1 \
-           AND tc.constraint_type = 'FOREIGN KEY'",
-        ["bucket_cors_configs".to_owned().into()],
-    ))
-    .await
-    .expect("CORS foreign-key metadata query must succeed")
-    .into_iter()
-    .map(|row| {
-        (
-            row.try_get("", "source_column")
-                .expect("CORS foreign-key source column must be present"),
-            row.try_get("", "referenced_table")
-                .expect("CORS foreign-key table must be present"),
-            row.try_get("", "referenced_column")
-                .expect("CORS foreign-key target column must be present"),
-            row.try_get("", "delete_rule")
-                .expect("CORS foreign-key delete rule must be present"),
-        )
-    })
-    .collect()
-}
-
 async fn observe_during_race(db: DatabaseConnection, start: Arc<Barrier>) -> Vec<Option<String>> {
     start.wait().await;
     let mut snapshots = Vec::new();
@@ -299,48 +206,10 @@ fn assert_complete_snapshot(snapshot: Option<String>) {
 }
 
 #[tokio::test]
-async fn postgres_cors_migration_schema_timestamps_and_cascade_are_correct() {
+async fn postgres_cors_retains_timestamps_and_disappears_with_bucket() {
     let Some(fixture) = cors_fixture().await else {
         return;
     };
-
-    assert_eq!(
-        cors_columns(&fixture.db).await,
-        vec![
-            ("bucket".to_owned(), "text".to_owned(), "NO".to_owned()),
-            (
-                "canonical_json".to_owned(),
-                "text".to_owned(),
-                "NO".to_owned()
-            ),
-            (
-                "created_at".to_owned(),
-                "timestamp with time zone".to_owned(),
-                "NO".to_owned(),
-            ),
-            (
-                "updated_at".to_owned(),
-                "timestamp with time zone".to_owned(),
-                "NO".to_owned(),
-            ),
-        ],
-        "CORS table must have exactly the required columns and types"
-    );
-    assert_eq!(
-        cors_primary_key_columns(&fixture.db).await,
-        vec!["bucket".to_owned()],
-        "CORS table must use bucket as its only primary-key column"
-    );
-    assert_eq!(
-        cors_bucket_foreign_keys(&fixture.db).await,
-        vec![(
-            "bucket".to_owned(),
-            "buckets".to_owned(),
-            "name".to_owned(),
-            "CASCADE".to_owned(),
-        )],
-        "CORS table must cascade from buckets(name)"
-    );
 
     put_configuration(&fixture.db, BUCKET, FIRST)
         .await
@@ -349,7 +218,7 @@ async fn postgres_cors_migration_schema_timestamps_and_cascade_are_correct() {
         .db
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT created_at, updated_at FROM bucket_cors_configs WHERE bucket = $1",
+            "SELECT cors_created_at AS created_at, cors_updated_at AS updated_at FROM buckets WHERE name = $1",
             [BUCKET.to_owned().into()],
         ))
         .await

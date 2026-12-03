@@ -107,7 +107,7 @@ async fn exercise_interleavings(db: &DatabaseConnection) {
 }
 
 #[tokio::test]
-async fn snapshot_keeps_null_history_and_detects_a_conflicting_current_marker() {
+async fn snapshot_keeps_null_history_and_ignores_legacy_flags_for_indexed_versions() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
     crate::store::run_migrations(&db).await.unwrap();
     bucket::create(&db, "versioned", None).await.unwrap();
@@ -145,13 +145,21 @@ async fn snapshot_keeps_null_history_and_detects_a_conflicting_current_marker() 
             .kind,
         VersionKind::DeleteMarker
     );
-    crate::store::object::set_only_latest(&db, "versioned", "key", Some(&object.id))
+    db.execute_unprepared(
+        "UPDATE objects SET is_latest=TRUE WHERE bucket='versioned' AND key='key'",
+    )
+    .await
+    .unwrap();
+    let current = read_snapshot(&db, "versioned", "key", &VersionSelector::Current)
         .await
         .unwrap();
-    assert!(matches!(
-        read_snapshot(&db, "versioned", "key", &VersionSelector::Current).await,
-        Err(AppError::Internal(_))
-    ));
+    assert_eq!(current.version.kind, VersionKind::DeleteMarker);
+    assert!(
+        crate::store::object::list(&db, "versioned", None, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         read_snapshot(&db, "versioned", "key", &exact_marker)
             .await

@@ -13,6 +13,8 @@ pub struct Model {
     pub archive_key: String,
     pub input_identity: String,
     pub captured_options: String,
+    pub execution_id: Option<String>,
+    pub root_attached: bool,
     pub state: String,
     pub manifest_prepared: bool,
     pub source_published: bool,

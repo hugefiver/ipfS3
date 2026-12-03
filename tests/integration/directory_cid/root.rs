@@ -153,6 +153,13 @@ async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
         assert_saved(root_request(&h, Method::POST, "version", None).await, ROOT).await;
     }
     assert_roots(db, &h.bucket, &[(ROOT, ROOT), ("latest", ROOT)]).await;
+    db.execute(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO hot_unpin_buckets(bucket) VALUES ($1)",
+        [h.bucket.as_str().into()],
+    ))
+    .await
+    .unwrap();
 
     h.publish_plain_object("p/z", LEAF, 0).await;
     assert_saved(
@@ -161,6 +168,18 @@ async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
     )
     .await;
     assert_roots(db, &h.bucket, &[(ROOT, ROOT), ("latest", NEW_ROOT)]).await;
+    let candidates = db
+        .query_all(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT cid FROM hot_unpin_candidates WHERE bucket=$1 AND cid IN ($2,$3)",
+            [h.bucket.as_str().into(), ROOT.into(), NEW_ROOT.into()],
+        ))
+        .await
+        .unwrap();
+    let [replaced] = candidates.as_slice() else {
+        panic!("replacement must release only the old root")
+    };
+    assert_eq!(replaced.try_get::<String>("", "cid").unwrap(), ROOT);
     let ack = db.query_one(Statement::from_sql_and_values(
         db.get_database_backend(),
         "SELECT COUNT(*) AS pinned FROM primary_pins p WHERE p.cid IN ($1,$2) AND p.state='pinned'
@@ -174,13 +193,6 @@ async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
     )
     .await;
 
-    db.execute(Statement::from_sql_and_values(
-        db.get_database_backend(),
-        "INSERT INTO hot_unpin_buckets(bucket) VALUES ($1)",
-        [h.bucket.as_str().into()],
-    ))
-    .await
-    .unwrap();
     for key in ["p/a", "p/z"] {
         let removed = signed_owner(Method::DELETE, &h.endpoint, &h.bucket, key, &[]).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);

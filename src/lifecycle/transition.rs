@@ -14,13 +14,13 @@ use crate::{
         database_clock::database_now,
         entities::lifecycle_transition,
         import::ownership::{
-            StandardMutationGuard, clear_lifecycle_mutation_if_owned, lock_bucket_for_ownership,
-            try_admit_lifecycle_mutation,
+            StandardMutationGuard, clear_lifecycle_mutation_if_owned, try_admit_lifecycle_mutation,
         },
         lifecycle_action::{
             FAILURE_INTERNAL_DEPENDENCY, TRANSITION_SETTLEMENT_REQUIRED, lock_claim_for_execution,
-            renew_claim, retry_at, schedule_retry, wait_for_hot_verification_in_transaction,
-            wait_for_mutation_dependency, waiting_for_dependency,
+            locked_claim_is_live, renew_claim, retry_at, schedule_retry,
+            wait_for_hot_verification_in_transaction, wait_for_mutation_dependency,
+            waiting_for_dependency,
         },
         lifecycle_transition::{
             self as saga_store, TransitionPrepareResult, TransitionPublishResult,
@@ -101,12 +101,10 @@ async fn admit_claimed(
     claim: &ClaimedLifecycleAction,
 ) -> AppResult<Option<StandardMutationGuard>> {
     let txn = db.begin().await?;
-    if lock_claim_for_execution(&txn, claim).await?.is_none() {
+    let Some(action) = lock_claim_for_execution(&txn, claim).await? else {
         return Ok(None);
-    }
-    // The shared admission helper retains its existing bucket-first order inside
-    // this claim-first transaction. Recheck after waiting for that bucket; any
-    // tentative ownership write is rolled back if the claim expired meanwhile.
+    };
+    // Roll back tentative ownership if the lease expires during admission.
     let guard = try_admit_lifecycle_mutation(
         &txn,
         &claim.action.bucket,
@@ -116,7 +114,7 @@ async fn admit_claimed(
         database_now(&txn).await?,
     )
     .await?;
-    if lock_claim_for_execution(&txn, claim).await?.is_none() {
+    if !locked_claim_is_live(&txn, &action).await? {
         return Ok(None);
     }
     txn.commit().await?;
@@ -136,11 +134,10 @@ async fn execute_admitted(
     }
     // Revalidate before contacting a tier, including when cold is unconfigured.
     let txn = db.begin().await?;
-    if lock_claim_for_execution(&txn, claim).await?.is_none() {
+    let Some(action) = lock_claim_for_execution(&txn, claim).await? else {
         return Err(AppError::StaleContentMutation);
-    }
-    lock_bucket_for_ownership(&txn, &claim.action.bucket).await?;
-    match super::revalidation::revalidate_transition(&txn, claim).await? {
+    };
+    match super::revalidation::revalidate_transition(&txn, claim, &action).await? {
         None => {
             saga_store::settle_cancelled(&txn, claim, guard, None).await?;
             txn.commit().await?;
@@ -321,10 +318,6 @@ pub(super) async fn settle_failure(
     let Some(action) = lock_claim_for_execution(&txn, claim).await? else {
         return Ok(());
     };
-    lock_bucket_for_ownership(&txn, &action.bucket).await?;
-    let Some(action) = lock_claim_for_execution(&txn, claim).await? else {
-        return Ok(());
-    };
     let saga = lifecycle_transition::Entity::find()
         .filter(lifecycle_transition::Column::ActionId.eq(&action.id))
         .one(&txn)
@@ -338,7 +331,7 @@ pub(super) async fn settle_failure(
         // A failed network operation may have raced a rule DELETE, tag change
         // or exact version delete. Revalidate under the same final fences even
         // when there will be no publication and the error exhausted the budget.
-        let stale = super::revalidation::revalidate_transition(&txn, claim)
+        let stale = super::revalidation::revalidate_transition(&txn, claim, &action)
             .await?
             .is_none();
         if exhausted || stale {
@@ -364,10 +357,10 @@ pub(super) async fn settle_failure(
             return Ok(());
         }
     }
-    if lock_claim_for_execution(&txn, claim).await?.is_none() {
+    let now = database_now(&txn).await?;
+    if action.lease_until.is_none_or(|until| until <= now) {
         return Ok(());
     }
-    let now = database_now(&txn).await?;
     let due = retry_at(
         now,
         action.attempts,

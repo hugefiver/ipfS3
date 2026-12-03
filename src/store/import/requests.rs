@@ -1,8 +1,8 @@
 //! Bounded transport for unusually large frozen import requests.
 use crate::store::entities::import_job;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, Iterable, QueryFilter, QuerySelect,
-    Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, Iterable, QueryFilter,
+    QuerySelect, Statement,
     sea_query::{Expr, Iden},
 };
 use std::collections::BTreeMap;
@@ -23,7 +23,7 @@ pub(super) async fn load_large<C: ConnectionTrait>(
     // Hot rows have already passed the 64KiB projection budget. Fifteen rows
     // leave room for IDs and SQL framing inside each 1MiB page.
     for page in ids.chunks(15) {
-        let mut query = import_job::Entity::find_state().select_only();
+        let mut query = import_job::Entity::find().select_only();
         for column in import_job::Column::iter() {
             query = if column.is_request() {
                 let value = if matches!(
@@ -98,7 +98,7 @@ pub(super) async fn read_cells<C: ConnectionTrait>(
         ));
     }
     let payload_rows = (1024 * 1024 / (65536 + longest_id + 128)).min(15);
-    let id_bytes = format!("length({})", octets(backend, "job_id"));
+    let id_bytes = format!("length({})", octets(backend, "id"));
     let mut result: BTreeMap<_, _> = ids
         .iter()
         .cloned()
@@ -119,13 +119,8 @@ pub(super) async fn read_cells<C: ConnectionTrait>(
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(",");
-    let lock = if backend == DatabaseBackend::Postgres {
-        " FOR SHARE OF r"
-    } else {
-        ""
-    };
     let rows = db.query_all(Statement::from_sql_and_values(backend,
-        format!("SELECT CASE WHEN {id_bytes}<=65536 THEN r.job_id END AS job_id,{lengths} FROM import_job_requests r WHERE r.job_id IN ({slots}){lock}"),
+        format!("SELECT CASE WHEN {id_bytes}<=65536 THEN r.id END AS id,{lengths} FROM import_jobs r WHERE r.id IN ({slots})"),
         ids.iter().cloned().map(Into::into))).await?;
     if rows.len() != ids.len() {
         return Err(DbErr::RecordNotFound("import request disappeared".into()));
@@ -150,7 +145,7 @@ pub(super) async fn read_cells<C: ConnectionTrait>(
         let mut values = BTreeMap::new();
         let mut maximum = 0;
         for row in &rows {
-            let id: String = row.try_get("", "job_id")?;
+            let id: String = row.try_get("", "id")?;
             let length: Option<i64> = row.try_get("", &name)?;
             let value = if let Some(length) = length {
                 if !(0..=32 * 1024 * 1024).contains(&length) {
@@ -183,12 +178,12 @@ pub(super) async fn read_cells<C: ConnectionTrait>(
                     .flat_map(|(id, length)| [id.clone().into(), (*length as i64).into()])
                     .collect::<Vec<_>>();
                 let chunks = db.query_all(Statement::from_sql_and_values(backend,
-                    format!("WITH requested(job_id,bytes) AS (VALUES {tuples}) SELECT CASE WHEN {id_bytes}<=65536 THEN r.job_id END AS job_id,CASE WHEN length({bytes_sql})=requested.bytes THEN substr({bytes_sql},{},65536) END AS payload FROM import_job_requests r JOIN requested ON requested.job_id=r.job_id", offset + 1), bindings)).await?;
+                    format!("WITH requested(id,bytes) AS (VALUES {tuples}) SELECT CASE WHEN {id_bytes}<=65536 THEN r.id END AS id,CASE WHEN length({bytes_sql})=requested.bytes THEN substr({bytes_sql},{},65536) END AS payload FROM import_jobs r JOIN requested ON requested.id=r.id", offset + 1), bindings)).await?;
                 if chunks.len() != page.len() {
                     return Err(DbErr::RecordNotFound("import request disappeared".into()));
                 }
                 for row in chunks {
-                    let id: String = row.try_get("", "job_id")?;
+                    let id: String = row.try_get("", "id")?;
                     let chunk: Vec<u8> = row.try_get("", "payload")?;
                     let (length, bytes) = values
                         .get_mut(&id)

@@ -102,7 +102,7 @@ async fn expire_claim(harness: &ImportHarness, id: &str) {
         .db()
         .execute(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "UPDATE zip_v2_executions SET lease_until='2000-01-01 00:00:00' WHERE id=?",
+            "UPDATE zip_batches SET lease_until='2000-01-01 00:00:00' WHERE id=?",
             [id.into()],
         ))
         .await
@@ -119,29 +119,6 @@ async fn admit_one_output(harness: &ImportHarness, id: &str, archive: &[u8]) -> 
     import_intake::bind_verified_input(db, &claim, &sha, CID, archive.len() as i64)
         .await
         .unwrap();
-    let admitted = execution::read(db, id).await.unwrap().unwrap();
-    zip::admit(
-        db,
-        &zip::BatchAdmission {
-            id: id.into(),
-            owner: admitted.owner.clone(),
-            source: "import".into(),
-            token: admitted.token.clone(),
-            fingerprint: "pending".into(),
-            bucket: harness.bucket.clone(),
-            archive_key: "archive.zip".into(),
-            input_identity: "pending".into(),
-            captured_options: admitted.captured_options,
-        },
-    )
-    .await
-    .unwrap();
-    let item = zip::ManifestItem::Success {
-        path: "file.txt".into(),
-        object_key: "out/file.txt".into(),
-        cid: CID.into(),
-        size: 18,
-    };
     let tx = db.begin().await.unwrap();
     ownership::lock_bucket_for_ownership(&tx, &harness.bucket)
         .await
@@ -160,7 +137,6 @@ async fn admit_one_output(harness: &ImportHarness, id: &str, archive: &[u8]) -> 
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    zip::prepare_manifest(db, id, &[item]).await.unwrap();
     claim
 }
 
@@ -889,8 +865,8 @@ async fn live_predecessor_root_leaves_the_only_slot_free_without_burning_retry_e
             .is_none()
     );
     // Make another root owner win immediately after the execution claim checks eligibility.
-    db.execute_unprepared("CREATE TRIGGER competing_root AFTER UPDATE OF epoch ON zip_v2_executions \
-        WHEN NEW.state='admitted' AND NEW.epoch=2 BEGIN \
+    db.execute_unprepared("CREATE TRIGGER competing_root AFTER UPDATE OF epoch ON zip_batches \
+        WHEN NEW.v2_state='admitted' AND NEW.epoch=2 BEGIN \
         INSERT INTO zip_root_builds(batch_id,revision,epoch,worker,lease_until,status,created_at,updated_at) \
         SELECT id,root_revision,root_epoch+1,'racer',datetime('now','+1 minute'),'intent',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP \
         FROM zip_batches WHERE id=NEW.id; \
@@ -1079,7 +1055,7 @@ async fn local_only_targets_read_historical_ignored_rule_digest() {
         .db()
         .execute(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "UPDATE zip_v2_executions SET captured_options=? WHERE id=?",
+            "UPDATE zip_batches SET captured_options=? WHERE id=?",
             [captured.to_string().into(), id.clone().into()],
         ))
         .await

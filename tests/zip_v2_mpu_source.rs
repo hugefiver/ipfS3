@@ -1,6 +1,4 @@
 //! ZIP v2 MPU source publication through authenticated Create and Complete.
-#[path = "support/pin_rows.rs"]
-mod pin_rows;
 #[allow(dead_code)]
 mod support;
 
@@ -25,6 +23,7 @@ use support::decompress::{
     AddReply, KuboScript, TestHarness, legal_single_entry_zip, start_harness_with_root_default,
     start_kubo_harness,
 };
+use support::pin_rows;
 
 const ARCHIVE: &str = "bafkreigh2akiscaildc6ii5zji4bq7kly5k3s7svv6q2wx2nn5rtj5xuu4";
 const OUTPUT: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
@@ -393,7 +392,14 @@ async fn source_and_entries_complete_publishes_real_source_and_output_in_every_v
             assert_eq!(versions(&harness, "out/file.txt").await, 1);
             assert_eq!(count(&harness, "multipart_uploads").await, 0);
             assert_eq!(count(&harness, "multipart_parts").await, 0);
-            assert_eq!(count(&harness, "zip_v2_mpu_completions").await, 1);
+            assert_eq!(
+                count(
+                    &harness,
+                    "zip_v2_mpu_intakes WHERE response_xml IS NOT NULL"
+                )
+                .await,
+                1
+            );
             let expected_adds = 2 + usize::from(existing_source);
             let adds = harness.captured_add_file_bytes();
             assert_eq!(adds.len(), expected_adds);
@@ -427,7 +433,14 @@ async fn rollback_before_source_and_entries_publication(harness: &TestHarness, i
     assert_eq!(count(harness, "zip_v2_targets").await, 1);
     assert_eq!(count(harness, "objects").await, 0);
     assert_eq!(count(harness, "object_versions").await, 0);
-    assert_eq!(count(harness, "zip_v2_mpu_completions").await, 1);
+    assert_eq!(
+        count(
+            harness,
+            "zip_v2_mpu_intakes WHERE part_contract IS NOT NULL AND response_xml IS NULL"
+        )
+        .await,
+        1
+    );
     assert_eq!(harness.captured_add_file_bytes().len(), 2);
     db.execute_unprepared("DROP TRIGGER block_source_complete")
         .await
@@ -436,7 +449,7 @@ async fn rollback_before_source_and_entries_publication(harness: &TestHarness, i
 
 async fn expire_admitted_lease(harness: &TestHarness) {
     harness.state.store.db().execute_unprepared(
-        "UPDATE zip_v2_executions SET lease_until=datetime('now','-1 minute') WHERE state='admitted'",
+        "UPDATE zip_batches SET lease_until=datetime('now','-1 minute') WHERE v2_state='admitted'",
     ).await.unwrap();
 }
 
@@ -448,6 +461,15 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
     rollback_before_source_and_entries_publication(&harness, &id).await;
     let cat_calls = kubo_cat_calls(&harness).await;
     expire_admitted_lease(&harness).await;
+    let conflicting = complete_at(
+        &harness,
+        &harness.endpoint,
+        &id,
+        complete_body(Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(conflicting.status(), StatusCode::CONFLICT);
     let restarted_state = Arc::new(ipfs_s3_gateway::state::AppState {
         kubo: harness.state.kubo.clone(),
         cold_kubo: None,
@@ -536,11 +558,45 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
     assert_eq!(kubo_cat_calls(&harness).await, cat_calls);
 }
 
+#[tokio::test]
+async fn retained_multipart_retry_can_commit_after_plain_put() {
+    let (harness, id, _) =
+        setup_source_and_entries(BucketVersioningState::Unversioned, false).await;
+    rollback_before_source_and_entries_publication(&harness, &id).await;
+    let earlier = put(&harness, "archive.zip", b"earlier").await;
+    assert_eq!(earlier.status(), StatusCode::OK);
+    assert_eq!(earlier.headers()[http::header::ETAG], "\"QmReplacement\"");
+    expire_admitted_lease(&harness).await;
+    assert_eq!(complete(&harness, &id).await.status(), StatusCode::OK);
+    for (key, cid) in [("archive.zip", "QmArchive"), ("out/file.txt", "QmOutput")] {
+        assert_eq!(
+            store::object::get_latest(harness.state.store.db(), &harness.bucket, key)
+                .await
+                .unwrap()
+                .cid,
+            cid
+        );
+    }
+    assert_eq!(count(&harness, "multipart_uploads").await, 0);
+}
+
 async fn lost_guard_fences_retained_source_and_entries_retry(key: &str) {
     let (harness, id, _) =
         setup_source_and_entries(BucketVersioningState::Unversioned, false).await;
     rollback_before_source_and_entries_publication(&harness, &id).await;
     let cat_calls = kubo_cat_calls(&harness).await;
+    let deletion = support::sigv4::send_sigv4(
+        reqwest::Method::DELETE,
+        &harness.endpoint,
+        &harness.bucket,
+        key,
+        &[],
+        vec![],
+        HeaderMap::new(),
+        "test",
+    )
+    .await;
+    assert_eq!(deletion.status(), StatusCode::NO_CONTENT);
     let overwrite = put(&harness, key, b"successor").await;
     assert_eq!(overwrite.status(), StatusCode::OK);
     expire_admitted_lease(&harness).await;
@@ -646,7 +702,14 @@ async fn source_and_entries_complete_rejects_conflicting_part_contract_and_token
         headers["x-amz-version-id"]
     );
     assert_eq!(replay.text().await.unwrap(), xml);
-    assert_eq!(count(&harness, "zip_v2_mpu_completions").await, 1);
+    assert_eq!(
+        count(
+            &harness,
+            "zip_v2_mpu_intakes WHERE response_xml IS NOT NULL"
+        )
+        .await,
+        1
+    );
     assert_eq!(versions(&harness, "archive.zip").await, 1);
     assert_eq!(versions(&harness, "out/file.txt").await, 1);
     assert_eq!(harness.captured_add_file_bytes().len(), 2);
@@ -1427,7 +1490,7 @@ async fn changed_verified_source_cid_or_size_inside_publication_rolls_back_every
             setup_source_and_entries(BucketVersioningState::Enabled, false).await;
         let db = harness.state.store.db();
         db.execute_unprepared(&format!(
-            "CREATE TRIGGER corrupt_verified_source AFTER INSERT ON object_versions WHEN NEW.key='archive.zip' BEGIN UPDATE zip_v2_executions SET {changed} WHERE id='{id}'; END"
+            "CREATE TRIGGER corrupt_verified_source AFTER INSERT ON object_versions WHEN NEW.key='archive.zip' BEGIN UPDATE zip_batches SET {changed} WHERE id='{id}'; END"
         )).await.unwrap();
         let result = complete(&harness, &id).await;
         assert_ne!(result.status(), StatusCode::OK, "{changed}");
@@ -1443,7 +1506,14 @@ async fn changed_verified_source_cid_or_size_inside_publication_rolls_back_every
             Some("QmArchive"),
             "{changed}"
         );
-        assert_eq!(count(&harness, "zip_v2_mpu_completions").await, 1);
+        assert_eq!(
+            count(
+                &harness,
+                "zip_v2_mpu_intakes WHERE part_contract IS NOT NULL AND response_xml IS NULL"
+            )
+            .await,
+            1
+        );
         db.execute_unprepared("DROP TRIGGER corrupt_verified_source")
             .await
             .unwrap();
@@ -1475,10 +1545,9 @@ async fn source_binding_rejects_a_marker_without_the_real_published_source_versi
         "published_count": 1, "failed_count": 0, "status": "completed",
     })
     .to_string();
-    // Retain an empty successful manifest so the archive binding is the only
-    // possible rejection; transaction rollback restores the real output mirror.
+    // Isolate the archive binding from the successful output in this transaction.
     let tx = db.begin().await.unwrap();
-    tx.execute_unprepared("DELETE FROM zip_manifest_entries")
+    tx.execute_unprepared("DELETE FROM zip_v2_targets; DELETE FROM zip_manifest_entries")
         .await
         .unwrap();
     let result = store::zip::publish(
@@ -1516,7 +1585,7 @@ async fn signed_complete_rejects_corrupted_real_source_object_or_public_version_
             "UPDATE object_versions SET version_id='forged-public-version' WHERE id=NEW.id;",
         ),
         (
-            "AFTER UPDATE OF state ON zip_v2_executions WHEN NEW.state='completed'",
+            "AFTER UPDATE OF v2_state ON zip_batches WHEN NEW.v2_state='completed'",
             "UPDATE objects SET cid='QmForgedSource' WHERE key='archive.zip';",
         ),
     ] {
@@ -1583,7 +1652,7 @@ async fn signed_complete_replays_committed_receipt_after_client_discards_respons
         .db()
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT response_xml FROM zip_v2_mpu_completions WHERE upload_id=?",
+            "SELECT response_xml FROM zip_v2_mpu_intakes WHERE original_upload_id=?",
             [id.clone().into()],
         ))
         .await

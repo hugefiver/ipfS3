@@ -1,10 +1,10 @@
-use sea_orm::{ConnectionTrait, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use super::{AbortExactIncompleteUploadResult, abort_exact_incomplete_upload_in_transaction};
 use crate::{
     error::{AppError, AppResult},
     lifecycle::model::MultipartUploadTargetIdentity,
-    store::{database_clock::database_now, import::ownership, zip::ROOT_UPLOAD_ABORTED},
+    store::{database_clock::database_now, hot_unpin, import::ownership, zip::ROOT_UPLOAD_ABORTED},
 };
 
 /// Only explicit and lifecycle Abort cancel work. Complete also deletes the upload,
@@ -36,25 +36,59 @@ pub(crate) async fn cancel_exact_incomplete_upload_in_transaction(
     };
     let now = database_now(tx).await?;
     let id = target.upload_id.as_str();
-    tx.execute(Statement::from_sql_and_values(
-        backend,
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result='fenced',updated_at=$1
-         WHERE id=$2 AND state IN ('pending','admitted')",
-        [now.into(), id.into()],
-    ))
-    .await?;
+    let fenced = tx
+        .execute(Statement::from_sql_and_values(
+            backend,
+            "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result='fenced',v2_updated_at=$1
+         WHERE id=$2 AND v2_state IN ('pending','admitted')",
+            [now.into(), id.into()],
+        ))
+        .await?;
+    if fenced.rows_affected() == 1 {
+        hot_unpin::release_zip_execution(tx, id, true).await?;
+    }
 
-    // This UPDATE serializes with the batch row lock held by root workers.
-    let mirror = tx.query_one(Statement::from_sql_and_values(backend,
-        "UPDATE zip_batches SET root_status='failed',root_error_code=$1,root_cid=NULL,updated_at=$2
-         WHERE id=$3 AND state='open' AND source='mpu' AND fingerprint='pending'
-           AND bucket=$4 AND archive_key=$5 AND owner=$6 AND token=$7
-         RETURNING input_identity",
-        [ROOT_UPLOAD_ABORTED.into(), now.into(), id.into(), target.bucket.as_str().into(),
-         target.key.as_str().into(), intake.try_get::<String>("", "owner")?.into(),
-         intake.try_get::<String>("", "token")?.into()],
-    )).await?;
+    // Root workers also take the batch row lock independently of the bucket.
+    let lock = if backend == DatabaseBackend::Postgres {
+        "FOR UPDATE"
+    } else {
+        ""
+    };
+    let owner: String = intake.try_get("", "owner")?;
+    let token: String = intake.try_get("", "token")?;
+    let mirror = tx
+        .query_one(Statement::from_sql_and_values(
+            backend,
+            format!(
+                "SELECT input_identity,root_cid FROM zip_batches
+         WHERE id=$1 AND root_attached AND state='open' AND source='mpu' AND fingerprint='pending'
+           AND bucket=$2 AND archive_key=$3 AND owner=$4 AND token=$5 {lock}"
+            ),
+            [
+                id.into(),
+                target.bucket.as_str().into(),
+                target.key.as_str().into(),
+                owner.into(),
+                token.into(),
+            ],
+        ))
+        .await?;
     if let Some(mirror) = mirror {
+        tx.execute(Statement::from_sql_and_values(
+            backend,
+            "UPDATE zip_batches SET root_status='failed',root_error_code=$1,root_cid=NULL,updated_at=$2
+             WHERE id=$3",
+            [ROOT_UPLOAD_ABORTED.into(), now.into(), id.into()],
+        ))
+        .await?;
+        if let Some(cid) = mirror.try_get::<Option<String>>("", "root_cid")? {
+            hot_unpin::release_from(
+                tx,
+                "SELECT b.bucket,$1 AS cid FROM zip_batches b WHERE b.id=$2",
+                vec![cid.into(), id.into()],
+            )
+            .await?;
+        }
         let identity: String = mirror.try_get("", "input_identity")?;
         if identity != "pending" {
             let generation = identity

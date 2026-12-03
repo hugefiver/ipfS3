@@ -831,6 +831,11 @@ pub(super) async fn install_unversioned_content_version(
                     object.id.clone(),
                     object.cid.clone(),
                 );
+                store::entities::object::Entity::update_many()
+                    .col_expr(store::entities::object::Column::IsLatest, false.into())
+                    .filter(store::entities::object::Column::Id.eq(&object.id))
+                    .exec(txn)
+                    .await?;
                 store::entities::object_version::Entity::insert(
                     store::entities::object_version::ActiveModel {
                         id: Set(row_id),
@@ -839,6 +844,7 @@ pub(super) async fn install_unversioned_content_version(
                         version_id: Set(version_id),
                         kind: Set("object".to_owned()),
                         object_id: Set(Some(object.id)),
+                        storage_tier: Set("hot".into()),
                         pin_decision: Set(None),
                         sequence: Set(1),
                         is_latest: Set(true),

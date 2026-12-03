@@ -1,0 +1,64 @@
+.bail on
+-- Stop all writers and take a restorable backup. Open the existing file with mode=rw.
+PRAGMA foreign_keys = ON;
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE hot_events_guard (expected_version_tier INTEGER CHECK(expected_version_tier));
+INSERT OR ROLLBACK INTO hot_events_guard SELECT max(version) IS 'm20261204_000005_version_tier' FROM main.seaql_migrations;
+DROP TABLE temp.hot_events_guard;
+
+DROP TRIGGER main.hot_unpin_object_delete;
+DROP TRIGGER main.hot_unpin_object_change;
+DROP TRIGGER main.hot_unpin_version_delete;
+DROP TRIGGER main.hot_unpin_version_change;
+DROP TRIGGER main.hot_unpin_part_delete;
+DROP TRIGGER main.hot_unpin_part_replace;
+DROP TRIGGER main.hot_unpin_upload_delete;
+DROP TRIGGER main.hot_unpin_lease_delete;
+DROP TRIGGER main.hot_unpin_lease_takeover;
+DROP TRIGGER main.hot_unpin_zip_publish;
+DROP TRIGGER main.hot_unpin_zip_staging_replace;
+DROP TRIGGER main.hot_unpin_zip_v2_finish;
+DROP TRIGGER main.hot_unpin_import_finish;
+DROP TRIGGER main.hot_unpin_import_delete;
+DROP TRIGGER main.hot_unpin_residency_move;
+DROP TRIGGER main.hot_unpin_hold_delete;
+DROP TRIGGER main.hot_unpin_pin_release;
+DROP TRIGGER main.hot_unpin_pin_resource_delete;
+DROP TRIGGER main.hot_unpin_directory_root_delete;
+DROP TRIGGER main.hot_unpin_directory_root_change;
+DROP TRIGGER main.hot_unpin_zip_batch_root_delete;
+DROP TRIGGER main.hot_unpin_zip_batch_root_change;
+DROP TRIGGER main.hot_unpin_root_ref_delete;
+DROP TRIGGER main.hot_unpin_root_ref_release;
+DROP TRIGGER main.hot_reprotect_objects_i;
+DROP TRIGGER main.hot_reprotect_objects_u;
+DROP TRIGGER main.hot_reprotect_object_versions_i;
+DROP TRIGGER main.hot_reprotect_object_versions_u;
+DROP TRIGGER main.hot_reprotect_multipart_parts_i;
+DROP TRIGGER main.hot_reprotect_multipart_parts_u;
+DROP TRIGGER main.hot_reprotect_residency_references_i;
+DROP TRIGGER main.hot_reprotect_pin_refs_i;
+DROP TRIGGER main.hot_reprotect_pin_refs_u;
+DROP TRIGGER main.hot_reprotect_zip_root_references_i;
+DROP TRIGGER main.hot_reprotect_zip_root_references_u;
+DROP TRIGGER main.hot_reprotect_zip_manifest_entries_i;
+DROP TRIGGER main.hot_reprotect_zip_batches_i;
+DROP TRIGGER main.hot_reprotect_zip_batches_u;
+DROP TRIGGER main.hot_reprotect_zip_mpu_replays_i;
+DROP TRIGGER main.hot_reprotect_zip_mpu_replays_u;
+DROP TRIGGER main.hot_reprotect_import_jobs_i;
+DROP TRIGGER main.hot_reprotect_import_jobs_u;
+DROP TRIGGER main.hot_reprotect_zip_v2_import_requests_i;
+DROP TRIGGER main.hot_reprotected;
+
+DROP INDEX main.hot_v2_artifact;
+DROP INDEX main.hot_import_source;
+DROP INDEX main.hot_manifest;
+DROP INDEX main.hot_mpu_archive;
+CREATE INDEX main.zip_active_input_cid ON zip_batches(input_art_cid) WHERE v2_state IN ('pending','admitted') AND input_art_cid IS NOT NULL;
+CREATE INDEX main.import_active_source_cid ON import_jobs(source_value) WHERE source_type='cid' AND state IN ('queued','running');
+CREATE INDEX main.zip_manifest_cid ON zip_manifest_entries(cid) WHERE cid IS NOT NULL;
+CREATE INDEX main.zip_mpu_pending_archive ON zip_mpu_replays(prepared_archive_cid) WHERE archive_cid IS NULL AND prepared_archive_cid IS NOT NULL;
+
+INSERT INTO main.seaql_migrations(version,applied_at) VALUES ('m20261204_000006_hot_events',unixepoch());
+COMMIT;

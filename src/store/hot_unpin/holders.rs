@@ -19,15 +19,14 @@ pub(super) async fn held(
         return Ok(HashSet::new());
     }
     let backend = db.get_database_backend();
-    let (wanted, now_micros, live_lease, cid_descriptor, legacy_input_cid, root_enabled) =
+    let legacy_input_cid = super::legacy_input_cid(backend);
+    let (wanted, now_micros, live_lease, cid_descriptor, root_enabled) =
         match backend {
             DatabaseBackend::Sqlite => (
                 "SELECT DISTINCT value FROM json_each(?1)",
                 "(unixepoch('now','subsec') * 1000000)",
                 "julianday(l.lease_until)>julianday('now')",
                 "json_array('cid', w.cid)",
-                "COALESCE(CASE WHEN json_valid(b.legacy_input_proof_json) THEN json_extract(b.legacy_input_proof_json,'$.cid') END,
-                    CASE WHEN json_valid(b.captured_options) THEN json_extract(b.captured_options,'$.legacy_input_metadata.cid') END)",
                 "CASE WHEN json_valid(b.captured_options) THEN
                     (json_extract(b.captured_options,'$.root_enabled')=1
                       AND (json_type(b.captured_options,'$.publish_extracted') IS NULL OR json_extract(b.captured_options,'$.publish_extracted')=1))
@@ -41,8 +40,6 @@ pub(super) async fn held(
                 "(extract(epoch FROM statement_timestamp()) * 1000000)",
                 "l.lease_until>clock_timestamp()",
                 "('[\"cid\",' || to_json(w.cid)::text || ']')",
-                "COALESCE(CASE WHEN pg_input_is_valid(b.legacy_input_proof_json, 'jsonb') THEN b.legacy_input_proof_json::jsonb ->> 'cid' END,
-                    CASE WHEN pg_input_is_valid(b.captured_options, 'jsonb') THEN b.captured_options::jsonb #>> '{legacy_input_metadata,cid}' END)",
                 "CASE WHEN pg_input_is_valid(b.captured_options, 'jsonb') THEN
                     (b.captured_options::jsonb ->> 'root_enabled' = 'true'
                       AND (b.captured_options::jsonb -> 'publish_extracted' IS NULL OR b.captured_options::jsonb -> 'publish_extracted' = 'true'::jsonb))
@@ -61,12 +58,12 @@ pub(super) async fn held(
         SELECT w.cid FROM wanted w
         WHERE EXISTS (
             SELECT 1 FROM objects o WHERE o.cid=w.cid AND (
-                (o.is_latest AND NOT EXISTS (SELECT 1 FROM object_versions v WHERE v.object_id=o.id))
+                (o.is_latest AND NOT EXISTS (SELECT 1 FROM object_versions v WHERE v.bucket=o.bucket AND v.key=o.key))
                 OR EXISTS (
                     SELECT 1 FROM object_versions v WHERE v.object_id=o.id AND NOT EXISTS (
                         SELECT 1 FROM version_residencies r JOIN physical_residencies p
                             ON p.tier=r.primary_tier AND p.cid=r.cid
-                        WHERE r.version_row_id=v.id AND r.primary_tier='cold'
+                        WHERE r.version_row_id=v.id AND v.storage_tier='cold' AND r.primary_tier='cold'
                             AND p.verification_state='verified'
                     )
                 )
@@ -85,16 +82,17 @@ pub(super) async fn held(
             SELECT 1 FROM objects o JOIN pin_refs r ON r.owner_object_id=o.id
             WHERE o.cid=w.cid AND r.expires_at>{now_micros}
         ) OR EXISTS (
+            SELECT 1 FROM primary_pins q WHERE q.cid=w.cid AND q.state IN ('pending','claimed')
+        ) OR EXISTS (
             SELECT 1 FROM multipart_parts p WHERE p.cid=w.cid
         ) OR EXISTS (
-            SELECT 1 FROM import_job_requests r JOIN import_jobs j ON j.id=r.job_id
-            WHERE r.source_value=w.cid AND j.source_type='cid' AND j.state IN ('queued','running')
+            SELECT 1 FROM import_jobs j WHERE j.source_value=w.cid
+                AND j.source_type='cid' AND j.state IN ('queued','running')
         ) OR w.cid IN (
             SELECT {legacy_input_cid} FROM import_jobs j
                 JOIN zip_batches b ON b.id=j.id AND b.bucket=j.bucket AND b.archive_key=j.key
-                JOIN import_job_requests r ON r.job_id=j.id
-            WHERE j.state IN ('queued','running') AND b.state='open' AND b.source='import'
-                AND b.token=b.id AND NOT b.source_published AND r.decompress_prefix IS NOT NULL
+            WHERE j.state IN ('queued','running') AND b.state='open' AND b.source='import' AND b.root_attached
+                AND b.token=b.id AND NOT b.source_published AND j.decompress_prefix IS NOT NULL
         ) OR EXISTS (
             SELECT 1 FROM zip_mpu_replays r JOIN zip_batches b ON b.id=r.batch_id
                 JOIN multipart_uploads u ON u.upload_id=b.id AND u.bucket=b.bucket AND u.key=b.archive_key
@@ -105,17 +103,13 @@ pub(super) async fn held(
             WHERE r.source_descriptor={cid_descriptor} AND r.job_state='pending' AND e.source='import'
                 AND e.state='pending' AND e.input_art_cid IS NULL
         ) OR EXISTS (
-            SELECT 1 FROM zip_v2_executions e
-            WHERE e.input_art_cid=w.cid AND e.state IN ('pending','admitted')
-        ) OR EXISTS (
-            SELECT 1 FROM zip_v2_manifest m JOIN zip_v2_executions e ON e.id=m.batch_id
-            WHERE m.cid=w.cid AND e.state='admitted'
+            SELECT 1 FROM zip_batches b
+            WHERE b.input_art_cid=w.cid AND b.v2_state IN ('pending','admitted')
         ) OR EXISTS (
             SELECT 1 FROM zip_manifest_entries m JOIN zip_batches b ON b.id=m.batch_id
-            WHERE m.cid=w.cid AND b.manifest_prepared AND (
-                (b.state='open' AND m.version_row_id IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM zip_v2_executions e WHERE e.id=b.id
-                ) AND (
+            WHERE m.cid=w.cid AND (
+                (m.execution_id=b.id AND b.v2_state='admitted') OR (b.root_attached AND b.manifest_prepared AND (
+                (b.state='open' AND m.version_row_id IS NULL AND b.execution_id IS NULL AND (
                     (b.source='direct' AND EXISTS (
                         SELECT 1 FROM standard_mutation_leases l
                         WHERE l.bucket=b.bucket AND l.key=b.archive_key AND l.mutation_id=b.id AND {live_lease}
@@ -130,7 +124,7 @@ pub(super) async fn held(
                     AND b.root_status='failed' AND b.root_revision<={MAX_REVISIONS} AND ({root_enabled})
                     AND b.root_error_code NOT IN ('path_conflict','invalid_manifest','disabled','empty',
                         'directory_block_too_large','directory_hash_collision','needs_attention'))
-            )
+            )))
         ) OR EXISTS (
             SELECT 1 FROM zip_root_references r
             WHERE r.cid=w.cid AND r.tier='hot' AND r.logical_released_at IS NULL

@@ -1,7 +1,5 @@
-//! Independent source=false ZIP v2 execution. This module deliberately does
-//! not reuse the legacy ZIP batch terminal state or publish a source object.
-//! The authenticated caller freezes the signed token and canonical headers;
-//! only the ZIP reader can attest clean EOF/trailer before binding input bytes.
+//! ZIP execution claims and immutable replay results. Root recovery updates
+//! the publication result independently of the original execution receipt.
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
@@ -11,7 +9,7 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
-use super::ManifestItem as MirrorItem;
+pub use super::ManifestItem;
 use crate::{
     error::{AppError, AppResult},
     store::{
@@ -61,20 +59,6 @@ pub struct Claim {
     pub batch_id: String,
     pub epoch: i64,
     pub worker: String,
-}
-
-#[derive(Clone, Debug)]
-pub enum ManifestItem {
-    Success {
-        path: String,
-        object_key: String,
-        cid: String,
-        size: i64,
-    },
-    Failure {
-        path: String,
-        code: String,
-    },
 }
 
 fn invalid() -> AppError {
@@ -231,13 +215,13 @@ pub async fn admit_in_transaction(
         return Err(invalid());
     }
     let now = database_now(tx).await?;
-    tx.execute(statement(tx,
-        "INSERT INTO zip_v2_executions (id,owner,source,token,request_fingerprint,request_contract,bucket,source_key,captured_options,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,source,token) DO NOTHING",
-        "INSERT INTO zip_v2_executions (id,owner,source,token,request_fingerprint,request_contract,bucket,source_key,captured_options,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(owner,source,token) DO NOTHING",
-        vec![request.id.clone().into(),request.owner.clone().into(),request.source.clone().into(),
-             request.token.clone().into(),request.request_fingerprint.clone().into(),request.request_contract.clone().into(),
-             request.bucket.clone().into(),request.source_key.clone().into(),request.captured_options.clone().into(),
-             now.into(),now.into()])).await?;
+    tx.execute(Statement::from_sql_and_values(tx.get_database_backend(),
+        "INSERT INTO zip_batches (id,execution_id,owner,source,token,request_fingerprint,request_contract,bucket,archive_key,captured_options,created_at,updated_at,v2_created_at,v2_updated_at,v2_state,epoch,fingerprint,input_identity,root_attached)
+         VALUES ($1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$10,$10,'pending',0,'pending','pending',FALSE)
+         ON CONFLICT(owner,source,token) WHERE execution_id IS NOT NULL DO NOTHING",
+        [request.id.as_str().into(),request.owner.as_str().into(),request.source.as_str().into(),
+         request.token.as_str().into(),request.request_fingerprint.as_str().into(),request.request_contract.as_str().into(),
+         request.bucket.as_str().into(),request.source_key.as_str().into(),request.captured_options.as_str().into(),now.into()])).await?;
     let snapshot = read_by_identity(tx, &request.owner, &request.source, &request.token)
         .await?
         .ok_or_else(stale)?;
@@ -276,12 +260,13 @@ pub async fn bind_clean_input(
             if old == sha256 && cid == art_cid && size == art_size => {}
         (None, None, None) => {
             let changed = tx.execute(statement(&tx,
-                "UPDATE zip_v2_executions SET input_sha256=?,input_art_cid=?,input_art_size=?,updated_at=? WHERE id=? AND epoch=? AND input_sha256 IS NULL AND input_art_cid IS NULL AND input_art_size IS NULL AND state='pending'",
-                "UPDATE zip_v2_executions SET input_sha256=$1,input_art_cid=$2,input_art_size=$3,updated_at=$4 WHERE id=$5 AND epoch=$6 AND input_sha256 IS NULL AND input_art_cid IS NULL AND input_art_size IS NULL AND state='pending'",
+                "UPDATE zip_batches SET input_sha256=?,input_art_cid=?,input_art_size=?,v2_updated_at=? WHERE id=? AND epoch=? AND input_sha256 IS NULL AND input_art_cid IS NULL AND input_art_size IS NULL AND v2_state='pending'",
+                "UPDATE zip_batches SET input_sha256=$1,input_art_cid=$2,input_art_size=$3,v2_updated_at=$4 WHERE id=$5 AND epoch=$6 AND input_sha256 IS NULL AND input_art_cid IS NULL AND input_art_size IS NULL AND v2_state='pending'",
                 vec![sha256.into(),art_cid.into(),art_size.into(),database_now(&tx).await?.into(),claim.batch_id.clone().into(),claim.epoch.into()])).await?;
             if changed.rows_affected() != 1 {
                 return Err(stale());
             }
+            crate::store::hot_unpin::reacquire(&tx, &[art_cid]).await?;
         }
         _ => return Err(invalid()),
     }
@@ -328,8 +313,8 @@ async fn manifest_keys<C: ConnectionTrait>(db: &C, id: &str) -> AppResult<BTreeS
     let rows = db
         .query_all(statement(
             db,
-            "SELECT object_key FROM zip_v2_manifest WHERE batch_id=? AND object_key IS NOT NULL",
-            "SELECT object_key FROM zip_v2_manifest WHERE batch_id=$1 AND object_key IS NOT NULL",
+            "SELECT object_key FROM zip_manifest_entries WHERE execution_id=? AND object_key IS NOT NULL",
+            "SELECT object_key FROM zip_manifest_entries WHERE execution_id=$1 AND object_key IS NOT NULL",
             vec![id.into()],
         ))
         .await?;
@@ -408,47 +393,22 @@ pub async fn verify_in_transaction(
     Ok(guards)
 }
 
-fn valid_manifest(
-    items: &[MirrorItem],
+fn output_keys(
+    items: &[ManifestItem],
     source_key: &str,
     mutation_ids: &BTreeMap<String, String>,
 ) -> AppResult<BTreeSet<String>> {
-    let mut paths = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for item in items {
-        let path = match item {
-            MirrorItem::Success { path, .. } | MirrorItem::Failure { path, .. } => path,
-        };
-        if !required(path)
-            || path.starts_with('/')
-            || path.contains('\\')
-            || path
-                .split('/')
-                .any(|s| s.is_empty() || s == "." || s == "..")
-            || !paths.insert(path)
+        if let ManifestItem::Success {
+            object_key, cid, ..
+        } = item
+            && (!required(object_key)
+                || !required(cid)
+                || object_key == source_key
+                || !keys.insert(object_key.clone()))
         {
             return Err(invalid());
-        }
-        match item {
-            MirrorItem::Success {
-                object_key,
-                cid,
-                size,
-                ..
-            } => {
-                if !required(object_key)
-                    || object_key == source_key
-                    || !required(cid)
-                    || *size < 0
-                    || !keys.insert(object_key.clone())
-                {
-                    return Err(invalid());
-                }
-            }
-            MirrorItem::Failure { code, .. } if !required(code) || code.len() > 128 => {
-                return Err(invalid());
-            }
-            _ => {}
         }
     }
     if keys.len() != mutation_ids.len()
@@ -470,40 +430,11 @@ pub async fn admit_manifest_in_transaction(
     items: &[ManifestItem],
     mutation_ids: &BTreeMap<String, String>,
 ) -> AppResult<()> {
-    let items = items
-        .iter()
-        .map(|item| match item {
-            ManifestItem::Success {
-                path,
-                object_key,
-                cid,
-                size,
-            } => MirrorItem::Success {
-                path: path.clone(),
-                object_key: object_key.clone(),
-                cid: cid.clone(),
-                size: *size,
-            },
-            ManifestItem::Failure { path, code } => MirrorItem::Failure {
-                path: path.clone(),
-                code: code.clone(),
-            },
-        })
-        .collect::<Vec<_>>();
-    admit_mirror_items_in_transaction(tx, claim, &items, mutation_ids).await
-}
-
-pub(crate) async fn admit_mirror_items_in_transaction(
-    tx: &DatabaseTransaction,
-    claim: &Claim,
-    items: &[MirrorItem],
-    mutation_ids: &BTreeMap<String, String>,
-) -> AppResult<()> {
     let batch = live(tx, claim).await?;
     if batch.state != "pending" || batch.input_sha256.is_none() {
         return Err(stale());
     }
-    let keys = valid_manifest(items, &batch.source_key, mutation_ids)?;
+    let keys = output_keys(items, &batch.source_key, mutation_ids)?;
     let now = database_now(tx).await?;
     let guards = ownership::admit_zip_outputs_without_source_in_transaction(
         tx,
@@ -515,48 +446,7 @@ pub(crate) async fn admit_mirror_items_in_transaction(
     )
     .await?;
     use sea_orm::sea_query::{Alias, Query};
-    for chunk in items.chunks(100) {
-        let mut insert = Query::insert();
-        insert.into_table(Alias::new("zip_v2_manifest")).columns(
-            [
-                "batch_id",
-                "path",
-                "object_key",
-                "cid",
-                "size",
-                "error_code",
-                "created_at",
-            ]
-            .map(Alias::new),
-        );
-        for item in chunk {
-            let (path, key, cid, size, code) = match item {
-                MirrorItem::Success {
-                    path,
-                    object_key,
-                    cid,
-                    size,
-                } => (
-                    path,
-                    Some(object_key.clone()),
-                    Some(cid.clone()),
-                    Some(*size),
-                    None,
-                ),
-                MirrorItem::Failure { path, code } => (path, None, None, None, Some(code.clone())),
-            };
-            insert.values_panic([
-                claim.batch_id.clone().into(),
-                path.clone().into(),
-                key.into(),
-                cid.into(),
-                size.into(),
-                code.into(),
-                now.into(),
-            ]);
-        }
-        tx.execute(tx.get_database_backend().build(&insert)).await?;
-    }
+    ManifestItem::prepare_manifest_in_transaction(tx, &claim.batch_id, items).await?;
     for chunk in guards.chunks(100) {
         let mut insert = Query::insert();
         insert.into_table(Alias::new("zip_v2_targets")).columns(
@@ -584,8 +474,8 @@ pub(crate) async fn admit_mirror_items_in_transaction(
         tx.execute(tx.get_database_backend().build(&insert)).await?;
     }
     let changed = tx.execute(statement(tx,
-        "UPDATE zip_v2_executions SET state='admitted',updated_at=? WHERE id=? AND epoch=? AND worker=? AND state='pending'",
-        "UPDATE zip_v2_executions SET state='admitted',updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND state='pending'",
+        "UPDATE zip_batches SET v2_state='admitted',v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state='pending'",
+        "UPDATE zip_batches SET v2_state='admitted',v2_updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND v2_state='pending'",
         vec![now.into(),claim.batch_id.clone().into(),claim.epoch.into(),claim.worker.clone().into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
@@ -596,13 +486,13 @@ pub(crate) async fn admit_mirror_items_in_transaction(
 async fn mark_fenced(tx: &DatabaseTransaction, batch: &Snapshot, claim: &Claim) -> AppResult<()> {
     let now = database_now(tx).await?;
     let changed = tx.execute(statement(tx,
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result='fenced',updated_at=? WHERE id=? AND epoch=? AND worker=? AND state='admitted'",
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result='fenced',updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND state='admitted'",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result='fenced',v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state='admitted'",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result='fenced',v2_updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND v2_state='admitted'",
         vec![now.into(),batch.id.clone().into(),claim.epoch.into(),claim.worker.clone().into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
     }
-    Ok(())
+    crate::store::hot_unpin::release_zip_execution(tx, &batch.id, true).await
 }
 
 /// Change the *same* surviving authority to a new token; neither a fresh
@@ -757,8 +647,8 @@ pub async fn claim(
         .await?;
     }
     let changed = tx.execute(statement(&tx,
-        "UPDATE zip_v2_executions SET epoch=?,worker=?,lease_until=?,updated_at=? WHERE id=? AND epoch=? AND state=?",
-        "UPDATE zip_v2_executions SET epoch=$1,worker=$2,lease_until=$3,updated_at=$4 WHERE id=$5 AND epoch=$6 AND state=$7",
+        "UPDATE zip_batches SET epoch=?,worker=?,lease_until=?,v2_updated_at=? WHERE id=? AND epoch=? AND v2_state=?",
+        "UPDATE zip_batches SET epoch=$1,worker=$2,lease_until=$3,v2_updated_at=$4 WHERE id=$5 AND epoch=$6 AND v2_state=$7",
         vec![epoch.into(),worker.into(),until.into(),now.into(),id.into(),batch.epoch.into(),batch.state.into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
@@ -817,8 +707,8 @@ pub async fn renew(db: &DatabaseConnection, claim: &Claim, lease_seconds: i64) -
         }
     }
     let changed = tx.execute(statement(&tx,
-        "UPDATE zip_v2_executions SET lease_until=?,updated_at=? WHERE id=? AND epoch=? AND worker=? AND state=?",
-        "UPDATE zip_v2_executions SET lease_until=$1,updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND state=$6",
+        "UPDATE zip_batches SET lease_until=?,v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state=?",
+        "UPDATE zip_batches SET lease_until=$1,v2_updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND v2_state=$6",
         vec![(now+Duration::seconds(lease_seconds)).into(),now.into(),claim.batch_id.clone().into(),claim.epoch.into(),claim.worker.clone().into(),batch.state.into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
@@ -886,12 +776,13 @@ pub async fn complete_in_transaction(
     let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
     let now = database_now(tx).await?;
     let changed = tx.execute(statement(tx,
-        "UPDATE zip_v2_executions SET state='completed',terminal_result=?,updated_at=? WHERE id=? AND epoch=? AND worker=? AND state='admitted'",
-        "UPDATE zip_v2_executions SET state='completed',terminal_result=$1,updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND state='admitted'",
+        "UPDATE zip_batches SET v2_state='completed',v2_terminal_result=?,v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state='admitted'",
+        "UPDATE zip_batches SET v2_state='completed',v2_terminal_result=$1,v2_updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND v2_state='admitted'",
         vec![terminal_result.into(),now.into(),claim.batch_id.clone().into(),claim.epoch.into(),claim.worker.clone().into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
     }
+    crate::store::hot_unpin::release_zip_execution(tx, &batch.id, false).await?;
     ownership::complete_zip_output_guards_in_transaction(
         tx,
         &batch.bucket,
@@ -932,12 +823,13 @@ pub async fn fence(db: &DatabaseConnection, claim: &Claim) -> AppResult<bool> {
         return Ok(false);
     }
     let changed = tx.execute(statement(&tx,
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result='fenced',updated_at=? WHERE id=? AND epoch=? AND worker=? AND state IN ('pending','admitted')",
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result='fenced',updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND state IN ('pending','admitted')",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result='fenced',v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state IN ('pending','admitted')",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result='fenced',v2_updated_at=$1 WHERE id=$2 AND epoch=$3 AND worker=$4 AND v2_state IN ('pending','admitted')",
         vec![database_now(&tx).await?.into(),claim.batch_id.clone().into(),claim.epoch.into(),claim.worker.clone().into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
     }
+    crate::store::hot_unpin::release_zip_execution(&tx, &batch.id, true).await?;
     tx.commit().await?;
     Ok(true)
 }

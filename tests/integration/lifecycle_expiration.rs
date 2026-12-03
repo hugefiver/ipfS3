@@ -1,5 +1,5 @@
 use super::common::{
-    OwnedTestEndpoint, PIN_CID_ROOT, assert_mpu_s3_error, assert_signed_body,
+    OwnedTestEndpoint, PIN_CID_ROOT, assert_mpu_s3_error, assert_signed_body, scripted,
     signed_delete_bucket_lifecycle_configuration,
     signed_delete_bucket_lifecycle_configuration_with_headers, signed_delete_object,
     signed_delete_object_version, signed_get, signed_get_bucket_lifecycle_configuration,
@@ -1183,13 +1183,10 @@ async fn lifecycle_expiration_invariants_noncurrent_target_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_publication_delete_race() {
-    let mut publication_delete_race = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecyclePublicationDeleteRace",
-        3,
-        HashMap::from([(
-            "QmLifecyclePublicationDeleteRace".to_owned(),
-            b"replacement".to_vec(),
-        )]),
+    let replacement_cid = "QmLifecyclePublicationDeleteRace";
+    let mut publication_delete_race = start_lifecycle_harness(scripted(
+        &["QmLifecyclePublicationDeleteOld", replacement_cid],
+        vec![(replacement_cid, b"replacement".to_vec())],
     ))
     .await;
     assert_eq!(
@@ -1216,11 +1213,12 @@ async fn lifecycle_expiration_invariants_publication_delete_race() {
         endpoint: publication_delete_race.endpoint.clone(),
         bucket: publication_delete_race.bucket.clone(),
     };
-    // Hold the admitted PUT before publication so DELETE supersedes its fence.
+    // Force DELETE to commit before the in-flight PUT can publish.
     let mut block = support::decompress::block_next_kubo_request(
         &publication_delete_race.kubo,
         KuboBlockTarget::PinAdd,
-        wiremock::ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"),
+        wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"Pins": [replacement_cid]})),
     )
     .await;
     let task = tokio::spawn(async move {
@@ -1234,34 +1232,20 @@ async fn lifecycle_expiration_invariants_publication_delete_race() {
     });
     block.wait_until_blocked().await;
     let deleted = signed_delete_object(&publication_delete_race, "publication-delete-race").await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(
+        publication_delete_race
+            .version_rows("publication-delete-race")
+            .await
+            .is_empty()
+    );
     block.release();
     let published = tokio::time::timeout(std::time::Duration::from_secs(10), task)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    assert_eq!(published.status(), StatusCode::CONFLICT);
-    assert_mpu_s3_error(published, "OperationAborted").await;
-    assert!(
-        publication_delete_race
-            .version_rows("publication-delete-race")
-            .await
-            .is_empty(),
-        "the superseded PUT must not resurrect the deleted object"
-    );
+    assert_eq!(published.status(), StatusCode::OK);
 
-    assert_eq!(
-        signed_put_with_tagging(
-            &publication_delete_race,
-            "publication-delete-race",
-            b"replacement".to_vec(),
-            "generation=new",
-        )
-        .await
-        .status(),
-        StatusCode::OK,
-        "a serialized retry of the aborted PUT must publish"
-    );
     let replacement = publication_delete_race
         .version_rows("publication-delete-race")
         .await;

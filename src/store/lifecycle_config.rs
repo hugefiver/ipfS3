@@ -1,9 +1,9 @@
 use chrono::Duration;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionError,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionError,
     TransactionTrait,
-    sea_query::{Condition, Expr, LockBehavior, LockType, OnConflict},
+    sea_query::{Condition, Expr, LockBehavior, LockType},
 };
 
 use crate::error::{AppError, AppResult};
@@ -35,43 +35,12 @@ pub async fn put_configuration_for_owner(
     canonical_json: &str,
     expected_owner: Option<&str>,
 ) -> AppResult<i64> {
-    let bucket_name = bucket_name.to_owned();
-    let canonical_json = canonical_json.to_owned();
-    let expected_owner = expected_owner.map(str::to_owned);
-    db.transaction(move |txn| {
-        Box::pin(async move {
-            lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
-            let now = database_now(txn).await?;
-            let previous = lock_configuration(txn, &bucket_name).await?;
-            let revision = next_revision(previous.as_ref())?;
-            upsert_configuration(
-                txn,
-                &bucket_name,
-                Some(canonical_json),
-                revision,
-                previous.map(|configuration| configuration.created_at),
-                now,
-            )
-            .await?;
-            Ok(revision)
-        })
-    })
-    .await
-    .map_err(normalize_transaction_error)
+    replace_configuration(db, bucket_name, Some(canonical_json), expected_owner).await
 }
 
 /// Returns the canonical active configuration. Missing and tombstoned rows are both absent.
 pub async fn get_configuration<C: ConnectionTrait>(db: &C, bucket_name: &str) -> AppResult<String> {
-    bucket::Entity::find_by_id(bucket_name.to_owned())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::NoSuchBucket(bucket_name.to_owned()))?;
-
-    bucket_lifecycle_config::Entity::find_by_id(bucket_name.to_owned())
-        .one(db)
-        .await?
-        .and_then(|configuration| configuration.canonical_json)
-        .ok_or(AppError::NoSuchLifecycleConfiguration)
+    get_configuration_for_owner(db, bucket_name, None).await
 }
 
 /// Returns the active lifecycle configuration after atomically checking the current owner.
@@ -81,19 +50,10 @@ pub async fn get_configuration_for_owner<C: ConnectionTrait>(
     expected_owner: Option<&str>,
 ) -> AppResult<String> {
     let backend = db.get_database_backend();
-    let parameter = match backend {
-        DatabaseBackend::Postgres => "$1",
-        DatabaseBackend::Sqlite | DatabaseBackend::MySql => "?",
-    };
     let row = db
         .query_one(Statement::from_sql_and_values(
             backend,
-            format!(
-                "SELECT b.owner, c.canonical_json \
-                 FROM buckets AS b \
-                 LEFT JOIN bucket_lifecycle_configs AS c ON c.bucket = b.name \
-                 WHERE b.name = {parameter}"
-            ),
+            "SELECT owner, lifecycle_json AS canonical_json FROM buckets WHERE name=$1",
             [bucket_name.to_owned().into()],
         ))
         .await?
@@ -115,28 +75,7 @@ pub async fn delete_configuration_for_owner(
     bucket_name: &str,
     expected_owner: Option<&str>,
 ) -> AppResult<i64> {
-    let bucket_name = bucket_name.to_owned();
-    let expected_owner = expected_owner.map(str::to_owned);
-    db.transaction(move |txn| {
-        Box::pin(async move {
-            lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
-            let now = database_now(txn).await?;
-            let previous = lock_configuration(txn, &bucket_name).await?;
-            let revision = next_revision(previous.as_ref())?;
-            upsert_configuration(
-                txn,
-                &bucket_name,
-                None,
-                revision,
-                previous.map(|configuration| configuration.created_at),
-                now,
-            )
-            .await?;
-            Ok(revision)
-        })
-    })
-    .await
-    .map_err(normalize_transaction_error)
+    replace_configuration(db, bucket_name, None, expected_owner).await
 }
 
 /// Claims the next least-recently scanned active configuration using the database clock.
@@ -208,8 +147,8 @@ pub(crate) async fn finish_scan_page_in_transaction(
 
     let now = database_now(txn).await?;
     let lease_is_active = match txn.get_database_backend() {
-        DatabaseBackend::Postgres => "\"scan_lease_until\" > clock_timestamp()",
-        DatabaseBackend::Sqlite => "julianday(\"scan_lease_until\") > julianday('now')",
+        DatabaseBackend::Postgres => "\"lifecycle_scan_lease_until\" > clock_timestamp()",
+        DatabaseBackend::Sqlite => "julianday(\"lifecycle_scan_lease_until\") > julianday('now')",
         DatabaseBackend::MySql => {
             return Err(AppError::Internal(
                 "lifecycle requires SQLite or PostgreSQL".to_owned(),
@@ -317,7 +256,7 @@ async fn first_claimable_configuration<C: ConnectionTrait>(
     let query = bucket_lifecycle_config::Entity::find()
         .filter(scan_claimable_condition(now))
         .order_by_asc(Expr::cust(
-            "CASE WHEN \"last_scanned_at\" IS NULL THEN 0 ELSE 1 END",
+            "CASE WHEN \"lifecycle_last_scanned_at\" IS NULL THEN 0 ELSE 1 END",
         ))
         .order_by_asc(bucket_lifecycle_config::Column::LastScannedAt)
         .order_by_asc(bucket_lifecycle_config::Column::UpdatedAt)
@@ -393,62 +332,25 @@ fn verify_expected_owner(
     }
 }
 
-async fn lock_configuration<C: ConnectionTrait>(
-    db: &C,
+async fn replace_configuration(
+    db: &DatabaseConnection,
     bucket_name: &str,
-) -> AppResult<Option<bucket_lifecycle_config::Model>> {
-    let query = bucket_lifecycle_config::Entity::find_by_id(bucket_name.to_owned());
-    if db.get_database_backend() == DatabaseBackend::Postgres {
-        return Ok(query.lock_exclusive().one(db).await?);
-    }
-    Ok(query.one(db).await?)
-}
-
-fn next_revision(previous: Option<&bucket_lifecycle_config::Model>) -> AppResult<i64> {
-    match previous {
-        Some(configuration) => configuration.revision.checked_add(1).ok_or_else(|| {
-            AppError::Database("lifecycle configuration revision overflow".to_owned())
-        }),
-        None => Ok(1),
-    }
-}
-
-async fn upsert_configuration<C: ConnectionTrait>(
-    db: &C,
-    bucket_name: &str,
-    canonical_json: Option<String>,
-    revision: i64,
-    created_at: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> AppResult<()> {
-    let model = bucket_lifecycle_config::ActiveModel {
-        bucket: Set(bucket_name.to_owned()),
-        canonical_json: Set(canonical_json),
-        revision: Set(revision),
-        scan_cursor: Set(None),
-        scan_lease_epoch: Set(0),
-        scan_lease_until: Set(None),
-        created_at: Set(created_at.unwrap_or(now)),
-        updated_at: Set(now),
-        last_scanned_at: Set(None),
-    };
-    bucket_lifecycle_config::Entity::insert(model)
-        .on_conflict(
-            OnConflict::column(bucket_lifecycle_config::Column::Bucket)
-                .update_columns([
-                    bucket_lifecycle_config::Column::CanonicalJson,
-                    bucket_lifecycle_config::Column::Revision,
-                    bucket_lifecycle_config::Column::ScanCursor,
-                    bucket_lifecycle_config::Column::ScanLeaseEpoch,
-                    bucket_lifecycle_config::Column::ScanLeaseUntil,
-                    bucket_lifecycle_config::Column::UpdatedAt,
-                    bucket_lifecycle_config::Column::LastScannedAt,
-                ])
-                .to_owned(),
-        )
-        .exec(db)
-        .await?;
-    Ok(())
+    canonical_json: Option<&str>,
+    expected_owner: Option<&str>,
+) -> AppResult<i64> {
+    let txn = db.begin().await?;
+    lock_bucket_and_verify_owner(&txn, bucket_name, expected_owner).await?;
+    let now = database_now(&txn).await?;
+    let row = txn.query_one(Statement::from_sql_and_values(txn.get_database_backend(),
+        "UPDATE buckets SET lifecycle_json=$1, lifecycle_revision=coalesce(lifecycle_revision,0)+1, \
+         lifecycle_scan_cursor=NULL, lifecycle_scan_lease_epoch=0, lifecycle_scan_lease_until=NULL, \
+         lifecycle_created_at=coalesce(lifecycle_created_at,$2), lifecycle_updated_at=$2, lifecycle_last_scanned_at=NULL \
+         WHERE name=$3 AND (lifecycle_revision IS NULL OR lifecycle_revision<9223372036854775807) RETURNING lifecycle_revision",
+        [canonical_json.into(), now.into(), bucket_name.into()])).await?
+        .ok_or_else(|| AppError::Database("lifecycle configuration revision overflow".to_owned()))?;
+    let revision = row.try_get("", "lifecycle_revision")?;
+    txn.commit().await?;
+    Ok(revision)
 }
 
 fn normalize_transaction_error(error: TransactionError<AppError>) -> AppError {
@@ -607,7 +509,7 @@ mod tests {
             Err(AppError::NoSuchBucket(name)) if name == "missing"
         ));
         assert_eq!(
-            bucket_lifecycle_config::Entity::find()
+            bucket_lifecycle_config::Entity::configured()
                 .count(&db)
                 .await
                 .unwrap(),

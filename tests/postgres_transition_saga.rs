@@ -12,7 +12,7 @@ use ipfs_s3_gateway::{
         import::ownership::StandardMutationGuard,
         lifecycle_action::{MAX_LIFECYCLE_ACTION_ATTEMPTS, claim_due, renew_claim},
         lifecycle_transition::{
-            TierCopyReceipt, TransitionPublishResult, publish, record_verified,
+            TierCopyReceipt, TransitionPublishResult, publish, record_verified, settle_cancelled,
         },
     },
 };
@@ -230,6 +230,47 @@ async fn postgres_transition_claim_fences_cover_lock_wait_stale_epoch_and_cleanu
     .expect("post-publication cleanup must remain reclaimable after another crash");
     assert_eq!(cleanup_again.action.id, "published-action");
     assert_eq!(cleanup_again.claim_epoch, cleanup.claim_epoch + 1);
+
+    let contender = fixture.connection().await;
+    let contender_pid = backend_pid(&contender).await;
+    let current = claim_model(&fixture.db, "stale-action", 2, "new-worker").await;
+    let guard = StandardMutationGuard {
+        mutation_id: "lifecycle:stale-action:2".to_owned(),
+        ..guard
+    };
+    let blocker = fixture.db.begin().await.unwrap();
+    blocker
+        .execute_unprepared("SELECT cid FROM physical_residencies WHERE tier = 'hot' AND cid = 'transition-cid' FOR UPDATE")
+        .await
+        .unwrap();
+    observer
+        .execute_unprepared("UPDATE lifecycle_actions SET lease_until = clock_timestamp() + interval '2 seconds' WHERE id = 'stale-action'")
+        .await
+        .unwrap();
+    let settle_task = tokio::spawn(async move {
+        let txn = contender.begin().await.unwrap();
+        let settled = settle_cancelled(&txn, &current, &guard, Some(&saga))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        settled
+    });
+    wait_until_blocked_by(&observer, contender_pid, blocker_pid).await;
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    blocker.commit().await.unwrap();
+    assert!(
+        !settle_task.await.unwrap(),
+        "expiry while waiting for the residency frontier must prevent settlement"
+    );
+    assert!(
+        lifecycle_transition::Entity::find_by_id("stale-action-saga")
+            .one(&observer)
+            .await
+            .unwrap()
+            .unwrap()
+            .settlement_kind
+            .is_none()
+    );
 
     observer.close().await.unwrap();
     fixture.cleanup().await;

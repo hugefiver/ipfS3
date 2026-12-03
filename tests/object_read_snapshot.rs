@@ -33,9 +33,9 @@ async fn signed_get_head_copy_release_snapshot_before_network_and_survive_source
         let harness = cors::start_harness().await;
         harness.seed_plain_object("source", CID, b"old").await;
         // A verified hot owner forces the runtime node check, including HEAD.
-        harness.state.store.db().execute_unprepared(
-            "UPDATE physical_residencies SET verification_state = 'verified', node_identity = 'node', verification_receipt = 'receipt', verified_at = CURRENT_TIMESTAMP"
-        ).await.unwrap();
+        harness.state.store.db().execute_unprepared(&format!(
+            "INSERT INTO physical_residencies(tier,cid,verification_state,node_identity,verification_receipt,verified_at,created_at,updated_at) VALUES('hot','{CID}','verified','node','receipt',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )).await.unwrap();
         let source = ipfs_s3_gateway::store::object_version::resolve_version(
             harness.state.store.db(),
             &harness.bucket,
@@ -162,14 +162,14 @@ async fn signed_get_head_copy_release_snapshot_before_network_and_survive_source
 }
 
 #[tokio::test]
-async fn signed_reads_fail_closed_on_real_residency_corruption_without_network() {
+async fn signed_reads_reject_an_unpublished_cold_residency_without_network() {
     let harness = cors::start_harness().await;
     harness.seed_plain_object("source", CID, b"old").await;
     harness
         .state
         .store
         .db()
-        .execute_unprepared("DELETE FROM version_residencies")
+        .execute_unprepared("UPDATE object_versions SET storage_tier='cold'")
         .await
         .unwrap();
     for operation in [Method::GET, Method::HEAD, Method::PUT] {

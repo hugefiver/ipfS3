@@ -123,7 +123,7 @@ async fn sqlite_upgrade_command_checks_existing_layout_without_writes() {
     assert!(!check(&url));
     store::initialization::open(&db).await.unwrap();
     store::bucket::create(&db, "existing", None).await.unwrap();
-    db.execute_unprepared("UPDATE seaql_migrations SET applied_at=7; INSERT INTO seaql_migrations VALUES ('m20261202_000001_primary_pins',3)").await.unwrap();
+    db.execute_unprepared("UPDATE seaql_migrations SET applied_at=7; INSERT INTO seaql_migrations VALUES ('m20261203_000001_repo_maintenance',3)").await.unwrap();
     assert!(check(&url.replace("mode=rwc", "mode=ro")));
     store::initialization::open(&db).await.unwrap();
     let dates = db

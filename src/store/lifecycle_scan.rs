@@ -1,6 +1,8 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, Select,
+    sea_query::{Alias, Expr, Query, SimpleExpr},
 };
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +167,32 @@ fn multipart_tuple_after(cursor: &LifecycleScanCursor) -> Condition {
         )
 }
 
+fn version_source(
+    bucket: &str,
+    is_latest: bool,
+    cursor: Option<&LifecycleScanCursor>,
+) -> Select<object_version::Entity> {
+    let mut query = object_version::Entity::find()
+        .filter(object_version::Column::Bucket.eq(bucket))
+        .filter(object_version::Column::IsLatest.eq(is_latest));
+    if let Some(cursor) = cursor {
+        query = query.filter(version_tuple_after(cursor));
+    }
+    query
+}
+
+fn multipart_source(
+    bucket: &str,
+    cursor: Option<&LifecycleScanCursor>,
+) -> Select<multipart_upload::Entity> {
+    let mut query =
+        multipart_upload::Entity::find().filter(multipart_upload::Column::Bucket.eq(bucket));
+    if let Some(cursor) = cursor {
+        query = query.filter(multipart_tuple_after(cursor));
+    }
+    query
+}
+
 fn cursor_for(source: LifecycleScanSource, candidate: &LifecycleCandidate) -> LifecycleScanCursor {
     match candidate {
         LifecycleCandidate::Version(candidate) => LifecycleScanCursor {
@@ -197,8 +225,8 @@ pub(crate) async fn version_evaluation_facts<C: ConnectionTrait>(
     Option<crate::residency::model::StorageClass>,
     bool,
 )> {
-    use crate::residency::model::{KuboTier, StorageClass, VerificationState};
-    use crate::store::{bucket, entities::version_residency, residency};
+    use crate::residency::model::{KuboTier, VerificationState};
+    use crate::store::{bucket, residency};
 
     let state = bucket::get_versioning_state(db, &row.bucket).await?;
     if version_kind(row)? == crate::store::object_version::VersionKind::DeleteMarker {
@@ -213,16 +241,6 @@ pub(crate) async fn version_evaluation_facts<C: ConnectionTrait>(
         return Err(AppError::Internal(
             "lifecycle content owner mismatch".to_owned(),
         ));
-    }
-    // Same legacy branch as residency backfill: a live content owner without a
-    // residency record is pending hot, never proof of verified content. Known
-    // residency records must resolve strictly; broken cold records cannot fall back.
-    if version_residency::Entity::find_by_id(&row.id)
-        .one(db)
-        .await?
-        .is_none()
-    {
-        return Ok((state, Some(StorageClass::Standard), false));
     }
     let resolved = residency::resolve_version_residency(db, &row.id).await?;
     Ok((
@@ -295,15 +313,8 @@ async fn source_page<C: ConnectionTrait>(
 ) -> AppResult<Vec<LifecycleCandidate>> {
     match source {
         LifecycleScanSource::Current | LifecycleScanSource::Noncurrent => {
-            let is_latest = source == LifecycleScanSource::Current;
-            let mut query = object_version::Entity::find()
+            let rows = version_source(bucket, source == LifecycleScanSource::Current, cursor)
                 .find_also_related(object::Entity)
-                .filter(object_version::Column::Bucket.eq(bucket))
-                .filter(object_version::Column::IsLatest.eq(is_latest));
-            if let Some(cursor) = cursor {
-                query = query.filter(version_tuple_after(cursor));
-            }
-            let rows = query
                 .order_by_asc(object_version::Column::Key)
                 .order_by_asc(object_version::Column::Sequence)
                 .order_by_asc(object_version::Column::Id)
@@ -332,12 +343,7 @@ async fn source_page<C: ConnectionTrait>(
             Ok(candidates)
         }
         LifecycleScanSource::Multipart => {
-            let mut query = multipart_upload::Entity::find()
-                .filter(multipart_upload::Column::Bucket.eq(bucket));
-            if let Some(cursor) = cursor {
-                query = query.filter(multipart_tuple_after(cursor));
-            }
-            let rows = query
+            let rows = multipart_source(bucket, cursor)
                 .order_by_asc(multipart_upload::Column::Key)
                 .order_by_asc(multipart_upload::Column::CreatedAt)
                 .order_by_asc(multipart_upload::Column::UploadId)
@@ -359,48 +365,47 @@ async fn source_page<C: ConnectionTrait>(
     }
 }
 
-async fn source_has_after<C: ConnectionTrait>(
-    db: &C,
+fn source_exists_after(
     bucket: &str,
-    source: LifecycleScanSource,
+    source: &LifecycleScanSource,
     cursor: Option<&LifecycleScanCursor>,
-) -> AppResult<bool> {
-    match source {
+) -> SimpleExpr {
+    Expr::exists(match source {
         LifecycleScanSource::Current | LifecycleScanSource::Noncurrent => {
-            let is_latest = source == LifecycleScanSource::Current;
-            let mut query = object_version::Entity::find()
-                .filter(object_version::Column::Bucket.eq(bucket))
-                .filter(object_version::Column::IsLatest.eq(is_latest));
-            if let Some(cursor) = cursor {
-                query = query.filter(version_tuple_after(cursor));
-            }
-            Ok(query.one(db).await?.is_some())
+            version_source(bucket, *source == LifecycleScanSource::Current, cursor)
+                .select_only()
+                .column(object_version::Column::Id)
+                .into_query()
         }
-        LifecycleScanSource::Multipart => {
-            let mut query = multipart_upload::Entity::find()
-                .filter(multipart_upload::Column::Bucket.eq(bucket));
-            if let Some(cursor) = cursor {
-                query = query.filter(multipart_tuple_after(cursor));
-            }
-            Ok(query.one(db).await?.is_some())
-        }
-    }
+        LifecycleScanSource::Multipart => multipart_source(bucket, cursor)
+            .select_only()
+            .column(multipart_upload::Column::UploadId)
+            .into_query(),
+    })
 }
 
-async fn source_exhausted_after<C: ConnectionTrait>(
+async fn page_has_more<C: ConnectionTrait>(
     db: &C,
     bucket: &str,
-    source: LifecycleScanSource,
-    candidates: &[LifecycleCandidate],
-    limit: u64,
+    cursor: &LifecycleScanCursor,
+    later_sources: &[LifecycleScanSource],
 ) -> AppResult<bool> {
-    if candidates.len() < limit as usize {
-        return Ok(true);
-    }
-    let cursor = candidates
-        .last()
-        .map(|candidate| cursor_for(source.clone(), candidate));
-    Ok(!source_has_after(db, bucket, source, cursor.as_ref()).await?)
+    // Keep the probes in scan order without fetching or decoding any candidate rows.
+    let has_more = later_sources.iter().fold(
+        Expr::case(
+            source_exists_after(bucket, &cursor.source, Some(cursor)),
+            Expr::value(true),
+        ),
+        |case, source| case.case(source_exists_after(bucket, source, None), Expr::value(true)),
+    );
+    let query = Query::select()
+        .expr_as(has_more.finally(Expr::value(false)), Alias::new("has_more"))
+        .to_owned();
+    let row = db
+        .query_one(db.get_database_backend().build(&query))
+        .await?
+        .expect("a scalar SELECT returns one row");
+    Ok(row.try_get("", "has_more")?)
 }
 
 pub async fn scan_candidate_page<C: ConnectionTrait>(
@@ -419,8 +424,8 @@ pub async fn scan_candidate_page<C: ConnectionTrait>(
     }
 
     let mut candidates = Vec::with_capacity(limit as usize);
-    let mut last_source = None;
-    let mut cycle_complete = false;
+    let mut next_cursor = None;
+    let mut cycle_complete = true;
     let mut bucket_state = None;
 
     let sources = [
@@ -436,18 +441,6 @@ pub async fn scan_candidate_page<C: ConnectionTrait>(
 
     for (index, source) in sources.iter().enumerate().skip(start_index) {
         let remaining = limit - candidates.len() as u64;
-        if remaining == 0 {
-            let mut later_source_has_candidates = false;
-            for later_source in sources.iter().skip(index) {
-                if source_has_after(db, bucket, later_source.clone(), None).await? {
-                    later_source_has_candidates = true;
-                    break;
-                }
-            }
-            cycle_complete = !later_source_has_candidates;
-            break;
-        }
-
         let source_cursor = cursor.filter(|cursor| cursor.source == *source);
         let page = source_page(
             db,
@@ -458,26 +451,21 @@ pub async fn scan_candidate_page<C: ConnectionTrait>(
             &mut bucket_state,
         )
         .await?;
-        let exhausted =
-            source_exhausted_after(db, bucket, source.clone(), &page, remaining).await?;
-        if !page.is_empty() {
-            last_source = Some(source.clone());
+        let Some(last) = page.last() else {
+            continue;
+        };
+        let page_cursor = cursor_for(source.clone(), last);
+        let full = page.len() as u64 == remaining;
+        if full {
+            cycle_complete =
+                !page_has_more(db, bucket, &page_cursor, &sources[index + 1..]).await?;
         }
+        next_cursor = Some(page_cursor);
         candidates.extend(page);
-
-        if !exhausted {
-            break;
-        }
-        if *source == LifecycleScanSource::Multipart {
-            cycle_complete = true;
+        if full {
             break;
         }
     }
-
-    let next_cursor = match (last_source, candidates.last()) {
-        (Some(source), Some(candidate)) => Some(cursor_for(source, candidate)),
-        _ => None,
-    };
     Ok(LifecycleCandidatePage {
         candidates,
         next_cursor,
@@ -546,7 +534,7 @@ mod tests {
                 key_wrap: Set(None),
                 sse_c_key_fingerprint: Set(None),
                 multipart: Set(false),
-                is_latest: Set(is_latest),
+                is_latest: Set(false),
                 created_at: Set(now),
             })
             .exec(db)
@@ -565,6 +553,7 @@ mod tests {
             }),
             object_id: Set(object_id.map(str::to_owned)),
             pin_decision: Set(None),
+            storage_tier: Set("hot".into()),
             sequence: Set(sequence),
             is_latest: Set(is_latest),
             lifecycle_age_started_at: Set(now),

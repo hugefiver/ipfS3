@@ -2,15 +2,15 @@ use super::{CapturedZipPublication, ZipPublicationAuthority, capture::read_captu
 use crate::{
     error::AppResult,
     store::{
-        entities::{zip_batch, zip_manifest_entry},
+        entities::zip_batch,
         import::ownership::{self, StandardMutationGuard},
         object_version::PublicationResult,
         zip::{execution, import_intake},
     },
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, Statement};
-use std::collections::{BTreeMap, BTreeSet};
+use sea_orm::DatabaseTransaction;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub enum ZipExecutionSettlement {
@@ -115,19 +115,11 @@ pub(super) async fn verify_ownership(
     Ok(snapshot)
 }
 
-pub(super) async fn verify_manifest(
-    tx: &DatabaseTransaction,
+pub(super) fn verify_source_guard(
     request: &CapturedZipPublication,
     snapshot: &execution::Snapshot,
     row: &zip_batch::Model,
-    entries: &[zip_manifest_entry::Model],
 ) -> AppResult<()> {
-    if row.source != snapshot.source
-        || row.token != snapshot.token
-        || row.captured_options != snapshot.captured_options
-    {
-        return Err(invalid());
-    }
     let stored_guard =
         if let Some(generation) = row.input_identity.strip_prefix("zip-v2-source-gen:") {
             Some(StandardMutationGuard {
@@ -145,36 +137,6 @@ pub(super) async fn verify_manifest(
     };
     if &stored_guard != source_guard {
         return Err(invalid());
-    }
-    let placeholder = if tx.get_database_backend() == DatabaseBackend::Postgres {
-        "$1"
-    } else {
-        "?"
-    };
-    let rows = tx.query_all(Statement::from_sql_and_values(tx.get_database_backend(),
-        format!("SELECT path,object_key,cid,size,error_code FROM zip_v2_manifest WHERE batch_id={placeholder}"),
-        [request.batch_id.clone().into()])).await?;
-    let legacy: BTreeMap<_, _> = entries
-        .iter()
-        .map(|entry| (entry.path.as_str(), entry))
-        .collect();
-    if legacy.len() != rows.len() {
-        return Err(invalid());
-    }
-    for row in rows {
-        let path: String = row.try_get("", "path")?;
-        let key: Option<String> = row.try_get("", "object_key")?;
-        let cid: Option<String> = row.try_get("", "cid")?;
-        let size: Option<i64> = row.try_get("", "size")?;
-        let code: Option<String> = row.try_get("", "error_code")?;
-        let mirror = legacy.get(path.as_str()).ok_or_else(invalid)?;
-        if mirror.object_key != key
-            || mirror.cid != cid
-            || mirror.size != size
-            || mirror.error_code != code
-        {
-            return Err(invalid());
-        }
     }
     Ok(())
 }

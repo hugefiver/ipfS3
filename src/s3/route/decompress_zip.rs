@@ -63,7 +63,10 @@ pub(super) fn parse_publication_tags(headers: &HeaderMap) -> S3Result<Vec<Object
     crate::zip::options::parse_authenticated_zip_tagging(value, true)
 }
 
-pub(super) fn insert_version_id_header(headers: &mut HeaderMap, version_id: Option<&str>) -> S3Result<()> {
+pub(super) fn insert_version_id_header(
+    headers: &mut HeaderMap,
+    version_id: Option<&str>,
+) -> S3Result<()> {
     if let Some(version_id) = version_id {
         headers.insert(
             "x-amz-version-id",
@@ -326,7 +329,7 @@ async fn build_zip_root(
         }
         Err(error) => {
             if let Some(candidate) = error.candidate()
-                && let Err(error) = crate::store::zip::retain_candidate(
+                && crate::store::zip::retain_candidate(
                     db,
                     &claim,
                     &candidate.node_identity,
@@ -334,8 +337,9 @@ async fn build_zip_root(
                     &candidate.cid,
                 )
                 .await
+                .is_err()
             {
-                tracing::warn!(%error, batch_id, "ZIP root candidate retention failed; claim remains recoverable");
+                tracing::warn!("ZIP root candidate retention failed; claim remains recoverable");
                 return RootOutcome::ClaimedFailed {
                     claim,
                     code: "root_receipt_failed",
@@ -358,17 +362,21 @@ async fn build_zip_root(
     let node = root.local_residency.node_identity;
     let cid = root.cid;
     let receipt = serde_json::json!({"node_identity": node, "cid": cid}).to_string();
-    if let Err(error) = crate::store::zip::retain_candidate(db, &claim, &node, "hot", &cid).await {
-        tracing::warn!(%error, batch_id, "ZIP root candidate retention failed; claim remains recoverable");
+    if crate::store::zip::retain_candidate(db, &claim, &node, "hot", &cid)
+        .await
+        .is_err()
+    {
+        tracing::warn!("ZIP root candidate retention failed; claim remains recoverable");
         return RootOutcome::ClaimedFailed {
             claim,
             code: "root_receipt_failed",
         };
     }
-    if let Err(error) =
-        crate::store::zip::verify_root(db, &claim, &node, "hot", &cid, &receipt).await
+    if crate::store::zip::verify_root(db, &claim, &node, "hot", &cid, &receipt)
+        .await
+        .is_err()
     {
-        tracing::warn!(%error, batch_id, "ZIP root verification receipt failed; candidate remains retained");
+        tracing::warn!("ZIP root verification receipt failed; candidate remains retained");
         return RootOutcome::ClaimedFailed {
             claim,
             code: "root_receipt_failed",

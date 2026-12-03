@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     metrics::{Metrics, PinMetrics},
     pinning::{
+        config::ProviderLimitMap,
         coordinator::PinningCoordinator,
         provider::{
             PinningProvider, ProviderError, ProviderErrorClass, RemotePinStatus, SubmitPin,
@@ -70,7 +71,7 @@ pub(crate) fn start(
             dispatch::run(
                 store.clone(),
                 lanes,
-                coordinator.provider_limits(),
+                Arc::new(coordinator.provider_limits().clone()),
                 config.worker_concurrency,
                 interval,
                 coordinator.subscribe_pin_work(),
@@ -131,6 +132,7 @@ async fn perform(
     store: Store,
     provider: Arc<dyn PinningProvider>,
     claim: Claim,
+    limits: Arc<ProviderLimitMap>,
     metrics: Option<Arc<PinMetrics>>,
 ) -> Rescan {
     let timed = metrics.is_some() || tracing::enabled!(tracing::Level::DEBUG);
@@ -146,7 +148,15 @@ async fn perform(
     let settle_started = timed.then(Instant::now);
     let mut cleanup = None;
     for attempt in 0..3 {
-        match resources::settle_dispatch(store.db(), &claim, outcome.clone(), Utc::now()).await {
+        match resources::settle_dispatch(
+            store.db(),
+            &claim,
+            outcome.clone(),
+            Some(&limits),
+            Utc::now(),
+        )
+        .await
+        {
             Ok(settlement) => {
                 cleanup = Some(settlement);
                 break;

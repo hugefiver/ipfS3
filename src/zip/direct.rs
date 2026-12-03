@@ -95,8 +95,8 @@ async fn read_archive<R: AsyncRead + Unpin + Send>(
         let name = filename.as_str().map_err(|_| invalid())?.to_owned();
         let (name_len, variable) = probe.take_name_and_extra();
         let (raw, extra) = variable.split_at_checked(name_len).ok_or_else(invalid)?;
-        let (_, unicode) = central::extra_fields(extra)?;
-        let alias = if let Some(field) = unicode {
+        let extra = central::extra_fields(extra)?;
+        let alias = if let Some(field) = extra.unicode_path {
             // async_zip exposes the alternative only after verifying the CRC of the legacy name.
             if filename.alternative() != Some(raw)
                 || field.first() != Some(&1)

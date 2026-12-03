@@ -77,6 +77,33 @@ pub(crate) async fn bucket_scope<'a>(
     Ok(scope)
 }
 
+/// PUT binds its later publication to the same bucket row that granted access.
+pub(crate) async fn put_bucket_scope<'a>(
+    state: &'a AppState,
+    db: &impl ConnectionTrait,
+    user: Option<&str>,
+    name: &str,
+) -> AppResult<(Scope<'a>, Option<String>)> {
+    let policies = &state.credentials.policies;
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT owner, canned_acl, incarnation FROM buckets WHERE name = $1",
+            [name.into()],
+        ))
+        .await?;
+    if let Some(row) = row {
+        let owner: Option<String> = row.try_get("", "owner")?;
+        let acl: Option<String> = row.try_get("", "canned_acl")?;
+        return Ok((
+            policies.bucket_scope(user, name, owner.as_deref(), acl.as_deref()),
+            Some(row.try_get("", "incarnation")?),
+        ));
+    }
+    let user = user.ok_or_else(|| AppError::AccessDenied("access denied".into()))?;
+    Ok((policies.scope(user, Some(name)), None))
+}
+
 async fn load_bucket_scope<'a>(
     state: &'a AppState,
     db: &impl ConnectionTrait,

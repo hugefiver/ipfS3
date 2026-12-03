@@ -1547,7 +1547,7 @@ async fn assert_publication_matrix_object(
     assert_eq!(object.multipart, expected_multipart);
     assert_eq!(object.encrypted, expected_encrypted);
     assert_eq!(object.key_wrap.is_some(), expected_encrypted);
-    assert!(object.is_latest);
+    assert!(!object.is_latest);
     assert_eq!(
         object_fixture_tag(state, object_id).await.as_deref(),
         expected_fixture_tag

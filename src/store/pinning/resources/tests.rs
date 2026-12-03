@@ -3,9 +3,8 @@ use super::*;
 mod dispatch_batch;
 mod pg_batch;
 
-#[path = "../../../../tests/support/baseline_postgres.rs"]
-mod postgres;
 use crate::{
+    baseline_postgres as postgres,
     pinning::{
         config::{LeaseDuration, ProviderLimitMap, ProviderLimits, ProviderMode},
         policy::{LeaseIntent, LeaseSource, ManualLeaseMutation},
@@ -20,9 +19,7 @@ async fn setup() -> DatabaseConnection {
     db.execute_unprepared("PRAGMA foreign_keys=ON")
         .await
         .unwrap();
-    db.execute_unprepared(include_str!("schema.sql"))
-        .await
-        .unwrap();
+    crate::store::run_migrations(&db).await.unwrap();
     db
 }
 
@@ -118,6 +115,10 @@ async fn definitive_failure_moves_only_current_one_refs_and_exhausts_candidates(
 
 async fn exercise_one_failover(db: DatabaseConnection) {
     let file = target(12, 3);
+    let equivalent = PinTargetSpec {
+        cid: crate::pinning::provider::canonical_cid(&file.cid).unwrap(),
+        logical_size: file.logical_size,
+    };
     let mut candidates = limits();
     let mut too_small = candidates["alpha"].clone();
     too_small.priority = 1;
@@ -127,27 +128,71 @@ async fn exercise_one_failover(db: DatabaseConnection) {
     no_slots.priority = 2;
     no_slots.max_pins = 0;
     candidates.insert("no-slots".into(), no_slots);
-    candidates.get_mut("beta").unwrap().priority = 3;
+    for name in ["removed", "retired", "shrunk", "zero-slots"] {
+        let mut route = candidates["alpha"].clone();
+        route.priority = 3;
+        candidates.insert(name.into(), route);
+    }
+    candidates.get_mut("beta").unwrap().priority = 4;
+    let mut last = candidates["beta"].clone();
+    last.priority = 5;
+    candidates.insert("last".into(), last);
     let one = intent(
         LeaseSource::Manual,
         ProviderMode::One,
-        &["alpha", "too-small", "no-slots", "beta"],
+        &[
+            "alpha",
+            "too-small",
+            "no-slots",
+            "removed",
+            "retired",
+            "shrunk",
+            "zero-slots",
+            "beta",
+            "last",
+        ],
     );
     let tx = db.begin().await.unwrap();
-    attach(&tx, "switch", &file, &one, &candidates, time(0))
+    attach(&tx, "switch", &equivalent, &one, &candidates, time(0))
         .await
         .unwrap();
     tx.commit().await.unwrap();
     add(
         &db,
         "stay",
-        &file,
+        &equivalent,
         &intent(LeaseSource::Automatic, ProviderMode::All, &["alpha"]),
         time(0),
     )
     .await;
+    db.execute(stmt(
+        &db,
+        "INSERT INTO pin_resources(provider,cid,source_cid,logical_size,status,action)
+         VALUES ('beta',$1,$2,$3,'waiting','submit')",
+        vec![
+            equivalent.cid.clone().into(),
+            file.cid.clone().into(),
+            file.logical_size.into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    db.execute(stmt(
+        &db,
+        "INSERT INTO primary_pins(cid,state) VALUES ($1,'released')",
+        vec![file.cid.clone().into()],
+    ))
+    .await
+    .unwrap();
     let first = next(&db, "alpha", 1).await.unwrap();
-    settle(&db, &first, Outcome::Failed, time(2)).await.unwrap();
+    candidates.remove("removed");
+    candidates.get_mut("retired").unwrap().enabled = false;
+    candidates.get_mut("shrunk").unwrap().max_bytes = file.logical_size - 1;
+    candidates.get_mut("zero-slots").unwrap().max_pins = 0;
+    candidates.get_mut("last").unwrap().priority = 0;
+    settle_dispatch(&db, &first, Outcome::Failed, Some(&candidates), time(2))
+        .await
+        .unwrap();
     let fixed = db
         .query_one(stmt(
             &db,
@@ -182,9 +227,37 @@ async fn exercise_one_failover(db: DatabaseConnection) {
     let second = next(&db, "beta", 3).await.unwrap();
     assert_eq!(second.cid, first.cid);
     assert_eq!(second.source_cid, file.cid);
-    settle(&db, &second, Outcome::Failed, time(4))
+    let adopted = db
+        .query_one(stmt(
+            &db,
+            "SELECT state FROM primary_pins WHERE cid=$1",
+            vec![file.cid.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted.try_get::<String>("", "state").unwrap(), "pending");
+    candidates.remove("last");
+    settle_dispatch(&db, &second, Outcome::Failed, Some(&candidates), time(4))
         .await
         .unwrap();
+    let resources = db
+        .query_all(stmt(
+            &db,
+            "SELECT provider,status FROM pin_resources WHERE cid=$1",
+            vec![second.cid.clone().into()],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resources.len(), 1);
+    assert_eq!(
+        resources[0].try_get::<String>("", "provider").unwrap(),
+        "beta"
+    );
+    assert_eq!(
+        resources[0].try_get::<String>("", "status").unwrap(),
+        "failed"
+    );
     assert!(next(&db, "alpha", 5).await.is_none());
     assert!(next(&db, "beta", 5).await.is_none());
 }
@@ -224,6 +297,28 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
         cid: crate::pinning::provider::canonical_cid(&file.cid).unwrap(),
         logical_size: file.logical_size,
     };
+    db.execute_unprepared(
+        "INSERT INTO buckets(name) VALUES ('off'),('on');
+         INSERT INTO hot_unpin_buckets(bucket) VALUES ('on');
+         INSERT INTO objects(id,bucket,key,cid,size,etag) VALUES
+         ('file-a','off','a','archive-a',8,'a'),('file-b','on','b','archive-b',8,'b');",
+    )
+    .await
+    .unwrap();
+    let targets = || {
+        vec![
+            equivalent.cid.clone().into(),
+            file.cid.clone().into(),
+            "archive-b".into(),
+        ]
+    };
+    db.execute(stmt(
+        &db,
+        "INSERT INTO primary_pins(cid,state) VALUES ($1,'released'),($2,'released'),($3,'failed')",
+        targets(),
+    ))
+    .await
+    .unwrap();
     add(
         &db,
         "file-a",
@@ -232,14 +327,17 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
         time(0),
     )
     .await;
-    add(
-        &db,
-        "file-b",
-        &file,
-        &intent(LeaseSource::Manual, ProviderMode::One, &["alpha"]),
-        time(0),
-    )
-    .await;
+    let manual_demand = intent(LeaseSource::Manual, ProviderMode::One, &["alpha"]);
+    add(&db, "file-b", &equivalent, &manual_demand, time(0)).await;
+    add(&db, "file-b", &file, &manual_demand, time(0)).await;
+    let pending =
+        "SELECT COUNT(*) AS n FROM primary_pins WHERE cid IN ($1,$2,$3) AND state='pending'";
+    let acquired = db
+        .query_one(stmt(&db, pending, targets()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(acquired.try_get::<i64>("", "n").unwrap(), 3);
     let first = next(&db, "alpha", 0).await.unwrap();
     assert_eq!(first.cid, equivalent.cid);
     assert_eq!(first.source_cid, file.cid);
@@ -250,6 +348,13 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
         Outcome::Submitted("remote-handle".into()),
         time(1),
     )
+    .await
+    .unwrap();
+    db.execute(stmt(
+        &db,
+        "UPDATE primary_pins SET state='released' WHERE cid IN ($1,$2,$3)",
+        targets(),
+    ))
     .await
     .unwrap();
     let tx = db.begin().await.unwrap();
@@ -264,6 +369,12 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    let renewed = db
+        .query_one(stmt(&db, pending, targets()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renewed.try_get::<i64>("", "n").unwrap(), 3);
     assert_eq!(expire(&db, time(60), 20).await.unwrap(), 1);
     assert!(next(&db, "alpha", 60).await.is_none());
     assert_eq!(
@@ -274,7 +385,20 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
             .expires_at,
         time(90)
     );
-    expire(&db, time(90), 20).await.unwrap();
+    assert_eq!(expire(&db, time(90), 20).await.unwrap(), 1);
+    let released = db
+        .query_all(stmt(
+            &db,
+            "SELECT bucket,cid FROM hot_unpin_candidates",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    let [candidate] = released.as_slice() else {
+        panic!("expected only the opted-in owner's candidate")
+    };
+    assert_eq!(candidate.try_get::<String>("", "bucket").unwrap(), "on");
+    assert_eq!(candidate.try_get::<String>("", "cid").unwrap(), file.cid);
     let remove = next(&db, "alpha", 90).await.unwrap();
     assert_eq!(remove.action, Action::Delete);
     assert_eq!(remove.handle.as_deref(), Some("remote-handle"));
@@ -309,6 +433,45 @@ async fn shared_canonical_resource_obeys_manual_renewal_and_last_expiry() {
 }
 
 #[tokio::test]
+async fn expiring_an_unused_resource_releases_its_cascaded_refs_in_each_bucket() {
+    let db = setup().await;
+    db.execute_unprepared(
+        "INSERT INTO buckets(name) VALUES ('first'),('second');
+         INSERT INTO hot_unpin_buckets(bucket) VALUES ('first'),('second');
+         INSERT INTO objects(id,bucket,key,cid,size,etag) VALUES
+         ('first','first','a','object-a',4,'a'),('second','second','b','object-b',4,'b');",
+    )
+    .await
+    .unwrap();
+    let file = target(1, 4);
+    let demand = intent(LeaseSource::Manual, ProviderMode::One, &["alpha"]);
+    add(&db, "first", &file, &demand, time(0)).await;
+    add(&db, "second", &file, &demand, time(1)).await;
+    assert_eq!(expire(&db, time(62), 1).await.unwrap(), 1);
+    let candidates = db
+        .query_all(stmt(
+            &db,
+            "SELECT bucket,cid FROM hot_unpin_candidates ORDER BY bucket",
+            vec![],
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.try_get::<String>("", "bucket").unwrap(),
+                row.try_get::<String>("", "cid").unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        candidates,
+        ["first", "second"].map(|bucket| (bucket.to_owned(), file.cid.clone()))
+    );
+    assert!(manual(&db, "second", time(62)).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn lost_post_never_reposts_and_late_ack_tracks_demand_reversals() {
     let db = setup().await;
     let file = target(2, 8);
@@ -333,6 +496,7 @@ async fn lost_post_never_reposts_and_late_ack_tracks_demand_reversals() {
             &db,
             &post,
             Outcome::Submitted("first-upload".into()),
+            Some(&limits()),
             time(14)
         )
         .await
@@ -350,6 +514,7 @@ async fn lost_post_never_reposts_and_late_ack_tracks_demand_reversals() {
             &db,
             &post,
             Outcome::Submitted("stale-upload".into()),
+            Some(&limits()),
             time(18)
         )
         .await
@@ -407,9 +572,7 @@ async fn provider_choice_and_dispatch_charge_real_bytes_once() {
 #[ignore = "requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_claim_and_expiry_skip_a_locked_resource() {
     postgres::with_schema(|db| async move {
-        db.execute_unprepared(include_str!("schema.sql"))
-            .await
-            .unwrap();
+        crate::store::run_migrations(&db).await.unwrap();
         let demand = intent(LeaseSource::Manual, ProviderMode::One, &["alpha"]);
         add(&db, "one", &target(1, 5), &demand, time(0)).await;
         add(&db, "two", &target(2, 5), &demand, time(0)).await;

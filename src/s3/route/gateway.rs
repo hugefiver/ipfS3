@@ -10,6 +10,15 @@ use crate::{
     state::AppState,
 };
 
+#[derive(Clone, Copy)]
+enum RouteKind {
+    DirectoryRoot,
+    DirectZip,
+    PinStatus,
+    Import,
+    Decompress,
+}
+
 pub struct GatewayRoute {
     state: Arc<AppState>,
     imports: ImportObjectRoute,
@@ -32,6 +41,28 @@ impl GatewayRoute {
             state,
         }
     }
+
+    fn classify(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        extensions: &mut http::Extensions,
+    ) -> Option<RouteKind> {
+        if super::directory_root::matches(uri) {
+            Some(RouteKind::DirectoryRoot)
+        } else if super::direct_zip::matches(uri) {
+            Some(RouteKind::DirectZip)
+        } else if crate::s3::ops::tagging::status::matches(uri) {
+            Some(RouteKind::PinStatus)
+        } else if self.imports.is_match(method, uri, headers, extensions) {
+            Some(RouteKind::Import)
+        } else if self.decompress.is_match(method, uri, headers, extensions) {
+            Some(RouteKind::Decompress)
+        } else {
+            None
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -43,11 +74,13 @@ impl S3Route for GatewayRoute {
         headers: &HeaderMap,
         extensions: &mut http::Extensions,
     ) -> bool {
-        super::directory_root::matches(uri)
-            || super::direct_zip::matches(uri)
-            || crate::s3::ops::tagging::status::matches(uri)
-            || self.imports.is_match(method, uri, headers, extensions)
-            || self.decompress.is_match(method, uri, headers, extensions)
+        if let Some(route) = self.classify(method, uri, headers, extensions) {
+            extensions.insert(route);
+            true
+        } else {
+            extensions.remove::<RouteKind>();
+            false
+        }
     }
 
     async fn check_access(&self, req: &mut S3Request<Body>) -> S3Result<()> {
@@ -55,31 +88,24 @@ impl S3Route for GatewayRoute {
     }
 
     async fn call(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
-        if super::directory_root::matches(&req.uri) {
-            return super::directory_root::call(&self.state, req).await;
+        // Direct S3Route callers can dispatch without first invoking is_match.
+        let route = req
+            .extensions
+            .remove::<RouteKind>()
+            .or_else(|| self.classify(&req.method, &req.uri, &req.headers, &mut req.extensions));
+        match route {
+            Some(RouteKind::DirectoryRoot) => super::directory_root::call(&self.state, req).await,
+            Some(RouteKind::DirectZip) => super::direct_zip::call(&self.state, req).await,
+            Some(RouteKind::PinStatus) => {
+                crate::s3::ops::tagging::status::get(&self.state, req).await
+            }
+            Some(RouteKind::Import) => self.imports.call_authenticated(req).await,
+            Some(RouteKind::Decompress) => self.decompress.call_authenticated(req).await,
+            None => Err(s3s::s3_error!(
+                MethodNotAllowed,
+                "request does not match a custom gateway route"
+            )),
         }
-        if super::direct_zip::matches(&req.uri) {
-            return super::direct_zip::call(&self.state, req).await;
-        }
-        if crate::s3::ops::tagging::status::matches(&req.uri) {
-            return crate::s3::ops::tagging::status::get(&self.state, req).await;
-        }
-        if self
-            .imports
-            .is_match(&req.method, &req.uri, &req.headers, &mut req.extensions)
-        {
-            return self.imports.call_authenticated(req).await;
-        }
-        if self
-            .decompress
-            .is_match(&req.method, &req.uri, &req.headers, &mut req.extensions)
-        {
-            return self.decompress.call_authenticated(req).await;
-        }
-        Err(s3s::s3_error!(
-            MethodNotAllowed,
-            "request does not match a custom gateway route"
-        ))
     }
 }
 
@@ -94,7 +120,7 @@ mod tests {
     use axum::error_handling::HandleError;
     use http::StatusCode;
     use s3s::service::S3ServiceBuilder;
-    use sea_orm::{Database, PaginatorTrait};
+    use sea_orm::{Database, EntityTrait, PaginatorTrait};
 
     use super::*;
     use crate::{
@@ -159,6 +185,7 @@ mod tests {
         }
 
         async fn call(&self, req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+            assert!(req.extensions.get::<RouteKind>().is_some());
             self.dispatches.fetch_add(1, Ordering::SeqCst);
             self.gateway.call(req).await
         }

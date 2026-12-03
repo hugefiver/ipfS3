@@ -577,7 +577,7 @@ async fn current_postgres_schema_is_complete(db: &DatabaseConnection) -> Result<
                            AND data_type = 'text') AS bucket_versioning, \
                  EXISTS (SELECT 1 FROM information_schema.columns \
                          WHERE table_schema = current_schema() \
-                           AND table_name = 'bucket_cors_configs' AND column_name = 'canonical_json' \
+                           AND table_name = 'buckets' AND column_name = 'cors_json' \
                            AND data_type = 'text') AS bucket_cors, \
                  EXISTS (SELECT 1 FROM information_schema.columns \
                          WHERE table_schema = current_schema() \
@@ -591,9 +591,10 @@ async fn current_postgres_schema_is_complete(db: &DatabaseConnection) -> Result<
                          WHERE table_schema = current_schema() \
                            AND table_name = 'standard_mutation_leases' AND column_name = 'lease_until' \
                            AND data_type = 'timestamp with time zone') AS mutation_leases, \
-                 EXISTS (SELECT 1 FROM information_schema.tables \
-                         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
-                           AND table_name = 'import_job_requests') AS import_requests, \
+                 EXISTS (SELECT 1 FROM information_schema.columns \
+                         WHERE table_schema = current_schema() \
+                           AND table_name = 'import_jobs' AND column_name = 'source_value' \
+                           AND data_type = 'text') AS import_requests, \
                  EXISTS (SELECT 1 FROM information_schema.tables \
                          WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
                            AND table_name = 'pin_refs') AS pin_refs, \
@@ -1123,10 +1124,12 @@ async fn postgres_standard_publication_insert_is_compatible_with_guarded_import_
         .await
         .unwrap();
     assert_eq!(rows.len(), 3);
-    let latest = rows.iter().filter(|row| row.is_latest).collect::<Vec<_>>();
-    assert_eq!(latest.len(), 1);
+    assert!(rows.iter().all(|row| !row.is_latest));
+    let latest = store::object::get_latest(&fixture, &bucket_name, key)
+        .await
+        .unwrap();
     assert_eq!(
-        (latest[0].id.as_str(), latest[0].cid.as_str()),
+        (latest.id.as_str(), latest.cid.as_str()),
         (import_object_id.as_str(), "bafy-import")
     );
     assert_eq!(job(&fixture, &import_job_id).await.state, "completed");

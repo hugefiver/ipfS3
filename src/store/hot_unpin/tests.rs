@@ -1,4 +1,5 @@
 use super::*;
+use crate::baseline_postgres as postgres;
 use sea_orm::Database;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -20,8 +21,11 @@ async fn batch_workflow(db: DatabaseConnection) {
     assert!(!has_due(&db).await.unwrap());
     db.execute_unprepared(&format!("INSERT INTO hot_unpin_buckets VALUES ('source');
         INSERT INTO directory_roots VALUES ('source','a','latest','{A}'),('source','b','latest','{B}');
-        INSERT INTO primary_pins(cid,state) VALUES ('{A}','pinned'),('{B}','pinned');
-        DELETE FROM directory_roots; DELETE FROM buckets WHERE name='source'" )).await.unwrap();
+        INSERT INTO primary_pins(cid,state) VALUES ('{A}','pinned'),('{B}','pinned');" )).await.unwrap();
+    crate::store::directory_roots::release(&db, "source", "a", "latest")
+        .await
+        .unwrap();
+    crate::store::bucket::delete(&db, "source").await.unwrap();
     assert!(has_due(&db).await.unwrap());
     Mock::given(method("POST"))
         .and(path("/api/v0/pin/rm"))
@@ -41,6 +45,11 @@ async fn batch_workflow(db: DatabaseConnection) {
     assert_eq!(args, BTreeSet::from([A.to_owned(), B.to_owned()]));
     assert!(has_unknown(&db).await.unwrap());
     assert!(!may_be_running(&db).await.unwrap());
+    db.execute_unprepared("UPDATE hot_unpin_candidates SET available_at=4102444800")
+        .await
+        .unwrap();
+    enqueue(&db, "source", B).await.unwrap();
+    assert!(!has_due(&db).await.unwrap());
     mock.reset().await;
     Mock::given(method("POST"))
         .and(path("/api/v0/pin/rm"))
@@ -62,9 +71,9 @@ async fn batch_workflow(db: DatabaseConnection) {
     assert!(!has_unknown(&db).await.unwrap());
     assert!(!has_due(&db).await.unwrap());
     let alias = crate::pinning::provider::canonical_cid(A).unwrap();
-    db.execute_unprepared(&format!(
-        "INSERT INTO objects(id,bucket,key,cid,size,etag) VALUES ('reissued','other','new','{alias}',1,'etag')"
-    ))
+    crate::store::object::upsert(
+        &db, "reissued", "other", "new", &alias, 1, None, &alias, None, false, None, None, false,
+    )
     .await
     .unwrap();
     let claimed = crate::store::primary_pins::claim(&db, 8, chrono::Utc::now().timestamp())
@@ -118,8 +127,6 @@ async fn shared_alias_defers_removal_and_proxy_timeout_fences_writers() {
     assert!(!has_due(&db).await.unwrap());
 }
 
-#[path = "../../../tests/support/baseline_postgres.rs"]
-mod postgres;
 #[tokio::test]
 #[ignore = "requires isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_batch_receipts_retry_and_new_reference_restore() {

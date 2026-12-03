@@ -74,6 +74,21 @@ pub async fn assert_hot_standard_residency_invariant(db: &DatabaseConnection) {
             .iter()
             .filter(|residency| residency.version_row_id == version.id)
             .collect::<Vec<_>>();
+        assert_eq!(version.storage_tier, "hot");
+        if owned_residencies.is_empty() {
+            let resolved =
+                ipfs_s3_gateway::store::residency::resolve_version_residency(db, &version.id)
+                    .await
+                    .unwrap();
+            assert_eq!(resolved.identity.object_id, object.id);
+            assert_eq!(resolved.identity.cid, object.cid);
+            assert_eq!(
+                resolved.physical.verification_state,
+                ipfs_s3_gateway::residency::VerificationState::Pending
+            );
+            assert!(references.iter().all(|r| r.version_row_id != version.id));
+            continue;
+        }
         assert_eq!(
             owned_residencies.len(),
             1,

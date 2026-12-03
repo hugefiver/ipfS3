@@ -1,5 +1,5 @@
 use super::{reconcile, stmt};
-use crate::error::AppResult;
+use crate::{error::AppResult, pinning::config::ProviderLimitMap};
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, DatabaseConnection, TransactionTrait};
 
@@ -38,7 +38,9 @@ pub async fn settle(
     outcome: Outcome,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    settle_dispatch(db, claim, outcome, now).await.map(|_| ())
+    settle_dispatch(db, claim, outcome, None, now)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) struct Settlement {
@@ -50,6 +52,7 @@ pub(crate) async fn settle_dispatch(
     db: &DatabaseConnection,
     claim: &Claim,
     outcome: Outcome,
+    limits: Option<&ProviderLimitMap>,
     now: DateTime<Utc>,
 ) -> AppResult<Settlement> {
     let tx = db.begin().await?;
@@ -90,7 +93,7 @@ pub(crate) async fn settle_dispatch(
     let applied = result.rows_affected() != 0;
     let due_delete = if applied {
         if advance {
-            super::failover::advance(&tx, &claim.provider, &claim.cid, now).await?;
+            super::failover::advance(&tx, &claim.provider, &claim.cid, limits, now).await?;
         }
         reconcile(&tx, &claim.provider, &claim.cid, now).await?
     } else {

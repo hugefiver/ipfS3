@@ -4,7 +4,11 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 
 use crate::{error::AppResult, kubo::KuboClient};
 
+mod events;
 mod holders;
+pub(crate) use events::{
+    confirm_repin, legacy_input_cid, reacquire, release_from, release_import, release_zip_execution,
+};
 #[cfg(test)]
 mod tests;
 
@@ -20,9 +24,12 @@ pub(crate) struct BatchOutcome {
 }
 
 pub(crate) async fn enqueue(db: &impl ConnectionTrait, bucket: &str, cid: &str) -> AppResult<()> {
-    db.execute(Statement::from_sql_and_values(db.get_database_backend(),
-        "INSERT INTO hot_unpin_candidates(bucket,cid) SELECT $1,$2 FROM hot_unpin_buckets WHERE bucket=$1 ON CONFLICT(bucket,cid) DO NOTHING", [bucket.into(),cid.into()])).await?;
-    Ok(())
+    release_from(
+        db,
+        "SELECT CAST($1 AS TEXT) AS bucket, CAST($2 AS TEXT) AS cid",
+        vec![bucket.into(), cid.into()],
+    )
+    .await
 }
 
 pub(crate) async fn any_enabled(db: &DatabaseConnection) -> AppResult<bool> {

@@ -1,6 +1,6 @@
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, Set, Statement,
-    TransactionError, TransactionTrait, sea_query::OnConflict,
+    ConnectionTrait, DatabaseConnection, EntityTrait, QuerySelect, Statement, TransactionError,
+    TransactionTrait,
 };
 
 use crate::error::{AppError, AppResult};
@@ -15,12 +15,13 @@ pub async fn get_optional_configuration<C: ConnectionTrait>(
     db: &C,
     bucket_name: &str,
 ) -> AppResult<Option<String>> {
-    Ok(
-        bucket_cors_config::Entity::find_by_id(bucket_name.to_owned())
-            .one(db)
-            .await?
-            .map(|configuration| configuration.canonical_json),
-    )
+    Ok(bucket_cors_config::Entity::find_by_id(bucket_name)
+        .select_only()
+        .column(bucket_cors_config::Column::CanonicalJson)
+        .into_tuple::<Option<String>>()
+        .one(db)
+        .await?
+        .flatten())
 }
 
 /// Returns the stored CORS configuration after atomically checking the current bucket owner.
@@ -30,19 +31,10 @@ pub async fn get_optional_configuration_for_owner<C: ConnectionTrait>(
     expected_owner: Option<&str>,
 ) -> AppResult<Option<String>> {
     let backend = db.get_database_backend();
-    let parameter = match backend {
-        DatabaseBackend::Postgres => "$1",
-        DatabaseBackend::Sqlite | DatabaseBackend::MySql => "?",
-    };
     let row = db
         .query_one(Statement::from_sql_and_values(
             backend,
-            format!(
-                "SELECT b.owner, c.canonical_json \
-                 FROM buckets AS b \
-                 LEFT JOIN bucket_cors_configs AS c ON c.bucket = b.name \
-                 WHERE b.name = {parameter}"
-            ),
+            "SELECT owner, cors_json AS canonical_json FROM buckets WHERE name=$1",
             [bucket_name.to_owned().into()],
         ))
         .await?
@@ -75,23 +67,9 @@ pub async fn put_configuration_for_owner(
         Box::pin(async move {
             lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
             let now = database_now(txn).await?;
-            let model = bucket_cors_config::ActiveModel {
-                bucket: Set(bucket_name),
-                canonical_json: Set(canonical_json),
-                created_at: Set(now),
-                updated_at: Set(now),
-            };
-            bucket_cors_config::Entity::insert(model)
-                .on_conflict(
-                    OnConflict::column(bucket_cors_config::Column::Bucket)
-                        .update_columns([
-                            bucket_cors_config::Column::CanonicalJson,
-                            bucket_cors_config::Column::UpdatedAt,
-                        ])
-                        .to_owned(),
-                )
-                .exec(txn)
-                .await?;
+            txn.execute(Statement::from_sql_and_values(txn.get_database_backend(),
+                "UPDATE buckets SET cors_json=$1, cors_created_at=coalesce(cors_created_at,$2), cors_updated_at=$2 WHERE name=$3",
+                [canonical_json.into(), now.into(), bucket_name.into()])).await?;
             Ok(())
         })
     })
@@ -115,9 +93,9 @@ pub async fn delete_configuration_for_owner(
     db.transaction(move |txn| {
         Box::pin(async move {
             lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
-            bucket_cors_config::Entity::delete_by_id(bucket_name)
-                .exec(txn)
-                .await?;
+            txn.execute(Statement::from_sql_and_values(txn.get_database_backend(),
+                "UPDATE buckets SET cors_json=NULL, cors_created_at=NULL, cors_updated_at=NULL WHERE name=$1",
+                [bucket_name.into()])).await?;
             Ok(())
         })
     })
@@ -160,7 +138,9 @@ fn normalize_transaction_error(error: TransactionError<AppError>) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait};
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    };
 
     use super::{delete_configuration, get_optional_configuration, put_configuration};
     use crate::{
@@ -268,6 +248,11 @@ mod tests {
         );
         assert_eq!(
             bucket_cors_config::Entity::find()
+                .filter(
+                    bucket_cors_config::Column::CreatedAt
+                        .is_not_null()
+                        .or(bucket_cors_config::Column::UpdatedAt.is_not_null())
+                )
                 .count(&fixture.db)
                 .await
                 .unwrap(),

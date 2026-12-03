@@ -118,7 +118,7 @@ async fn versioned_fixture_from(fixture: Fixture) -> VersionedFixture {
     crate::store::object_version::remove_null_slot(db, BUCKET, KEY)
         .await
         .unwrap();
-    let historical = crate::store::object::get_latest(db, BUCKET, KEY)
+    let historical = crate::store::object::get_by_id(db, OBJECT_ID)
         .await
         .unwrap();
     let historical_version_id = db
@@ -138,26 +138,26 @@ async fn versioned_fixture_from(fixture: Fixture) -> VersionedFixture {
         })
         .await
         .unwrap();
-    crate::store::object::upsert(
+    let current = crate::store::object::insert_immutable_in_transaction(
         db,
-        "object-2",
-        BUCKET,
-        KEY,
-        "bafy-object-2",
-        20,
-        Some("application/octet-stream"),
-        "bafy-object-2",
-        None,
-        false,
-        None,
-        None,
-        false,
+        crate::store::object::LatestObjectRow {
+            id: "object-2".to_owned(),
+            bucket: BUCKET.to_owned(),
+            key: KEY.to_owned(),
+            cid: "bafy-object-2".to_owned(),
+            size: 20,
+            content_type: Some("application/octet-stream".to_owned()),
+            etag: "bafy-object-2".to_owned(),
+            metadata: None,
+            encrypted: false,
+            key_wrap: None,
+            sse_c_key_fingerprint: None,
+            multipart: false,
+            created_at: time(2),
+        },
     )
     .await
     .unwrap();
-    let current = crate::store::object::get_latest(db, BUCKET, KEY)
-        .await
-        .unwrap();
     let current_version_id = db
         .transaction({
             let current = current.clone();

@@ -28,7 +28,7 @@ use crate::{
         },
         zip::{self, execution},
     },
-    zip::batch::{FinalZipManifest, ManifestFailure, ManifestFile},
+    zip::batch::FinalZipManifest,
 };
 
 const LEASE_SECONDS: i64 = 60;
@@ -135,17 +135,10 @@ async fn retained_manifest(
     claim: &execution::Claim,
     publish_source: bool,
 ) -> S3Result<(FinalZipManifest, Option<StandardMutationGuard>)> {
-    let execution = execution::read(state.store.db(), &claim.batch_id)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(conflict)?;
     let retained = zip::snapshot(state.store.db(), &claim.batch_id)
         .await?
         .ok_or_else(conflict)?;
-    if execution.state != "admitted"
-        || execution.epoch != claim.epoch
-        || execution.worker.as_deref() != Some(&claim.worker)
-        || retained.batch.state != "open"
+    if retained.batch.state != "open"
         || !retained.batch.manifest_prepared
         || retained.batch.source != "mpu"
         || retained.batch.owner != intake.owner
@@ -178,38 +171,8 @@ async fn retained_manifest(
         }
         None
     };
-    let mut manifest = FinalZipManifest::default();
-    for entry in retained.entries {
-        if entry.version_row_id.is_some() {
-            return Err(conflict());
-        }
-        match (entry.object_key, entry.cid, entry.size, entry.error_code) {
-            (Some(key), Some(cid), Some(size), None) if size >= 0 => {
-                if key.strip_prefix(&intake.target_prefix) != Some(entry.path.as_str()) {
-                    manifest.root_error = Some("invalid_manifest");
-                }
-                manifest.successful.push(ManifestFile {
-                    relative_path: entry.path,
-                    object_key: key,
-                    cid,
-                    size,
-                });
-            }
-            (None, None, None, Some(code)) => {
-                let code = match code.as_str() {
-                    "entry_read_failed" => "entry_read_failed",
-                    "entry_upload_failed" => "entry_upload_failed",
-                    "entry_failed" => "entry_failed",
-                    _ => return Err(conflict()),
-                };
-                manifest.failed.push(ManifestFailure {
-                    path: entry.path,
-                    code,
-                });
-            }
-            _ => return Err(conflict()),
-        }
-    }
+    let manifest = super::v2::manifest_from_stored_entries(retained.entries, &intake.target_prefix)
+        .ok_or_else(conflict)?;
     Ok((manifest, source_guard))
 }
 
@@ -244,26 +207,7 @@ async fn admit_manifest(
     } else {
         None
     };
-    execution::admit_mirror_items_in_transaction(&tx, claim, &items, &ids)
-        .await
-        .map_err(store_error)?;
-    zip::BatchAdmission::admit_in_transaction(
-        &tx,
-        &zip::BatchAdmission {
-            id: claim.batch_id.clone(),
-            owner: intake.owner.clone(),
-            source: "mpu".into(),
-            token: intake.token.clone(),
-            fingerprint: "pending".into(),
-            bucket: intake.bucket.clone(),
-            archive_key: intake.archive_key.clone(),
-            input_identity: "pending".into(),
-            captured_options: intake.captured_options.clone(),
-        },
-    )
-    .await
-    .map_err(store_error)?;
-    zip::ManifestItem::prepare_manifest_in_transaction(&tx, &claim.batch_id, &items)
+    execution::admit_manifest_in_transaction(&tx, claim, &items, &ids)
         .await
         .map_err(store_error)?;
     if let Some(guard) = &source_guard {
@@ -623,18 +567,12 @@ pub(super) async fn complete(
         } else {
             execution::fence_if_lost(db, &claim).await
         };
-        if let Err(error) = fenced {
-            tracing::warn!(%error, "ZIP multipart guard reconciliation deferred");
+        if fenced.is_err() {
+            tracing::warn!("ZIP multipart guard reconciliation deferred");
         }
     }
     // Read the committed receipt, never infer an unknown commit result from a
     // returned CID or from a later current object projection.
-    let parts = req
-        .input
-        .multipart_upload
-        .as_ref()
-        .and_then(|body| body.parts.as_ref())
-        .ok_or_else(conflict)?;
     match store::multipart::v2_zip::capture_complete(
         db,
         &intake,

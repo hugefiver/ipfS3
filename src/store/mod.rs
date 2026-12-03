@@ -157,11 +157,11 @@ mod tests {
                 "SELECT GROUP_CONCAT(name, ',') FROM (\
                  SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (\
                       'buckets', 'objects', 'multipart_uploads', 'multipart_parts', \
-                       'object_tags', 'pin_refs', 'pin_resources', 'import_job_requests', \
+                       'object_tags', 'pin_refs', 'pin_resources', \
                        'import_jobs', 'import_destinations', \
                        'import_prefix_claims', 'import_job_targets', 'import_job_results', \
-                        'object_versions', 'bucket_lifecycle_configs', 'lifecycle_actions', \
-                        'bucket_cors_configs', 'physical_residencies', 'version_residencies', \
+                        'object_versions', 'lifecycle_actions', \
+                        'physical_residencies', 'version_residencies', \
                         'residency_references', 'residency_backfill', 'lifecycle_transitions'\
                  ) ORDER BY name)",
                 [],
@@ -179,16 +179,13 @@ mod tests {
             "object_tags",
             "pin_refs",
             "pin_resources",
-            "import_job_requests",
             "import_jobs",
             "import_destinations",
             "import_prefix_claims",
             "import_job_targets",
             "import_job_results",
             "object_versions",
-            "bucket_lifecycle_configs",
             "lifecycle_actions",
-            "bucket_cors_configs",
             "physical_residencies",
             "version_residencies",
             "residency_references",

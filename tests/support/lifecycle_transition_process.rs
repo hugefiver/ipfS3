@@ -32,7 +32,7 @@ use ipfs_s3_gateway::{
         worker::start_worker_with_tiers,
     },
     pinning::policy::PublicationPolicy,
-    residency::{PhysicalVerification, VersionResidencyIdentity},
+    residency::VersionResidencyIdentity,
     store::{
         self, Store,
         pinning::publication::{
@@ -752,10 +752,11 @@ async fn seed_transition(
     let verification_json =
         serde_json::to_string(&verification).expect("serialize hot verification receipt");
     let txn = db.begin().await.expect("begin hot verification attach");
-    store::residency::attach_hot_in_transaction(
+    store::residency::mark_hot_verified_in_transaction(
         &txn,
         &VersionResidencyIdentity::new(version.id, object_id, cid.clone()),
-        &PhysicalVerification::verified(verification.node_identity, verification_json),
+        &verification.node_identity,
+        &verification_json,
     )
     .await
     .expect("attach verified hot residency");
@@ -1100,22 +1101,18 @@ async fn assert_residency(
     let row = db
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT vr.primary_tier, vr.storage_class FROM version_residencies vr \
-             JOIN object_versions ov ON ov.id = vr.version_row_id \
-             WHERE ov.bucket = $1 ORDER BY ov.created_at DESC LIMIT 1",
+            "SELECT id FROM object_versions WHERE bucket = $1 AND is_latest AND kind = 'object'",
             [bucket.into()],
         ))
         .await
         .expect("query process-fixture residency")
         .expect("process-fixture residency exists");
-    assert_eq!(
-        row.try_get::<String>("", "primary_tier").unwrap(),
-        expected_tier
-    );
-    assert_eq!(
-        row.try_get::<String>("", "storage_class").unwrap(),
-        expected_class
-    );
+    let residency =
+        store::residency::resolve_version_residency(db, &row.try_get::<String>("", "id").unwrap())
+            .await
+            .unwrap();
+    assert_eq!(residency.primary.tier.as_db_str(), expected_tier);
+    assert_eq!(residency.storage_class.as_db_str(), expected_class);
 }
 
 async fn assert_no_publication(db: &DatabaseConnection, bucket: &str) {

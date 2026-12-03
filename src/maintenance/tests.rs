@@ -1,13 +1,13 @@
 use super::*;
-use crate::store::{self, Store};
+use crate::{
+    baseline_postgres as postgres,
+    store::{self, Store},
+};
 use sea_orm::Database;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path, query_param},
 };
-
-#[path = "../../tests/support/baseline_postgres.rs"]
-mod postgres;
 
 async fn scenario(db: DatabaseConnection, peer: DatabaseConnection) {
     store::run_migrations(&db).await.unwrap();

@@ -71,7 +71,7 @@ pub async fn read_legacy_import_input<C: ConnectionTrait>(
         "?"
     };
     let row = db.query_one(Statement::from_sql_and_values(db.get_database_backend(),
-        format!("SELECT b.legacy_input_proof_json,b.source,b.token,b.bucket,b.archive_key,j.bucket AS job_bucket,j.key AS job_key,r.decompress_prefix IS NOT NULL AS decompression FROM zip_batches b LEFT JOIN import_jobs j ON j.id=b.id LEFT JOIN import_job_requests r ON r.job_id=j.id WHERE b.id={placeholder}"),
+        format!("SELECT b.legacy_input_proof_json,b.source,b.token,b.bucket,b.archive_key,j.bucket AS job_bucket,j.key AS job_key,j.decompress_prefix IS NOT NULL AS decompression FROM zip_batches b LEFT JOIN import_jobs j ON j.id=b.id WHERE b.id={placeholder}"),
         [job_id.into()])).await?;
     let Some(row) = row else { return Ok(None) };
     if row.try_get::<String>("", "source")? != "import"
@@ -119,10 +119,23 @@ pub async fn bind_legacy_import_input(
             format!("octet_length(\"{name}\")")
         }
     };
-    let job = import_job::Entity::find_state().select_only()
-        .column_as(Expr::cust(format!("CASE WHEN {}<=65536 THEN bucket END", bytes("bucket"))), "bucket")
-        .column_as(Expr::cust(format!("CASE WHEN {}<=65536 THEN key END", bytes("key"))), "key")
-        .column_as(Expr::cust("EXISTS(SELECT 1 FROM import_job_requests WHERE job_id=import_jobs.id AND decompress_prefix IS NOT NULL)"), "decompression")
+    let job = import_job::Entity::find()
+        .select_only()
+        .column_as(
+            Expr::cust(format!(
+                "CASE WHEN {}<=65536 THEN bucket END",
+                bytes("bucket")
+            )),
+            "bucket",
+        )
+        .column_as(
+            Expr::cust(format!("CASE WHEN {}<=65536 THEN key END", bytes("key"))),
+            "key",
+        )
+        .column_as(
+            import_job::Column::DecompressPrefix.is_not_null(),
+            "decompression",
+        )
         .filter(import_job::Column::Id.eq(&claim.job_id))
         .into_model::<Location>()
         .one(db)
@@ -176,6 +189,7 @@ pub async fn bind_legacy_import_input(
             return Err(invalid());
         }
     }
+    crate::store::hot_unpin::reacquire(&tx, &[cid]).await?;
     tx.commit().await?;
     Ok(proof)
 }

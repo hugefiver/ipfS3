@@ -199,8 +199,8 @@ async fn publish(
         } else {
             execution::fence_if_lost(db, &claim).await
         };
-        if let Err(error) = fenced {
-            tracing::warn!(%error, "ZIP guard reconciliation deferred");
+        if fenced.is_err() {
+            tracing::warn!("ZIP guard reconciliation deferred");
         }
     }
     result.map(ZipV2PublicationResult::Published)

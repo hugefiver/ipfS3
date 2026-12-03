@@ -374,7 +374,7 @@ async fn assert_import_rollback(db: &DatabaseConnection) {
     let reject = match db.get_database_backend() {
         DatabaseBackend::Postgres => {
             let kind: String = db.query_one(Statement::from_string(DatabaseBackend::Postgres,
-                "SELECT pg_typeof(pin_decision_json)::text AS kind FROM import_job_requests WHERE job_id='job-stage3'"))
+                "SELECT pg_typeof(pin_decision_json)::text AS kind FROM import_jobs WHERE id='job-stage3'"))
                 .await.unwrap().unwrap().try_get("", "kind").unwrap();
             assert_eq!(kind, "text");
             "CREATE FUNCTION stage3_reject_import() RETURNS trigger LANGUAGE plpgsql AS $$

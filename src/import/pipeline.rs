@@ -1104,13 +1104,12 @@ mod tests {
         let (mut job, claim) =
             submit_and_claim(&state, "corrupt-cid", ImportSource::Cid(CID.to_owned())).await;
         job.source_value = "not-a-cid-and-must-not-be-logged".to_owned();
-        use crate::store::entities::import_job_request;
-        import_job_request::Entity::update_many()
+        import_job::Entity::update_many()
             .col_expr(
-                import_job_request::Column::SourceValue,
+                import_job::Column::SourceValue,
                 sea_orm::sea_query::Expr::value(job.source_value.clone()),
             )
-            .filter(import_job_request::Column::JobId.eq(&job.id))
+            .filter(import_job::Column::Id.eq(&job.id))
             .exec(state.store.db())
             .await
             .unwrap();
@@ -1145,13 +1144,12 @@ mod tests {
         let (mut job, claim) =
             submit_and_claim(&state, "legacy-intent", ImportSource::Cid(CID.into())).await;
         job.tags_json = r#"[{"key":"ipfs-s3:pin","value":"true"}]"#.into();
-        use crate::store::entities::import_job_request;
-        import_job_request::Entity::update_many()
+        import_job::Entity::update_many()
             .col_expr(
-                import_job_request::Column::TagsJson,
+                import_job::Column::TagsJson,
                 sea_orm::sea_query::Expr::value(&job.tags_json),
             )
-            .filter(import_job_request::Column::JobId.eq(&job.id))
+            .filter(import_job::Column::Id.eq(&job.id))
             .exec(state.store.db())
             .await
             .unwrap();

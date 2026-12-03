@@ -278,7 +278,9 @@ pub async fn lock_claim_for_execution<C: ConnectionTrait>(
         Err(AppError::NoSuchBucket(_)) => return Ok(None),
         Err(error) => return Err(error),
     }
-    let query = lifecycle_action::Entity::find().filter(active_claim_condition(claim));
+    let query = lifecycle_action::Entity::find()
+        .filter(active_claim_condition(claim))
+        .filter(lifecycle_action::Column::Bucket.eq(&claim.action.bucket));
     let action = if db.get_database_backend() == DatabaseBackend::Postgres {
         query.lock_exclusive().one(db).await?
     } else {
@@ -287,13 +289,17 @@ pub async fn lock_claim_for_execution<C: ConnectionTrait>(
     let Some(action) = action else {
         return Ok(None);
     };
-    // Read the clock after acquiring the row lock so time spent waiting cannot
-    // authorize execution with a lease that expired while the lock was held elsewhere.
+    Ok(locked_claim_is_live(db, &action).await?.then_some(action))
+}
+
+/// The action row stays locked throughout the transaction, but its deadline can
+/// pass while later saga, ownership or residency locks are acquired.
+pub(crate) async fn locked_claim_is_live<C: ConnectionTrait>(
+    db: &C,
+    action: &lifecycle_action::Model,
+) -> AppResult<bool> {
     let now = database_now(db).await?;
-    Ok(action
-        .lease_until
-        .filter(|until| *until > now)
-        .map(|_| action))
+    Ok(action.lease_until.is_some_and(|until| until > now))
 }
 
 /// Extends an active claim from the database clock. The action identity, worker,
@@ -1808,6 +1814,16 @@ mod tests {
         );
         assert!(
             lock_claim_for_execution(&db, &first_claim)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        bucket::create(&db, "other-bucket", None).await.unwrap();
+        let mut wrong_bucket = reclaim.clone();
+        wrong_bucket.action.bucket = "other-bucket".to_owned();
+        assert!(
+            lock_claim_for_execution(&db, &wrong_bucket)
                 .await
                 .unwrap()
                 .is_none()

@@ -93,8 +93,25 @@ pub(crate) async fn settle(
     } else {
         ("pending", now + (1 << (claim.attempts - 1)))
     };
-    db.execute(Statement::from_sql_and_values(db.get_database_backend(),
+    use sea_orm::TransactionTrait;
+    let statement = Statement::from_sql_and_values(
+        db.get_database_backend(),
         "UPDATE primary_pins SET state=$1, available_at=$2 WHERE cid=$3 AND generation=$4 AND state='claimed'",
-        [state.into(), due.into(), claim.cid.as_str().into(), claim.generation.into()])).await?;
+        [
+            state.into(),
+            due.into(),
+            claim.cid.as_str().into(),
+            claim.generation.into(),
+        ],
+    );
+    if pinned {
+        let tx = db.begin().await?;
+        if tx.execute(statement).await?.rows_affected() == 1 {
+            super::hot_unpin::confirm_repin(&tx, &claim.cid).await?;
+        }
+        tx.commit().await?;
+    } else {
+        db.execute(statement).await?;
+    }
     Ok(())
 }

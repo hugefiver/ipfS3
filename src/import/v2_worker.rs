@@ -460,34 +460,13 @@ async fn execute_inner(
         } else {
             None
         };
-        // Keep the legacy root mirror, both immutable manifests, and every
-        // source-safe output guard inside this *one* short bucket-first txn.
-        let mirror = zip::BatchAdmission {
-            id: snapshot.id.clone(),
-            owner: snapshot.owner.clone(),
-            source: snapshot.source.clone(),
-            token: snapshot.token.clone(),
-            // Publication verifies these mirror-only sentinel values against
-            // the authoritative execution request fingerprint and bound SHA.
-            fingerprint: "pending".into(),
-            bucket: snapshot.bucket.clone(),
-            archive_key: snapshot.source_key.clone(),
-            input_identity: "pending".into(),
-            captured_options: snapshot.captured_options.clone(),
-        };
-        zip::BatchAdmission::admit_in_transaction(&tx, &mirror)
-            .await
-            .map_err(|_| RunError::Retry)?;
-        execution::admit_mirror_items_in_transaction(&tx, claim, &items, &mutation_ids)
+        execution::admit_manifest_in_transaction(&tx, claim, &items, &mutation_ids)
             .await
             .map_err(|error| match error {
                 AppError::StaleContentMutation => RunError::Fenced,
                 AppError::InvalidZipParameter(_) => RunError::InvalidZip,
                 _ => RunError::Retry,
             })?;
-        zip::ManifestItem::prepare_manifest_in_transaction(&tx, &claim.batch_id, &items)
-            .await
-            .map_err(|_| RunError::Retry)?;
         if let Some(guard) = &source_guard {
             ownership::capture_zip_v2_source_guard_in_transaction(&tx, claim, guard)
                 .await
@@ -509,20 +488,20 @@ async fn execute_inner(
     }
     // After admission, recovery uses only the immutable manifest and rotated
     // original guards. Never CAT, fetch, extract or re-admit a source again.
-    let mirror = zip::snapshot(db, &claim.batch_id)
+    let publication = zip::snapshot(db, &claim.batch_id)
         .await
         .map_err(|_| RunError::Retry)?
         .ok_or(RunError::Retry)?;
-    if mirror.batch.state != "open"
-        || !mirror.batch.manifest_prepared
-        || mirror.batch.source_published
+    if publication.batch.state != "open"
+        || !publication.batch.manifest_prepared
+        || publication.batch.source_published
     {
         return Err(RunError::Lost);
     }
     let source_guard =
-        import_intake::source_guard(&snapshot, &mirror.batch).map_err(|_| RunError::Fenced)?;
+        import_intake::source_guard(&snapshot, &publication.batch).map_err(|_| RunError::Fenced)?;
     if options.publish_source != source_guard.is_some()
-        || (!options.publish_extracted && !mirror.entries.is_empty())
+        || (!options.publish_extracted && !publication.entries.is_empty())
     {
         return Err(RunError::Fenced);
     }
@@ -568,13 +547,13 @@ async fn execute_inner(
     let mut files = Vec::new();
     let mut failed = 0_usize;
     let mut root_error = None;
-    let paths = mirror
+    let paths = publication
         .entries
         .iter()
         .filter(|item| item.object_key.is_some())
         .map(|item| item.path.as_str())
         .collect::<BTreeSet<_>>();
-    for entry in &mirror.entries {
+    for entry in &publication.entries {
         if let (Some(key), Some(cid), Some(size)) = (&entry.object_key, &entry.cid, entry.size) {
             if key != &format!("{prefix}{}", entry.path) {
                 root_error = Some("invalid_manifest");

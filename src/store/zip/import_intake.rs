@@ -66,6 +66,17 @@ pub(crate) async fn stage_legacy_input_metadata(
             return Err(AppError::StaleContentMutation);
         }
     } else {
+        let new_cid = value.get("cid").and_then(|cid| cid.as_str());
+        if let Some(old) = options
+            .pointer("/legacy_input_metadata/cid")
+            .and_then(|cid| cid.as_str())
+            && Some(old) != new_cid
+        {
+            crate::store::hot_unpin::enqueue(&tx, bucket, old).await?;
+        }
+        if let Some(cid) = new_cid {
+            crate::store::hot_unpin::reacquire(&tx, &[cid]).await?;
+        }
         options
             .as_object_mut()
             .ok_or(AppError::StaleContentMutation)?
@@ -248,8 +259,8 @@ pub async fn legacy_token_exists<C: ConnectionTrait>(
 async fn existing<C: ConnectionTrait>(db: &C, req: &Request) -> AppResult<Option<Status>> {
     let a = &req.admission;
     let row = db.query_one(sql(db,
-        "SELECT r.batch_id,r.owner,r.bucket,r.source_key,r.prefix,r.source_descriptor,r.expected_sha256,r.request_contract,e.state,e.input_sha256,e.captured_options,e.source,e.owner AS execution_owner,e.token AS execution_token,e.request_contract AS execution_contract,r.job_state,r.receipt_metadata,b.root_status FROM zip_v2_import_requests r JOIN zip_v2_executions e ON e.id=r.batch_id LEFT JOIN zip_batches b ON b.id=r.batch_id WHERE r.owner=? AND r.client_token=?",
-        "SELECT r.batch_id,r.owner,r.bucket,r.source_key,r.prefix,r.source_descriptor,r.expected_sha256,r.request_contract,e.state,e.input_sha256,e.captured_options,e.source,e.owner AS execution_owner,e.token AS execution_token,e.request_contract AS execution_contract,r.job_state,r.receipt_metadata,b.root_status FROM zip_v2_import_requests r JOIN zip_v2_executions e ON e.id=r.batch_id LEFT JOIN zip_batches b ON b.id=r.batch_id WHERE r.owner=$1 AND r.client_token=$2",
+        "SELECT r.batch_id,r.owner,r.bucket,r.source_key,r.prefix,r.source_descriptor,r.expected_sha256,r.request_contract,e.v2_state AS state,e.input_sha256,e.captured_options,e.source,e.owner AS execution_owner,e.token AS execution_token,e.request_contract AS execution_contract,r.job_state,r.receipt_metadata,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.owner=? AND r.client_token=?",
+        "SELECT r.batch_id,r.owner,r.bucket,r.source_key,r.prefix,r.source_descriptor,r.expected_sha256,r.request_contract,e.v2_state AS state,e.input_sha256,e.captured_options,e.source,e.owner AS execution_owner,e.token AS execution_token,e.request_contract AS execution_contract,r.job_state,r.receipt_metadata,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.owner=$1 AND r.client_token=$2",
         vec![a.owner.clone().into(), a.token.clone().into()])).await?;
     let Some(row) = row else { return Ok(None) };
     let contract: String = row.try_get("", "request_contract")?;
@@ -397,6 +408,11 @@ async fn admit_in_transaction(tx: &DatabaseTransaction, req: &Request) -> AppRes
     if inserted.rows_affected() != 1 {
         return Err(conflict());
     }
+    if let Ok((kind, cid)) = serde_json::from_str::<(String, String)>(&req.source_descriptor)
+        && kind == "cid"
+    {
+        crate::store::hot_unpin::reacquire(tx, &[&cid]).await?;
+    }
     Ok(Status {
         id: a.id.clone(),
         state: "pending",
@@ -417,8 +433,8 @@ pub async fn read_for_path(
     key: &str,
 ) -> AppResult<Option<Status>> {
     let row = db.query_one(sql(db,
-        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.state,e.input_sha256,e.captured_options,b.root_status FROM zip_v2_import_requests r JOIN zip_v2_executions e ON e.id=r.batch_id LEFT JOIN zip_batches b ON b.id=r.batch_id WHERE r.batch_id=? AND r.owner=? AND r.bucket=? AND r.source_key=?",
-        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.state,e.input_sha256,e.captured_options,b.root_status FROM zip_v2_import_requests r JOIN zip_v2_executions e ON e.id=r.batch_id LEFT JOIN zip_batches b ON b.id=r.batch_id WHERE r.batch_id=$1 AND r.owner=$2 AND r.bucket=$3 AND r.source_key=$4",
+        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.batch_id=? AND r.owner=? AND r.bucket=? AND r.source_key=?",
+        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.batch_id=$1 AND r.owner=$2 AND r.bucket=$3 AND r.source_key=$4",
         vec![id.into(),owner.into(),bucket.into(),key.into()])).await?;
     row.map(status_from_row).transpose()
 }
@@ -473,8 +489,8 @@ pub(crate) async fn yield_to_live_root(
     let backend = db.get_database_backend();
     let root_busy = live_root_sql(backend);
     let changed = db.execute(Statement::from_sql_and_values(backend, format!(
-        "UPDATE zip_v2_executions AS e SET lease_until=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP \
-         WHERE e.id=$1 AND e.epoch=$2 AND e.worker=$3 AND e.state='admitted' AND {root_busy}"),
+        "UPDATE zip_batches AS e SET lease_until=CURRENT_TIMESTAMP,v2_updated_at=CURRENT_TIMESTAMP \
+         WHERE e.id=$1 AND e.epoch=$2 AND e.worker=$3 AND e.v2_state='admitted' AND {root_busy}"),
         [claim.batch_id.clone().into(), claim.epoch.into(), claim.worker.clone().into()])).await?;
     Ok(changed.rows_affected() == 1)
 }
@@ -702,8 +718,8 @@ pub(crate) async fn complete_publication_in_transaction(
         return Err(stale());
     }
     let counts = tx.query_one(sql(tx,
-        "SELECT SUM(CASE WHEN object_key IS NOT NULL THEN 1 ELSE 0 END) AS published, SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS failed FROM zip_v2_manifest WHERE batch_id=?",
-        "SELECT SUM(CASE WHEN object_key IS NOT NULL THEN 1 ELSE 0 END) AS published, SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS failed FROM zip_v2_manifest WHERE batch_id=$1",
+        "SELECT SUM(CASE WHEN object_key IS NOT NULL THEN 1 ELSE 0 END) AS published, SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS failed FROM zip_manifest_entries WHERE execution_id=?",
+        "SELECT SUM(CASE WHEN object_key IS NOT NULL THEN 1 ELSE 0 END) AS published, SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS failed FROM zip_manifest_entries WHERE execution_id=$1",
         vec![claim.batch_id.clone().into()])).await?.ok_or_else(stale)?;
     let published = counts.try_get::<Option<i64>>("", "published")?.unwrap_or(0);
     let failed = counts.try_get::<Option<i64>>("", "failed")?.unwrap_or(0);
@@ -927,12 +943,13 @@ pub async fn fail_if_owned(
         }
     }
     let changed = tx.execute(sql(&tx,
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result=?,updated_at=? WHERE id=? AND epoch=? AND worker=? AND state=?",
-        "UPDATE zip_v2_executions SET state='fenced',terminal_result=$1,updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND state=$6",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result=?,v2_updated_at=? WHERE id=? AND epoch=? AND worker=? AND v2_state=?",
+        "UPDATE zip_batches SET v2_state='fenced',v2_terminal_result=$1,v2_updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND v2_state=$6",
         vec![failure.code().into(),now.into(),claim.batch_id.clone().into(),claim.epoch.into(),claim.worker.clone().into(),expected_state.into()])).await?;
     if changed.rows_affected() != 1 {
         return Err(stale());
     }
+    crate::store::hot_unpin::release_zip_execution(&tx, &claim.batch_id, true).await?;
     let receipt = serde_json::json!({"code": failure.code()}).to_string();
     let changed = tx.execute(sql(&tx,
         "UPDATE zip_v2_import_requests SET job_state='failed',receipt_metadata=? WHERE batch_id=? AND owner=? AND bucket=? AND source_key=? AND client_token=? AND request_contract=? AND job_state='pending' AND receipt_metadata IS NULL",

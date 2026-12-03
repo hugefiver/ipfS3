@@ -162,7 +162,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Migration, JSON-column, and application-role query failed" }
           $databaseContract = @($migrationOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
           $expectedDatabaseContract = @(
-            "m20261203_000001_repo_maintenance",
+            "m20261204_000006_hot_events",
             "ipfs3:false",
             "multipart_uploads.metadata:jsonb",
             "multipart_uploads.tags_json:jsonb",
@@ -332,7 +332,7 @@ jobs:
           $migrationOutput = @(docker compose --project-name $env:COMPOSE_PROJECT_NAME -f docker-compose.multi-gateway.yml -f tests/compose.multi-gateway-validation.yml exec -T postgres psql -U postgres -d ipfs3 -tA -c "SELECT version || ':' || COUNT(*)::text FROM seaql_migrations GROUP BY version ORDER BY version;")
           if ($LASTEXITCODE -ne 0) { throw "Migration marker query failed" }
           $actualMigrations = @($migrationOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
-          if ($actualMigrations.Count -ne 1 -or $actualMigrations[0] -cne "m20261203_000001_repo_maintenance:1") {
+          if ($actualMigrations.Count -ne 1 -or $actualMigrations[0] -cne "m20261204_000006_hot_events:1") {
             throw "Unexpected fresh schema migration markers: $($actualMigrations -join ', ')"
           }
 

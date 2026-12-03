@@ -8,6 +8,12 @@
 - Compose-network path: `http://gateway:9000` (the only endpoint exercised by rclone).
 - ETag is the IPFS CID, not an MD5 digest. Options that require an MD5 ETag are unsupported.
 
+## Concurrent writes
+
+When an ordinary `PutObject` races another PUT, a copy, a delete, an import, a multipart completion or a ZIP publication on the same key, successful changes take effect in database commit order. For example, an import can finish after a successful PUT and become the current object. A failed or cancelled PUT does not displace another writer. Versioned buckets retain the usual exact versions and delete-marker behavior. Deleting and recreating a bucket rejects an upload authorized for the old bucket, even when the name and owner are unchanged.
+
+ZIP requests use their own publication protocol even when sent with HTTP `PUT`. A plain PUT does not invalidate their claims; conflicts between guarded operations, such as a delete of a ZIP output and the ZIP publication, still follow their admission rules.
+
 ## Recommended rclone configuration
 
 ```ini

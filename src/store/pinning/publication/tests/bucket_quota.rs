@@ -1,7 +1,6 @@
 use super::*;
 
-#[path = "../../../../../tests/support/baseline_postgres.rs"]
-mod postgres;
+use crate::baseline_postgres as postgres;
 
 async fn limit(db: &DatabaseConnection, bytes: Option<i64>) {
     db.execute(Statement::from_sql_and_values(
@@ -15,6 +14,50 @@ async fn limit(db: &DatabaseConnection, bytes: Option<i64>) {
 
 async fn used(db: &DatabaseConnection) -> u64 {
     sql_count(db, "SELECT used_bytes n FROM buckets WHERE name='bucket'").await
+}
+
+async fn incarnation(db: &DatabaseConnection) -> String {
+    db.query_one(Statement::from_string(
+        db.get_database_backend(),
+        "SELECT incarnation FROM buckets WHERE name='bucket'",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "incarnation")
+    .unwrap()
+}
+
+async fn plain_put(
+    tx: &DatabaseTransaction,
+    token: &str,
+    key: &str,
+    size: i64,
+) -> AppResult<PublicationResult> {
+    let state = crate::store::bucket::lock_plain_publication(tx, "bucket", token, key).await?;
+    write_locked(tx, state, key, size).await
+}
+
+async fn write_locked(
+    tx: &DatabaseTransaction,
+    state: BucketVersioningState,
+    key: &str,
+    size: i64,
+) -> AppResult<PublicationResult> {
+    publish_locked_object(
+        tx,
+        &request(
+            object(&uuid::Uuid::new_v4().to_string(), key, "bafy-shared", size),
+            vec![],
+            vec![],
+        ),
+        state,
+        None,
+        &limits(),
+        None,
+    )
+    .await
+    .map(|(result, _)| result)
 }
 
 async fn put(db: &DatabaseConnection, key: &str, size: i64) -> AppResult<PublicationResult> {
@@ -32,7 +75,13 @@ async fn put(db: &DatabaseConnection, key: &str, size: i64) -> AppResult<Publica
 
 async fn compete(first: &DatabaseConnection, second: &DatabaseConnection) {
     limit(first, Some(5)).await;
-    let (a, b) = tokio::join!(put(first, "a", 5), put(second, "b", 5));
+    let token = incarnation(first).await;
+    let publish = async |db: &DatabaseConnection, key: &str| -> AppResult<()> {
+        let tx = db.begin().await?;
+        plain_put(&tx, &token, key, 5).await?;
+        Ok(tx.commit().await?)
+    };
+    let (a, b) = tokio::join!(publish(first, "a"), publish(second, "b"));
     assert!(matches!(
         (a, b),
         (Ok(_), Err(AppError::QuotaExceeded)) | (Err(AppError::QuotaExceeded), Ok(_))
@@ -48,7 +97,9 @@ async fn compete(first: &DatabaseConnection, second: &DatabaseConnection) {
 async fn quota_follows_addressable_versions_across_suspension_and_exact_deletion() {
     let db = setup().await;
     put(&db, "key", 7).await.unwrap();
+    assert_eq!(used(&db).await, 0);
     limit(&db, Some(0)).await;
+    assert_eq!(used(&db).await, 7);
     put(&db, "key", 5).await.unwrap();
     put(&db, "key", 5).await.unwrap();
     assert!(matches!(
@@ -58,13 +109,14 @@ async fn quota_follows_addressable_versions_across_suspension_and_exact_deletion
     limit(&db, None).await;
     set_versioning(&db, BucketVersioningState::Enabled).await;
     let kept = put(&db, "key", 5).await.unwrap().version_id.unwrap();
-    assert_eq!(used(&db).await, 10);
+    assert_eq!(used(&db).await, 5);
     guarded_delete(&db, "key", VersionSelector::Current, Utc::now())
         .await
         .unwrap();
-    assert_eq!(used(&db).await, 10);
+    assert_eq!(used(&db).await, 5);
     set_versioning(&db, BucketVersioningState::Suspended).await;
     limit(&db, Some(10)).await;
+    assert_eq!(used(&db).await, 10);
     put(&db, "key", 4).await.unwrap();
     assert_eq!(used(&db).await, 9);
     guarded_delete(&db, "key", VersionSelector::Current, Utc::now())
@@ -124,6 +176,49 @@ async fn concurrent_gateways_cannot_both_take_the_last_bytes() {
 }
 
 #[tokio::test]
+async fn sqlite_plain_fence_reserves_writer_without_updating_bucket() {
+    let (_dir, first, second) = setup_independent_file_backed("plain-quota.sqlite").await;
+    first.execute_unprepared("CREATE TRIGGER reject_bucket_update BEFORE UPDATE ON buckets BEGIN SELECT RAISE(ABORT,'unexpected bucket update'); END").await.unwrap();
+    let token = incarnation(&first).await;
+    let publisher = first.begin().await.unwrap();
+    let state = crate::store::bucket::lock_plain_publication(&publisher, "bucket", &token, "a")
+        .await
+        .unwrap();
+    let admin = second.begin().await.unwrap();
+    admin
+        .execute_unprepared("PRAGMA busy_timeout=0")
+        .await
+        .unwrap();
+    let err = admin
+        .execute_unprepared("UPDATE buckets SET quota_bytes=5 WHERE name='bucket'")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("database is locked"), "{err}");
+    admin.rollback().await.unwrap();
+    write_locked(&publisher, state, "a", 5).await.unwrap();
+    publisher.commit().await.unwrap();
+    assert_eq!(used(&first).await, 0);
+    first
+        .execute_unprepared("DROP TRIGGER reject_bucket_update")
+        .await
+        .unwrap();
+    limit(&first, Some(5)).await;
+    assert_eq!(used(&first).await, 5);
+}
+
+async fn wait_for_pg_waiter(holder: &DatabaseTransaction) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = holder.query_one(Statement::from_string(DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting"
+            )).await.unwrap().unwrap();
+            if row.try_get::<bool>("", "waiting").unwrap() { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("second transaction must wait for the first bucket lock");
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_serializes_competing_bucket_writes() {
     postgres::with_schema(|db| async move {
@@ -132,6 +227,107 @@ async fn postgres_serializes_competing_bucket_writes() {
             .await
             .unwrap();
         compete(&db, &db).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
+async fn postgres_quota_enable_waits_for_committed_versions_and_fences_new_publications() {
+    postgres::with_schema(|db| async move {
+        crate::store::run_migrations(&db).await.unwrap();
+        crate::store::bucket::create(&db, "bucket", None)
+            .await
+            .unwrap();
+        let token = incarnation(&db).await;
+        set_versioning(&db, BucketVersioningState::Enabled).await;
+        let publisher = db.begin().await.unwrap();
+        let state =
+            crate::store::bucket::lock_plain_publication(&publisher, "bucket", &token, "same-key")
+                .await
+                .unwrap();
+        let other_key = db.begin().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::store::bucket::lock_plain_publication(&other_key, "bucket", &token, "different"),
+        )
+        .await
+        .expect("unmetered keys must acquire compatible locks")
+        .unwrap();
+        other_key.commit().await.unwrap();
+        let waiting_db = db.clone();
+        let second_token = token.clone();
+        let second = tokio::spawn(async move {
+            let tx = waiting_db.begin().await.unwrap();
+            let result = plain_put(&tx, &second_token, "same-key", 3).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        });
+        wait_for_pg_waiter(&publisher).await;
+        let first = write_locked(&publisher, state, "same-key", 2)
+            .await
+            .unwrap();
+        publisher.commit().await.unwrap();
+        let second = second.await.unwrap();
+        let versions = versions_for(&db, "same-key").await;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version_id, first.version_id);
+        assert_eq!(versions[1].version_id, second.version_id);
+        assert!(versions[1].is_latest);
+
+        set_versioning(&db, BucketVersioningState::Suspended).await;
+        let publisher = db.begin().await.unwrap();
+        plain_put(&publisher, &token, "present", 5).await.unwrap();
+        let admin_db = db.clone();
+        let enable = tokio::spawn(async move { limit(&admin_db, Some(10)).await });
+        wait_for_pg_waiter(&publisher).await;
+        publisher.commit().await.unwrap();
+        enable.await.unwrap();
+        assert_eq!(used(&db).await, 10);
+
+        limit(&db, None).await;
+        let admin = db.begin().await.unwrap();
+        admin
+            .execute_unprepared(
+                "UPDATE buckets SET versioning_status='Enabled',quota_bytes=10 WHERE name='bucket'",
+            )
+            .await
+            .unwrap();
+        let waiting_db = db.clone();
+        let put = tokio::spawn(async move {
+            let tx = waiting_db.begin().await.unwrap();
+            let result = plain_put(&tx, &token, "present", 1).await;
+            tx.rollback().await.unwrap();
+            result
+        });
+        wait_for_pg_waiter(&admin).await;
+        admin.commit().await.unwrap();
+        assert!(matches!(put.await.unwrap(), Err(AppError::QuotaExceeded)));
+        assert_eq!(used(&db).await, 10);
+        assert_eq!(object_version::Entity::find().count(&db).await.unwrap(), 3);
+
+        limit(&db, None).await;
+        for isolation in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let admin = db.begin().await.unwrap();
+            admin
+                .execute_unprepared(&format!("SET TRANSACTION ISOLATION LEVEL {isolation}"))
+                .await
+                .unwrap();
+            admin
+                .query_one(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT used_bytes FROM buckets",
+                ))
+                .await
+                .unwrap();
+            assert!(
+                admin
+                    .execute_unprepared("UPDATE buckets SET quota_bytes=5 WHERE name='bucket'")
+                    .await
+                    .is_err()
+            );
+            admin.rollback().await.unwrap();
+        }
     })
     .await;
 }

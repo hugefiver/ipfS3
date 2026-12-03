@@ -243,7 +243,11 @@ async fn assert_concurrent_list_snapshot(operation: ConcurrentListOperation) {
         "immutable object metadata changed"
     );
     assert_eq!(
-        after.version, before.version,
+        after.version,
+        object_version::Model {
+            storage_tier: "cold".into(),
+            ..before.version
+        },
         "immutable version metadata changed"
     );
     assert!(
@@ -333,6 +337,12 @@ async fn publish_standard_ia(db: &DatabaseConnection, seeded: &SeededRow) {
         .await
         .expect("move seeded residency to STANDARD_IA");
     assert_eq!(moved.rows_affected, 1, "seeded publication residency fence");
+    object_version::Entity::update_many()
+        .col_expr(object_version::Column::StorageTier, Expr::value("cold"))
+        .filter(object_version::Column::Id.eq(&seeded.version_row_id))
+        .exec(&txn)
+        .await
+        .unwrap();
     txn.commit()
         .await
         .expect("commit seeded atomic STANDARD_IA publication");

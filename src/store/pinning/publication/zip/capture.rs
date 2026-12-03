@@ -57,7 +57,8 @@ pub(super) async fn verify_batch(
             } else {
                 "direct"
             };
-            if row.source != source
+            if row.execution_id.is_some()
+                || row.source != source
                 || authority
                     .upload_target
                     .as_ref()
@@ -71,7 +72,7 @@ pub(super) async fn verify_batch(
             }
         }
         ZipPublicationAuthority::Execution { claim, .. } => {
-            if row.id != claim.batch_id
+            if row.execution_id.as_deref() != Some(claim.batch_id.as_str())
                 || row.fingerprint != "pending"
                 || row.token != request.capture.controls().admission_token
                 || (row.input_identity != "pending"
@@ -95,9 +96,13 @@ pub(super) async fn verify_manifest(
     } else {
         query.all(tx).await?
     };
+    let execution_id = match &request.authority {
+        ZipPublicationAuthority::Execution { claim, .. } => Some(claim.batch_id.as_str()),
+        ZipPublicationAuthority::Legacy(_) => None,
+    };
     let mut successes = BTreeSet::new();
     for row in &rows {
-        if row.version_row_id.is_some() {
+        if row.version_row_id.is_some() || row.execution_id.as_deref() != execution_id {
             return Err(invalid());
         }
         match (&row.object_key, &row.cid, row.size, &row.error_code) {

@@ -132,7 +132,7 @@ async fn direct_zip_reuses_a_legacy_v0_source_and_rejects_directory_collisions()
     for (spelling, node) in [(v0, "oldPeer"), (canonical.as_str(), "currentPeer")] {
         let receipt = json!({"cid": spelling, "node_identity": node}).to_string();
         let updated = db.execute(Statement::from_sql_and_values(db.get_database_backend(),
-            "UPDATE physical_residencies SET verification_state='verified', node_identity=$1, verification_receipt=$2, verified_at=updated_at WHERE tier='hot' AND cid=$3",
+            "INSERT INTO physical_residencies(tier,node_identity,verification_receipt,cid,verification_state,verified_at,created_at,updated_at) VALUES('hot',$1,$2,$3,'verified',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(tier,cid) DO UPDATE SET verification_state='verified',node_identity=excluded.node_identity,verification_receipt=excluded.verification_receipt,verified_at=excluded.verified_at",
             [node.into(), receipt.into(), spelling.into()])).await.unwrap();
         assert_eq!(updated.rows_affected(), 1);
     }

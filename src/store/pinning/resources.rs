@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, Statement, Value};
 
-use crate::error::AppResult;
+use crate::{error::AppResult, store::hot_unpin};
 
 mod batch;
 mod candidates;
@@ -62,7 +62,25 @@ async fn reconcile(
     let key = vec![provider.into(), cid.into(), now.timestamp_micros().into()];
     let live =
         "EXISTS (SELECT 1 FROM pin_refs r WHERE r.provider=$1 AND r.cid=$2 AND r.expires_at>$3)";
-    tx.execute(stmt(tx, &format!("DELETE FROM pin_resources WHERE provider=$1 AND cid=$2 AND claim_token IS NULL AND handle IS NULL AND status IN ('waiting','failed','pending') AND NOT {live}"),key.clone())).await?;
+    let removable = format!(
+        "p.provider=$1 AND p.cid=$2 AND p.claim_token IS NULL AND p.handle IS NULL AND p.status IN ('waiting','failed','pending') AND NOT {live}"
+    );
+    hot_unpin::release_from(
+        tx,
+        &format!(
+            "SELECT o.bucket,COALESCE(p.source_cid,p.cid) AS cid FROM pin_resources p
+         JOIN pin_refs r USING (provider,cid) JOIN objects o ON o.id=r.owner_object_id
+         WHERE {removable}"
+        ),
+        key.clone(),
+    )
+    .await?;
+    tx.execute(stmt(
+        tx,
+        &format!("DELETE FROM pin_resources AS p WHERE {removable}"),
+        key.clone(),
+    ))
+    .await?;
     let delete = tx.execute(stmt(tx, &format!("UPDATE pin_resources SET status=CASE WHEN status='accepted' THEN 'pending' ELSE 'failed' END,action='delete',attempt=0,next_at=$3 WHERE provider=$1 AND cid=$2 AND (status='accepted' OR (status='failed' AND action='submit' AND handle IS NOT NULL)) AND NOT {live}"),key.clone())).await?;
     // A delete already attempted may have succeeded despite a lost response.
     tx.execute(stmt(tx, &format!("UPDATE pin_resources SET

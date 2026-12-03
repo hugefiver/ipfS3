@@ -154,67 +154,18 @@ pub async fn pending_hot_residency_page<C: ConnectionTrait>(
         ));
     }
     let backend = db.get_database_backend();
-    let (sql, values) = match (backend, cursor) {
-        (DatabaseBackend::Postgres, Some(cursor)) => (
-            "SELECT version.version_row_id, version.object_id, version.cid \
-             FROM version_residencies version \
-             JOIN physical_residencies physical \
-               ON physical.tier = version.primary_tier AND physical.cid = version.cid \
-             JOIN object_versions owner \
-               ON owner.id = version.version_row_id AND owner.object_id = version.object_id \
-             JOIN objects object ON object.id = version.object_id AND object.cid = version.cid \
-             WHERE version.primary_tier = 'hot' AND version.storage_class = 'STANDARD' \
-               AND physical.verification_state IN ('pending', 'failed') \
-               AND version.version_row_id > $1 \
-             ORDER BY version.version_row_id ASC LIMIT $2",
-            vec![cursor.version_row_id.clone().into(), (limit as i64).into()],
-        ),
-        (DatabaseBackend::Sqlite, Some(cursor)) => (
-            "SELECT version.version_row_id, version.object_id, version.cid \
-             FROM version_residencies version \
-             JOIN physical_residencies physical \
-               ON physical.tier = version.primary_tier AND physical.cid = version.cid \
-             JOIN object_versions owner \
-               ON owner.id = version.version_row_id AND owner.object_id = version.object_id \
-             JOIN objects object ON object.id = version.object_id AND object.cid = version.cid \
-             WHERE version.primary_tier = 'hot' AND version.storage_class = 'STANDARD' \
-               AND physical.verification_state IN ('pending', 'failed') \
-               AND version.version_row_id > ? \
-             ORDER BY version.version_row_id ASC LIMIT ?",
-            vec![cursor.version_row_id.clone().into(), (limit as i64).into()],
-        ),
-        (DatabaseBackend::Postgres, None) => (
-            "SELECT version.version_row_id, version.object_id, version.cid \
-             FROM version_residencies version \
-             JOIN physical_residencies physical \
-               ON physical.tier = version.primary_tier AND physical.cid = version.cid \
-             JOIN object_versions owner \
-               ON owner.id = version.version_row_id AND owner.object_id = version.object_id \
-             JOIN objects object ON object.id = version.object_id AND object.cid = version.cid \
-             WHERE version.primary_tier = 'hot' AND version.storage_class = 'STANDARD' \
-               AND physical.verification_state IN ('pending', 'failed') \
-             ORDER BY version.version_row_id ASC LIMIT $1",
-            vec![(limit as i64).into()],
-        ),
-        (DatabaseBackend::Sqlite, None) => (
-            "SELECT version.version_row_id, version.object_id, version.cid \
-             FROM version_residencies version \
-             JOIN physical_residencies physical \
-               ON physical.tier = version.primary_tier AND physical.cid = version.cid \
-             JOIN object_versions owner \
-               ON owner.id = version.version_row_id AND owner.object_id = version.object_id \
-             JOIN objects object ON object.id = version.object_id AND object.cid = version.cid \
-             WHERE version.primary_tier = 'hot' AND version.storage_class = 'STANDARD' \
-               AND physical.verification_state IN ('pending', 'failed') \
-             ORDER BY version.version_row_id ASC LIMIT ?",
-            vec![(limit as i64).into()],
-        ),
-        (DatabaseBackend::MySql, _) => {
-            return Err(AppError::Internal(
-                "residency backfill requires SQLite or PostgreSQL".to_owned(),
-            ));
-        }
-    };
+    let sql = "SELECT v.id AS version_row_id, o.id AS object_id, o.cid
+               FROM object_versions v JOIN objects o ON o.id = v.object_id
+               LEFT JOIN physical_residencies p ON p.tier = 'hot' AND p.cid = o.cid
+               WHERE v.storage_tier = 'hot' AND v.kind = 'object' AND v.id > $1
+                 AND (p.cid IS NULL OR p.verification_state IN ('pending', 'failed'))
+               ORDER BY v.id LIMIT $2";
+    let values = [
+        cursor
+            .map_or("", |cursor| cursor.version_row_id.as_str())
+            .into(),
+        (limit as i64).into(),
+    ];
     let rows = db
         .query_all(Statement::from_sql_and_values(backend, sql, values))
         .await?;

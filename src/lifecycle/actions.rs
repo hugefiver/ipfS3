@@ -545,7 +545,8 @@ pub(super) async fn lock_lifecycle_configuration<C: ConnectionTrait>(
     db: &C,
     bucket_name: &str,
 ) -> AppResult<Option<bucket_lifecycle_config::Model>> {
-    let query = bucket_lifecycle_config::Entity::find_by_id(bucket_name.to_owned());
+    let query = bucket_lifecycle_config::Entity::configured()
+        .filter(bucket_lifecycle_config::Column::Bucket.eq(bucket_name));
     if db.get_database_backend() == DatabaseBackend::Postgres {
         return Ok(query.lock_exclusive().one(db).await?);
     }
@@ -596,28 +597,12 @@ pub(super) async fn revalidate_candidate<C: ConnectionTrait>(
             let Some(locked_object) = lock_object_for_lifecycle(db, object_id).await? else {
                 return Ok(None);
             };
-            if locked_object.bucket != target.bucket
-                || locked_object.key != target.key
-                || locked_object.is_latest != selected.is_latest
-            {
+            if locked_object.bucket != target.bucket || locked_object.key != target.key {
                 return Ok(None);
             }
             Some(locked_object)
         }
-        VersionKind::DeleteMarker => {
-            if selected.is_latest {
-                let current_object_count = object::Entity::find()
-                    .filter(object::Column::Bucket.eq(&target.bucket))
-                    .filter(object::Column::Key.eq(&target.key))
-                    .filter(object::Column::IsLatest.eq(true))
-                    .count(db)
-                    .await?;
-                if current_object_count != 0 {
-                    return Ok(None);
-                }
-            }
-            None
-        }
+        VersionKind::DeleteMarker => None,
     };
     let size = locked_object.as_ref().map_or(0, |object| object.size);
     let (bucket_versioning_state, primary_storage_class, hot_residency_verified) =
@@ -1241,7 +1226,17 @@ mod tests {
         for case in ["missing", "bucket", "key", "initiation"] {
             let (db, claim) = multipart_fixture().await;
             match case {
-                "missing" => multipart::delete_upload(&db, "upload").await.unwrap(),
+                "missing" => {
+                    let tx = db.begin().await.unwrap();
+                    crate::store::import::ownership::lock_bucket_for_ownership(
+                        &tx,
+                        &claim.action.bucket,
+                    )
+                    .await
+                    .unwrap();
+                    multipart::delete_upload(&tx, "upload").await.unwrap();
+                    tx.commit().await.unwrap();
+                }
                 "bucket" => {
                     bucket::create(&db, "other", None).await.unwrap();
                     multipart_upload::Entity::update_many()

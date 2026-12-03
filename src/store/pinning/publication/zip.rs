@@ -161,31 +161,28 @@ fn validate(request: &CapturedZipPublication) -> AppResult<()> {
         return Err(invalid());
     }
     let mut ids = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    for object in objects(request) {
+    let mut objects_by_key = BTreeMap::new();
+    for object in request.source.iter().chain(&request.successes) {
         if object.bucket != request.capture.bucket()
             || object.logical_size < 0
             || object.cid.is_empty()
             || object.id.is_empty()
             || !ids.insert(&object.id)
-            || !keys.insert(&object.key)
+            || objects_by_key.insert(&object.key, object).is_some()
         {
             return Err(invalid());
         }
     }
-    let successes = request
-        .successes
-        .iter()
-        .map(|o| (&o.key, (&o.cid, o.logical_size)))
-        .collect::<BTreeMap<_, _>>();
-    let mut paths = BTreeSet::new();
-    if successes.len() != request.manifest.successful.len() {
+    if request.successes.len() != request.manifest.successful.len() {
         return Err(invalid());
     }
+    let mut paths = BTreeSet::new();
     for file in &request.manifest.successful {
         if !paths.insert(&file.relative_path)
-            || successes.get(&file.object_key) != Some(&(&file.cid, file.size))
             || file.object_key == request.capture.source_key()
+            || objects_by_key
+                .get(&file.object_key)
+                .is_none_or(|object| object.cid != file.cid || object.logical_size != file.size)
         {
             return Err(invalid());
         }
@@ -235,7 +232,7 @@ pub(super) async fn publish_in_transaction(
     input::verify_publication(tx, request).await?;
     let entries = capture::verify_manifest(tx, request).await?;
     if let Some(snapshot) = &admission {
-        execution::verify_manifest(tx, request, snapshot, &batch_before, &entries).await?;
+        execution::verify_source_guard(request, snapshot, &batch_before)?;
     }
 
     let now = crate::store::database_clock::database_now(tx).await?;

@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, QueryResult, TransactionTrait,
+};
 
 use crate::{
     error::{AppError, AppResult},
@@ -14,10 +16,64 @@ use crate::{
         provider::canonical_resource_cid,
         tags::ContentMode,
     },
-    store::pinning::publication::PinTargetSpec,
+    store::{hot_unpin, pinning::publication::PinTargetSpec},
 };
 
-use super::{batch::RefBatch, lock_resource, reconcile, sqlite_writer, stmt};
+use super::{
+    batch::RefBatch,
+    lock_resource,
+    placement::{Placement, PlacementTarget},
+    reconcile, sqlite_writer, stmt,
+};
+
+pub(super) const HELD_CIDS: &str = "cid,
+    (SELECT o.cid FROM objects o WHERE o.id=pin_refs.owner_object_id) AS owner_cid,
+    (SELECT p.source_cid FROM pin_resources p WHERE p.provider=pin_refs.provider AND p.cid=pin_refs.cid) AS source_cid";
+const RELEASED_REF: &str = "(SELECT o.bucket FROM objects o WHERE o.id=pin_refs.owner_object_id) AS bucket,
+    COALESCE((SELECT p.source_cid FROM pin_resources p WHERE p.provider=pin_refs.provider AND p.cid=pin_refs.cid),cid) AS release_cid";
+
+pub(super) async fn reacquire_refs(
+    tx: &DatabaseTransaction,
+    rows: &[QueryResult],
+    mut cids: BTreeSet<String>,
+) -> AppResult<()> {
+    for row in rows {
+        cids.insert(row.try_get::<String>("", "cid")?);
+        for column in ["owner_cid", "source_cid"] {
+            cids.extend(row.try_get::<Option<String>>("", column)?);
+        }
+    }
+    hot_unpin::reacquire(tx, &cids.iter().map(String::as_str).collect::<Vec<_>>()).await
+}
+
+async fn release_refs(tx: &DatabaseTransaction, rows: &[QueryResult]) -> AppResult<()> {
+    let mut released = BTreeSet::new();
+    for row in rows {
+        if let Some(bucket) = row.try_get::<Option<String>>("", "bucket")? {
+            released.insert((bucket, row.try_get::<String>("", "release_cid")?));
+        }
+    }
+    let released = released.into_iter().collect::<Vec<_>>();
+    for chunk in released.chunks(120) {
+        let mut pairs = Vec::with_capacity(chunk.len());
+        let mut values = Vec::with_capacity(2 * chunk.len());
+        for (bucket, cid) in chunk {
+            let i = values.len() + 1;
+            pairs.push(format!("(CAST(${i} AS TEXT),CAST(${} AS TEXT))", i + 1));
+            values.extend([bucket.as_str().into(), cid.as_str().into()]);
+        }
+        hot_unpin::release_from(
+            tx,
+            &format!(
+                "WITH released(bucket,cid) AS (VALUES {}) SELECT bucket,cid FROM released",
+                pairs.join(",")
+            ),
+            values,
+        )
+        .await?;
+    }
+    Ok(())
+}
 
 pub async fn attach(
     tx: &DatabaseTransaction,
@@ -106,26 +162,25 @@ async fn attach_targets<'a>(
         ));
     }
     let mut placement = if candidates.is_empty() {
-        super::placement::Placement::default()
+        Placement::default()
     } else {
         sqlite_writer(tx).await?;
         let owners = prepared.iter().map(|target| target.0.to_owned()).collect();
         let cids = prepared.iter().map(|target| target.1.clone()).collect();
-        super::placement::Placement::load(tx, &cids, &owners, &candidates, limits).await?
+        Placement::load(tx, &cids, &owners, &candidates, limits).await?
     };
     for (owner, cid, target, intent, mut providers, source, content, expiry) in prepared {
         let size = target.logical_size;
+        let placement_target = PlacementTarget {
+            owner,
+            cid: &cid,
+            source,
+            policy: &intent.policy_id,
+            content,
+            size,
+        };
         let remaining = if intent.provider_mode == ProviderMode::One && providers.len() > 1 {
-            let chosen = placement.select(
-                owner,
-                &cid,
-                source,
-                &intent.policy_id,
-                content,
-                size,
-                &providers,
-                limits,
-            );
+            let chosen = placement.select(&placement_target, &providers, limits);
             providers.retain(|&p| p != chosen && placement.can_serve(p, &cid, size, &limits[p]));
             let remaining =
                 serde_json::to_string(&providers).expect("provider names serialize as strings");
@@ -136,15 +191,7 @@ async fn attach_targets<'a>(
             "[]".into()
         };
         for provider in providers {
-            placement.record(
-                provider,
-                &cid,
-                size,
-                owner,
-                source,
-                &intent.policy_id,
-                content,
-            );
+            placement.record(provider, &placement_target);
             writes
                 .resources
                 .entry((provider, cid.clone()))
@@ -233,31 +280,50 @@ async fn mutate_owner(
         ""
     };
     if tx.get_database_backend() == sea_orm::DatabaseBackend::Postgres {
-        tx.query_all(stmt(tx,&format!("SELECT p.cid FROM pin_resources p WHERE EXISTS (
-            SELECT 1 FROM pin_refs r WHERE r.provider=p.provider AND r.cid=p.cid AND r.owner_object_id=$1{source})
-            ORDER BY p.provider,p.cid FOR UPDATE"),vec![owner.into()])).await?;
-    }
-    let mut values = vec![owner.into()];
-    let command = match mutation {
-        Some(ManualLeaseMutation::Renew { retain_until }) => {
-            values.push(retain_until.timestamp_micros().into());
-            "UPDATE pin_refs SET expires_at=$2"
-        }
-        _ => "DELETE FROM pin_refs",
-    };
-    // A failed submit may have moved the reference while its original resource was locked.
-    let changed = tx
-        .query_all(stmt(
+        tx.query_all(stmt(
             tx,
-            &format!("{command} WHERE owner_object_id=$1{source} RETURNING provider,cid"),
-            values,
+            &format!(
+                "SELECT p.cid FROM (
+            SELECT DISTINCT provider,cid FROM pin_refs WHERE owner_object_id=$1{source}) r
+            JOIN pin_resources p USING (provider,cid) ORDER BY p.provider,p.cid FOR UPDATE OF p"
+            ),
+            vec![owner.into()],
         ))
         .await?;
-    if changed.is_empty() && matches!(mutation, Some(ManualLeaseMutation::Renew { .. })) {
-        return Err(AppError::InvalidPinningRequest(
-            "manual pin no longer exists".into(),
-        ));
     }
+    // A failed submit may have moved the reference while its original resource was locked.
+    let changed = if let Some(ManualLeaseMutation::Renew { retain_until }) = mutation {
+        let changed = tx
+            .query_all(stmt(
+                tx,
+                &format!(
+                    "UPDATE pin_refs SET expires_at=$2 WHERE owner_object_id=$1{source}
+             RETURNING provider,{HELD_CIDS}"
+                ),
+                vec![owner.into(), retain_until.timestamp_micros().into()],
+            ))
+            .await?;
+        if changed.is_empty() {
+            return Err(AppError::InvalidPinningRequest(
+                "manual pin no longer exists".into(),
+            ));
+        }
+        reacquire_refs(tx, &changed, BTreeSet::new()).await?;
+        changed
+    } else {
+        let changed = tx
+            .query_all(stmt(
+                tx,
+                &format!(
+                    "DELETE FROM pin_refs WHERE owner_object_id=$1{source}
+             RETURNING provider,cid,{RELEASED_REF}"
+                ),
+                vec![owner.into()],
+            ))
+            .await?;
+        release_refs(tx, &changed).await?;
+        changed
+    };
     let mut affected = BTreeSet::new();
     for row in changed {
         affected.insert((
@@ -283,7 +349,7 @@ pub async fn expire(db: &DatabaseConnection, now: DateTime<Utc>, limit: u32) -> 
     let rows=tx.query_all(stmt(&tx,&format!("SELECT r.owner_object_id,r.provider,r.cid,r.source,r.policy_id,r.content_mode FROM pin_refs r JOIN pin_resources p USING (provider,cid) WHERE r.expires_at<=$1 ORDER BY r.expires_at LIMIT $2{lock}"),
         vec![now.timestamp_micros().into(),i64::from(limit).into()])).await?;
     let mut keys = BTreeSet::new();
-    let mut removed = 0;
+    let mut removed = Vec::new();
     for row in rows {
         let provider: String = row.try_get("", "provider")?;
         let cid: String = row.try_get("", "cid")?;
@@ -296,12 +362,23 @@ pub async fn expire(db: &DatabaseConnection, now: DateTime<Utc>, limit: u32) -> 
             row.try_get::<String>("", "content_mode")?.into(),
             now.timestamp_micros().into(),
         ];
-        removed+=tx.execute(stmt(&tx,"DELETE FROM pin_refs WHERE provider=$1 AND cid=$2 AND owner_object_id=$3 AND source=$4 AND policy_id=$5 AND content_mode=$6 AND expires_at<=$7",key)).await?.rows_affected();
+        removed.extend(
+            tx.query_all(stmt(
+                &tx,
+                &format!(
+            "DELETE FROM pin_refs WHERE provider=$1 AND cid=$2 AND owner_object_id=$3 AND source=$4
+             AND policy_id=$5 AND content_mode=$6 AND expires_at<=$7 RETURNING {RELEASED_REF}"
+        ),
+                key,
+            ))
+            .await?,
+        );
         keys.insert((provider, cid));
     }
+    release_refs(&tx, &removed).await?;
     for (provider, cid) in keys {
         reconcile(&tx, &provider, &cid, now).await?;
     }
     tx.commit().await?;
-    Ok(removed)
+    Ok(removed.len() as u64)
 }

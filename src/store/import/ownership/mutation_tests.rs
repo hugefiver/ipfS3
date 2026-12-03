@@ -76,23 +76,16 @@ async fn failed_publication_releases_ordinary_writer() {
 
 #[tokio::test]
 async fn unconfirmed_publication_results_leave_cleanup_to_the_lease() {
-    for consuming in [true, false] {
-        let db = setup().await;
-        let guard = admit(&db).await;
-        let result = run_mutation(&db, &guard, |lease| async move {
-            let publication = async { Err(AppError::StaleContentMutation) };
-            if consuming {
-                lease.commit_consuming_publication(publication).await
-            } else {
-                lease
-                    .commit(async { AppResult::Ok(publication.await) })
-                    .await?
-            }
-        })
-        .await;
-        assert!(matches!(result, Err(AppError::StaleContentMutation)));
-        assert!(lifecycle(&db).await.is_some());
-    }
+    let db = setup().await;
+    let guard = admit(&db).await;
+    let result = run_mutation(&db, &guard, |lease| async move {
+        lease
+            .commit(async { AppResult::Ok(AppResult::<()>::Err(AppError::StaleContentMutation)) })
+            .await?
+    })
+    .await;
+    assert!(matches!(result, Err(AppError::StaleContentMutation)));
+    assert!(lifecycle(&db).await.is_some());
 }
 
 #[tokio::test]
@@ -155,7 +148,7 @@ async fn committed_publication_is_not_cancelled_before_response_returns() {
                 valid.object.logical_size = 0;
                 valid.object_target.logical_size = 0;
                 let published = work_lease
-                    .commit_consuming_publication(async {
+                    .commit(async {
                         let published = publication::publish_standard_object(
                             &work_db,
                             valid,
@@ -487,10 +480,10 @@ async fn cancellation_cleans_exact_guard_without_waiting_for_expiry() {
             run_mutation(&task_db, &guard, |lease| async move {
                 let work = async {
                     started.send(()).unwrap();
-                    std::future::pending().await
+                    std::future::pending::<AppResult<()>>().await
                 };
                 if during_commit {
-                    lease.commit_consuming_publication(work).await
+                    lease.commit(work).await
                 } else {
                     work.await
                 }

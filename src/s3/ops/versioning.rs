@@ -447,33 +447,28 @@ mod tests {
         size: i64,
         second: u32,
     ) -> String {
-        let object_id = uuid::Uuid::new_v4().to_string();
-        store::object::upsert(
-            state.store.db(),
-            &object_id,
-            "bucket",
-            key,
-            cid,
-            size,
-            None,
-            cid,
-            None,
-            false,
-            None,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
-        let object = store::object::get_by_id(state.store.db(), &object_id)
-            .await
-            .unwrap();
         let now = Utc.with_ymd_and_hms(2026, 8, 25, 12, 0, second).unwrap();
+        let row = store::object::LatestObjectRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            bucket: "bucket".to_owned(),
+            key: key.to_owned(),
+            cid: cid.to_owned(),
+            size,
+            content_type: None,
+            etag: cid.to_owned(),
+            metadata: None,
+            encrypted: false,
+            key_wrap: None,
+            sse_c_key_fingerprint: None,
+            multipart: false,
+            created_at: now,
+        };
         state
             .store
             .db()
             .transaction(move |txn| {
                 Box::pin(async move {
+                    let object = store::object::insert_immutable_in_transaction(txn, row).await?;
                     store::object_version::install_content_version(
                         txn,
                         versioning_state,

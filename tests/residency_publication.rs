@@ -143,12 +143,14 @@ async fn version_for_object(db: &DatabaseConnection, object_id: &str) -> object_
 }
 
 async fn retained_reference_count(db: &DatabaseConnection, cid: &str) -> u64 {
-    residency_reference::Entity::find()
-        .filter(residency_reference::Column::Cid.eq(cid))
-        .filter(residency_reference::Column::Reason.eq("retained_version"))
-        .count(db)
-        .await
-        .unwrap()
+    let txn = db.begin().await.unwrap();
+    let retained =
+        reference_summary_in_transaction(&txn, &ResidencyLocation::new(KuboTier::Hot, cid))
+            .await
+            .unwrap()
+            .retained_versions;
+    txn.commit().await.unwrap();
+    retained
 }
 
 async fn physical_count(db: &DatabaseConnection, tier: &str, cid: &str) -> u64 {
@@ -192,7 +194,23 @@ async fn publication_shared_cid_scenario(db: &DatabaseConnection, shared_cid: &s
         );
     }
 
-    assert_eq!(physical_count(db, "hot", shared_cid).await, 1);
+    assert_eq!(physical_count(db, "hot", shared_cid).await, 0);
+    assert_eq!(
+        version_residency::Entity::find()
+            .filter(version_residency::Column::Cid.eq(shared_cid))
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        residency_reference::Entity::find()
+            .filter(residency_reference::Column::Cid.eq(shared_cid))
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(retained_reference_count(db, shared_cid).await, 4);
 }
 
@@ -266,7 +284,7 @@ async fn null_overwrite_scenario(db: &DatabaseConnection, shared_cid: &str) {
             .verification_state,
         VerificationState::Pending
     );
-    assert_eq!(physical_count(db, "hot", shared_cid).await, 1);
+    assert_eq!(physical_count(db, "hot", shared_cid).await, 0);
     assert_eq!(retained_reference_count(db, shared_cid).await, 1);
 }
 
@@ -398,7 +416,7 @@ async fn suspended_marker_scenario(db: &DatabaseConnection, shared_cid: &str) {
             .unwrap()
             .is_none()
     );
-    assert_eq!(physical_count(db, "hot", shared_cid).await, 1);
+    assert_eq!(physical_count(db, "hot", shared_cid).await, 0);
     assert_eq!(retained_reference_count(db, shared_cid).await, 2);
 }
 
@@ -406,6 +424,23 @@ async fn move_residency_to_cold(
     db: &DatabaseConnection,
     version_row_id: &str,
 ) -> version_residency::Model {
+    let hot = resolve_version_residency(db, version_row_id).await.unwrap();
+    store::residency::attach_hot_in_transaction(
+        db,
+        &hot.identity,
+        &ipfs_s3_gateway::residency::PhysicalVerification::Pending,
+    )
+    .await
+    .unwrap();
+    object_version::Entity::update_many()
+        .col_expr(
+            object_version::Column::StorageTier,
+            sea_orm::sea_query::Expr::value("cold"),
+        )
+        .filter(object_version::Column::Id.eq(version_row_id))
+        .exec(db)
+        .await
+        .unwrap();
     let current = version_residency::Entity::find_by_id(version_row_id)
         .one(db)
         .await
@@ -414,10 +449,12 @@ async fn move_residency_to_cold(
     physical_residency::Entity::insert(physical_residency::ActiveModel {
         tier: Set("cold".to_owned()),
         cid: Set(current.cid.clone()),
-        node_identity: Set(None),
-        verification_state: Set("pending".to_owned()),
-        verification_receipt: Set(None),
-        verified_at: Set(None),
+        node_identity: Set(Some("cold-node".into())),
+        verification_state: Set("verified".to_owned()),
+        verification_receipt: Set(Some(
+            serde_json::json!({"node_identity": "cold-node", "cid": current.cid}).to_string(),
+        )),
+        verified_at: Set(Some(current.created_at)),
         created_at: Set(current.created_at),
         updated_at: Set(current.updated_at),
     })
@@ -538,8 +575,17 @@ async fn exact_delete_promotion_scenario(db: &DatabaseConnection, shared_cid: &s
 }
 
 #[tokio::test]
-async fn publication_attaches_pending_hot_residency_for_shared_cid_across_locations() {
-    publication_shared_cid_scenario(&sqlite_db().await, SHARED_CID).await;
+async fn ordinary_versions_resolve_pending_without_mutating_residency_or_object_visibility() {
+    let db = sqlite_db().await;
+    db.execute_unprepared(
+        "CREATE TRIGGER legacy_visibility BEFORE UPDATE OF is_latest ON objects
+         BEGIN SELECT RAISE(ABORT,'indexed object visibility update'); END;
+         CREATE TRIGGER backfill_progress BEFORE UPDATE ON residency_backfill
+         BEGIN SELECT RAISE(ABORT,'publication changed the verifier cursor'); END;",
+    )
+    .await
+    .unwrap();
+    publication_shared_cid_scenario(&db, SHARED_CID).await;
 }
 
 #[tokio::test]

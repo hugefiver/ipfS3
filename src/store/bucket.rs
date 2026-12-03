@@ -1,8 +1,9 @@
 use crate::error::{AppError, AppResult};
 use chrono::Utc;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionError, TransactionTrait, sea_query::Expr,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, QueryFilter, QuerySelect, Set, Statement, TransactionError, TransactionTrait,
+    sea_query::Expr,
 };
 
 use super::{
@@ -74,7 +75,7 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(db: &C, name: &str) -
                 return Err(AppError::BucketNotEmpty(name));
             }
 
-            let has_active_imports = import_job::Entity::find_state()
+            let has_active_imports = import_job::Entity::find()
                 .select_only()
                 .column(import_job::Column::Id)
                 .filter(import_job::Column::Bucket.eq(&name))
@@ -92,7 +93,7 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(db: &C, name: &str) -
                 .select_only()
                 .column(object::Column::Id)
                 .filter(object::Column::Bucket.eq(&name))
-                .filter(object::Column::IsLatest.eq(true))
+                .filter(super::object::legacy_current())
                 .limit(1)
                 .into_tuple::<String>()
                 .one(txn)
@@ -138,6 +139,17 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(db: &C, name: &str) -
                 super::pinning::resources::release_owner(txn, &owner, Utc::now()).await?;
             }
             super::import::ownership::supersede_bucket(txn, &name, Utc::now()).await?;
+            super::hot_unpin::release_from(
+                txn,
+                "SELECT bucket,cid FROM directory_roots WHERE bucket=$1
+                 UNION ALL SELECT bucket,cid FROM objects WHERE bucket=$1
+                 UNION ALL SELECT b.bucket,e.cid FROM standard_mutation_leases l
+                 JOIN zip_batches b ON b.id=l.mutation_id AND b.bucket=l.bucket AND b.archive_key=l.key
+                 JOIN zip_manifest_entries e ON e.batch_id=b.id
+                 WHERE l.bucket=$1 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+                vec![name.clone().into()],
+            )
+            .await?;
             let result = bucket::Entity::delete_by_id(name.clone()).exec(txn).await?;
             if result.rows_affected != 1 {
                 return Err(AppError::NoSuchBucket(name));
@@ -202,11 +214,24 @@ pub(crate) async fn settle_usage<C: ConnectionTrait>(
     if delta == 0 {
         return Ok(());
     }
+    let backend = db.get_database_backend();
+    // The caller's bucket fence keeps the quota mode stable until commit.
+    if db
+        .query_one(Statement::from_sql_and_values(
+            backend,
+            "SELECT 1 FROM buckets WHERE name=$1 AND quota_bytes IS NOT NULL",
+            [name.into()],
+        ))
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
     let updated = db
-        .execute(sea_orm::Statement::from_sql_and_values(
-            db.get_database_backend(),
+        .execute(Statement::from_sql_and_values(
+            backend,
             "UPDATE buckets SET used_bytes = used_bytes + $1 WHERE name = $2 \
-         AND ($1 < 0 OR $1 <= COALESCE(quota_bytes, 9223372036854775807) - used_bytes)",
+         AND ($1 < 0 OR $1 <= quota_bytes - used_bytes)",
             [delta.into(), name.into()],
         ))
         .await?;
@@ -222,6 +247,49 @@ pub async fn get_versioning_state<C: ConnectionTrait>(
 ) -> AppResult<BucketVersioningState> {
     let bucket = get(db, bucket_name).await?;
     BucketVersioningState::from_db_value(bucket.versioning_status.as_deref())
+}
+
+/// First database operation in a plain publication transaction. Fence the authorized
+/// bucket instance before taking the key lock or reading any version rows.
+pub async fn lock_plain_publication(
+    db: &DatabaseTransaction,
+    name: &str,
+    incarnation: &str,
+    key: &str,
+) -> AppResult<BucketVersioningState> {
+    let backend = db.get_database_backend();
+    let select =
+        |sql| Statement::from_sql_and_values(backend, sql, [name.into(), incarnation.into()]);
+    let row = if backend == DatabaseBackend::Postgres {
+        let unmetered = db.query_one(select(
+            "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2 AND quota_bytes IS NULL FOR SHARE",
+        )).await?;
+        match unmetered {
+            Some(row) => Some(row),
+            // Recheck identity under the stronger lock even if quota changed while waiting.
+            None => db.query_one(select(
+                "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2 FOR NO KEY UPDATE",
+            )).await?,
+        }
+    } else {
+        // A zero-row UPDATE obtains SQLite's writer slot without firing any row trigger.
+        db.execute_unprepared("UPDATE buckets SET created_at=created_at WHERE 0").await?;
+        db.query_one(select(
+            "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2",
+        )).await?
+    }.ok_or_else(|| AppError::NoSuchBucket(name.to_owned()))?;
+    if backend == DatabaseBackend::Postgres {
+        db.query_one(Statement::from_sql_and_values(
+            backend,
+            "SELECT pg_advisory_xact_lock(hashtextextended($2, hashtextextended($1, 0)))",
+            [name.into(), key.into()],
+        ))
+        .await?;
+    }
+    BucketVersioningState::from_db_value(
+        row.try_get::<Option<String>>("", "versioning_status")?
+            .as_deref(),
+    )
 }
 
 /// Locks the bucket row before its versioning state is consumed by a caller-owned transaction.
@@ -464,7 +532,7 @@ mod tests {
 
         assert_not_empty(&db, "unversioned-bucket").await;
 
-        crate::store::object::set_only_latest(&db, "unversioned-bucket", "key", None)
+        crate::store::object::delete_latest(&db, "unversioned-bucket", "key")
             .await
             .unwrap();
         let now = Utc::now();
@@ -476,6 +544,7 @@ mod tests {
             kind: Set("object".to_owned()),
             object_id: Set(Some("unversioned-current".to_owned())),
             pin_decision: Set(None),
+            storage_tier: Set("hot".into()),
             sequence: Set(1),
             is_latest: Set(true),
             lifecycle_age_started_at: Set(now),
@@ -498,7 +567,7 @@ mod tests {
             .await
             .unwrap();
         insert_object(&db, "versioned-bucket", "retained-object", "key").await;
-        crate::store::object::set_only_latest(&db, "versioned-bucket", "key", None)
+        crate::store::object::delete_latest(&db, "versioned-bucket", "key")
             .await
             .unwrap();
         let now = Utc::now();
@@ -510,6 +579,7 @@ mod tests {
             kind: Set("object".to_owned()),
             object_id: Set(Some("retained-object".to_owned())),
             pin_decision: Set(None),
+            storage_tier: Set("hot".into()),
             sequence: Set(1),
             is_latest: Set(false),
             lifecycle_age_started_at: Set(now),
@@ -539,6 +609,7 @@ mod tests {
             kind: Set("delete_marker".to_owned()),
             object_id: Set(None),
             pin_decision: Set(None),
+            storage_tier: Set("hot".into()),
             sequence: Set(2),
             is_latest: Set(true),
             lifecycle_age_started_at: Set(now),
@@ -564,13 +635,61 @@ mod tests {
         let db = setup().await;
         create(&db, "legacy-bucket", None).await.unwrap();
         insert_object(&db, "legacy-bucket", "legacy-hidden", "key").await;
-        crate::store::object::set_only_latest(&db, "legacy-bucket", "key", None)
+        db.execute_unprepared("UPDATE objects SET is_latest=FALSE WHERE id='legacy-hidden'")
             .await
             .unwrap();
 
-        db.execute_unprepared("INSERT INTO pin_resources(provider,cid,logical_size,status,handle) VALUES ('side','cid',7,'accepted','handle');
-            INSERT INTO pin_refs(owner_object_id,provider,cid,source,policy_id,content_mode,expires_at) VALUES ('legacy-hidden','side','cid','manual','p','object',9223372036854775807)").await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO buckets(name) VALUES ('other-bucket');
+             INSERT INTO hot_unpin_buckets(bucket) VALUES ('legacy-bucket'),('other-bucket');
+             INSERT INTO directory_roots(bucket,prefix,version,cid) VALUES
+             ('legacy-bucket','p/','latest','directory'),('other-bucket','p/','latest','directory');
+             INSERT INTO pin_resources(provider,cid,source_cid,logical_size,status,handle)
+             VALUES ('side','cid','remote-source',7,'accepted','handle');
+             INSERT INTO pin_refs(owner_object_id,provider,cid,source,policy_id,content_mode,expires_at)
+             VALUES ('legacy-hidden','side','cid','manual','p','object',9223372036854775807);
+             INSERT INTO import_destinations(bucket,key,generation,updated_at)
+             VALUES ('legacy-bucket','zip',1,CURRENT_TIMESTAMP),('legacy-bucket','zip-v2',1,CURRENT_TIMESTAMP);
+             INSERT INTO standard_mutation_leases(bucket,key,mutation_id,generation,lease_until)
+             VALUES ('legacy-bucket','zip','direct-stage',1,CURRENT_TIMESTAMP),
+             ('legacy-bucket','zip-v2','v2-stage',1,CURRENT_TIMESTAMP);
+             INSERT INTO zip_batches(id,owner,source,token,fingerprint,bucket,archive_key,input_identity,captured_options,created_at,updated_at)
+             VALUES ('direct-stage','owner','direct','token','fingerprint','legacy-bucket','zip','input','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO zip_manifest_entries(batch_id,path,object_key,cid,size,created_at)
+             VALUES ('direct-stage','file','p/file','staged-entry',7,CURRENT_TIMESTAMP);
+             INSERT INTO zip_batches(id,owner,source,token,fingerprint,bucket,archive_key,input_identity,captured_options,created_at,updated_at,
+                                     execution_id,v2_state,v2_created_at,v2_updated_at,request_fingerprint,request_contract,epoch,root_attached)
+             VALUES ('v2-stage','owner','direct','v2-token','fingerprint','legacy-bucket','zip-v2','input','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,
+                     'v2-stage','pending',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','{}',0,FALSE);
+             INSERT INTO zip_manifest_entries(batch_id,path,object_key,cid,size,created_at,execution_id,v2_created_at)
+             VALUES ('v2-stage','file','p/file','v2-entry',7,CURRENT_TIMESTAMP,'v2-stage',CURRENT_TIMESTAMP);"
+        ).await.unwrap();
         delete(&db, "legacy-bucket").await.unwrap();
+        let candidates = db
+            .query_all(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT bucket,cid FROM hot_unpin_candidates ORDER BY bucket,cid",
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String>("", "bucket").unwrap(),
+                    row.try_get::<String>("", "cid").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            candidates,
+            [
+                "bafy-legacy-hidden",
+                "directory",
+                "remote-source",
+                "staged-entry"
+            ]
+            .map(|cid| ("legacy-bucket".to_owned(), cid.to_owned()))
+        );
         let remote = db
             .query_one(sea_orm::Statement::from_string(
                 db.get_database_backend(),

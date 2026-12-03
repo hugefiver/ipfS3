@@ -845,7 +845,7 @@ pub async fn put_object(
     if principal.is_none() && tags.iter().any(|tag| tag.key.starts_with("ipfs-s3:")) {
         return Err(object_policy_denied().into());
     }
-    let scope = access::bucket_scope(state, db, principal, bucket).await?;
+    let (scope, incarnation) = access::put_bucket_scope(state, db, principal, bucket).await?;
     let scope = if principal.is_some() && access::has_zip_controls(&req.headers, &req.uri) {
         scope.without_public_grants()
     } else {
@@ -865,9 +865,8 @@ pub async fn put_object(
         state.pinning.zip_root_default(),
     )?;
 
-    if !scope.bucket_exists() {
-        return Err(s3s::s3_error!(NoSuchBucket, "bucket not found: {}", bucket));
-    }
+    let incarnation =
+        incarnation.ok_or_else(|| s3s::s3_error!(NoSuchBucket, "bucket not found: {}", bucket))?;
     let origin = principal.unwrap_or(access::ANONYMOUS_ORIGIN).to_owned();
 
     let enc_mode = determine_encryption_mode(&req.headers)?;
@@ -884,127 +883,107 @@ pub async fn put_object(
         .body
         .ok_or_else(|| s3s::s3_error!(IncompleteBody, "request body is missing"))?;
 
-    let mutation_id = uuid::Uuid::new_v4().to_string();
     let (policy, decision) =
-        capture_publication_decision(state, bucket, key, &tags, &origin, &mutation_id)?;
+        capture_publication_decision(state, bucket, key, &tags, &origin, &object_id)?;
 
-    let mutation_guard = crate::store::import::ownership::admit_content_mutation_with_id(
+    let (counter, count_handle) = ByteCounter::new();
+    let stream = counter.wrap(body);
+
+    let (cid, encrypted, key_wrap, sse_c_key_fingerprint): (
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+    ) = match enc_mode {
+        EncryptionMode::None => {
+            let cid = crate::kubo::add::stream_add(&state.kubo, stream, 1).await?;
+            (cid, false, None, None)
+        }
+        EncryptionMode::SseS3 => {
+            let ok = state.master_key.generate_object_key();
+            let wrapped = state
+                .master_key
+                .wrap(&ok)
+                .map_err(|e| s3s::s3_error!(InternalError, "key wrap: {e}"))?;
+            // encrypt_chunk_stream requires an Unpin stream; Box::pin satisfies
+            // that because Pin<Box<T>> is always Unpin.
+            let pinned = Box::pin(stream);
+            let encrypted_stream =
+                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(ok));
+            let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
+            (cid, true, Some(wrapped), None)
+        }
+        EncryptionMode::SseC => {
+            let validated = sse_c_headers.expect("SSE-C headers validated before admission");
+            let fingerprint = state.master_key.sse_c_key_fingerprint(&validated.key);
+            let pinned = Box::pin(stream);
+            let encrypted_stream =
+                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(validated.key));
+            let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
+            (cid, true, None, Some(fingerprint))
+        }
+    };
+
+    let size = count_handle.load(Ordering::Relaxed) as i64;
+
+    let primary_pin_mode = state.pinning.effective_config().primary_pin_mode;
+    let cid = if primary_pin_mode == crate::config::PrimaryPinMode::Sync {
+        crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+        cid
+    } else {
+        crate::kubo::add::canonical_added_cid(&cid)?
+    };
+
+    let object_created_at = chrono::Utc::now();
+    let publication = PublicationRequest {
+        object: PublicationObject::from_put(
+            object_id,
+            bucket,
+            key,
+            cid.clone(),
+            size,
+            content_type,
+            metadata,
+            encrypted,
+            key_wrap,
+            sse_c_key_fingerprint,
+            object_created_at,
+        ),
+        tags: policy.tags.clone(),
+        policy,
+        object_target: PinTargetSpec {
+            cid: cid.clone(),
+            logical_size: size,
+        },
+    };
+    let publication_result = crate::store::pinning::publication::publish_plain_put(
         db,
-        bucket,
-        key,
-        &mutation_id,
-        None,
-        crate::import::SupersedeReason::PutObject,
-        chrono::Utc::now(),
+        publication,
+        incarnation,
+        decided_publish(state, &decision),
     )
     .await?;
+    state
+        .pinning
+        .notify_put_committed(&cid, &decision.effective_intents);
 
-    crate::store::import::ownership::run_mutation(db, &mutation_guard.clone(), |lease| async move {
-        // Wrap the body with a byte counter so we can record the plaintext size.
-        let (counter, count_handle) = ByteCounter::new();
-        let stream = counter.wrap(body);
+    let server_side_encryption = if enc_mode == EncryptionMode::SseS3 {
+        Some(ServerSideEncryption::from_static("AES256"))
+    } else {
+        None
+    };
 
-        let (cid, encrypted, key_wrap, sse_c_key_fingerprint): (
-            String,
-            bool,
-            Option<String>,
-            Option<String>,
-        ) = match enc_mode {
-            EncryptionMode::None => {
-                let cid = crate::kubo::add::stream_add(&state.kubo, stream, 1).await?;
-                (cid, false, None, None)
-            }
-            EncryptionMode::SseS3 => {
-                let ok = state.master_key.generate_object_key();
-                let wrapped = state
-                    .master_key
-                    .wrap(&ok)
-                    .map_err(|e| s3s::s3_error!(InternalError, "key wrap: {e}"))?;
-                // encrypt_chunk_stream requires an Unpin stream; Box::pin satisfies
-                // that because Pin<Box<T>> is always Unpin.
-                let pinned = Box::pin(stream);
-                let encrypted_stream =
-                    crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(ok));
-                let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
-                (cid, true, Some(wrapped), None)
-            }
-            EncryptionMode::SseC => {
-                let validated = sse_c_headers.expect("SSE-C headers validated before admission");
-                let fingerprint = state.master_key.sse_c_key_fingerprint(&validated.key);
-                let pinned = Box::pin(stream);
-                let encrypted_stream =
-                    crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(validated.key));
-                let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
-                (cid, true, None, Some(fingerprint))
-            }
-        };
-
-        let size = count_handle.load(Ordering::Relaxed) as i64;
-
-        let primary_pin_mode = state.pinning.effective_config().primary_pin_mode;
-        let cid = if primary_pin_mode == crate::config::PrimaryPinMode::Sync {
-            crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
-            cid
-        } else {
-            crate::kubo::add::canonical_added_cid(&cid)?
-        };
-
-        let object_created_at = chrono::Utc::now();
-        let publication = PublicationRequest {
-            object: PublicationObject::from_put(
-                object_id,
-                bucket,
-                key,
-                cid.clone(),
-                size,
-                content_type,
-                metadata,
-                encrypted,
-                key_wrap,
-                sse_c_key_fingerprint,
-                object_created_at,
-            ),
-            tags: policy.tags.clone(),
-            policy,
-            object_target: PinTargetSpec {
-                cid: cid.clone(),
-                logical_size: size,
-            },
-        };
-        let publication_result = lease
-            .commit_consuming_publication(
-                crate::store::pinning::publication::publish_guarded_object(
-                    state.store.db(),
-                    publication,
-                    mutation_guard,
-                    decided_publish(state, &decision),
-                    primary_pin_mode,
-                ),
-            )
-            .await?;
-        state
-            .pinning
-            .notify_put_committed(&cid, &decision.effective_intents);
-
-        let server_side_encryption = if enc_mode == EncryptionMode::SseS3 {
-            Some(ServerSideEncryption::from_static("AES256"))
-        } else {
-            None
-        };
-
-        let mut headers = put_object_ipfs_headers(&cid)?;
-        headers.extend(pin_warning_headers(decision.warning));
-        Ok(S3Response::with_headers(
-            PutObjectOutput {
-                e_tag: Some(ETag::Strong(cid.clone())),
-                server_side_encryption,
-                version_id: publication_result.version_id,
-                ..Default::default()
-            },
-            headers,
-        ))
-    })
-    .await
+    let mut headers = put_object_ipfs_headers(&cid)?;
+    headers.extend(pin_warning_headers(decision.warning));
+    Ok(S3Response::with_headers(
+        PutObjectOutput {
+            e_tag: Some(ETag::Strong(cid.clone())),
+            server_side_encryption,
+            version_id: publication_result.version_id,
+            ..Default::default()
+        },
+        headers,
+    ))
 }
 
 pub async fn get_object(
@@ -2094,9 +2073,8 @@ mod tests {
     };
     use chrono::Utc;
     use sea_orm::{
-        ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-        FromQueryResult, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement,
-        TransactionTrait,
+        ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
+        PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
     };
 
     mod access_policy_tests;
@@ -2540,17 +2518,28 @@ mod tests {
         .await
         .unwrap();
 
-        let residency = version_residency::Entity::find_by_id(&version.id)
-            .one(state.store.db())
+        object_version::Entity::update_many()
+            .col_expr(
+                object_version::Column::StorageTier,
+                sea_orm::sea_query::Expr::value("cold"),
+            )
+            .filter(object_version::Column::Id.eq(&version.id))
+            .exec(state.store.db())
             .await
-            .unwrap()
-            .expect("version residency");
-        let mut residency = residency.into_active_model();
-        residency.primary_tier = Set("cold".to_owned());
-        residency.storage_class = Set("STANDARD_IA".to_owned());
-        residency.revision = Set(2);
-        residency.updated_at = Set(now);
-        residency.update(state.store.db()).await.unwrap();
+            .unwrap();
+        version_residency::Entity::insert(version_residency::ActiveModel {
+            version_row_id: Set(version.id),
+            object_id: Set(object_id),
+            cid: Set(object.cid),
+            primary_tier: Set("cold".into()),
+            storage_class: Set("STANDARD_IA".into()),
+            revision: Set(2),
+            created_at: Set(now),
+            updated_at: Set(now),
+        })
+        .exec(state.store.db())
+        .await
+        .unwrap();
     }
 
     fn delete_object_version_request(
@@ -3722,7 +3711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_streaming_put_releases_guard_and_never_publishes() {
+    async fn cancelled_streaming_put_leaves_key_available_and_never_publishes() {
         use http_body_util::BodyExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("http://{}", listener.local_addr().unwrap());
@@ -3766,37 +3755,109 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none()
+            .is_some()
         );
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if crate::store::import::ownership::try_admit_lifecycle_mutation(
-                    state.store.db(),
-                    "bucket",
-                    "cancelled",
-                    "recovery",
-                    1,
-                    chrono::Utc::now(),
-                )
-                .await
-                .unwrap()
-                .is_some()
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         assert!(matches!(
             crate::store::object::get_latest(state.store.db(), "bucket", "cancelled").await,
             Err(AppError::NoSuchKey(_))
         ));
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    async fn pause_put_after_authorization(
+        state: &Arc<AppState>,
+        key: &str,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<S3Result<S3Response<PutObjectOutput>>>,
+    ) {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        let mut req = put_request(key, None);
+        req.input.body = Some(StreamingBlob::wrap(async_stream::stream! {
+            started.send(()).unwrap();
+            resumed.await.unwrap();
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"slow upload"));
+        }));
+        let state = state.clone();
+        let task = tokio::spawn(async move { put_object(&state, req).await });
+        ready.await.unwrap();
+        (resume, task)
+    }
+
+    #[tokio::test]
+    async fn slow_put_cannot_publish_into_recreated_bucket() {
+        let kubo = kubo_server(PIN_CID).await;
+        let state = pinning_state(kubo.uri(), "request", "one", "").await;
+        let db = state.store.db();
+        let (resume, task) = pause_put_after_authorization(&state, "same-key").await;
+        crate::store::bucket::delete(db, "bucket").await.unwrap();
+        crate::store::bucket::create(db, "bucket", None)
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            task.await.unwrap().unwrap_err().code().as_str(),
+            "NoSuchBucket"
+        );
+        assert!(matches!(
+            crate::store::object::get_latest(db, "bucket", "same-key").await,
+            Err(AppError::NoSuchKey(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn same_key_puts_publish_in_commit_order_and_keep_exact_versions() {
+        let kubo = kubo_server(PIN_CID).await;
+        let state = pinning_state(kubo.uri(), "request", "one", "").await;
+        let db = state.store.db();
+        crate::store::bucket::set_versioning_state(db, "bucket", BucketVersioningState::Enabled)
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "INSERT INTO primary_pins(cid,state) VALUES ('{PIN_CID}','released');
+            INSERT INTO hot_unpin_buckets(bucket) VALUES ('bucket')"
+        ))
+        .await
+        .unwrap();
+        let key = "same-key";
+        let (resume, slow) = pause_put_after_authorization(&state, key).await;
+        let first = put_object(&state, put_request(key, None))
+            .await
+            .unwrap()
+            .output
+            .version_id
+            .unwrap();
+        resume.send(()).unwrap();
+        let last = slow.await.unwrap().unwrap().output.version_id.unwrap();
+        assert_ne!(first, last);
+        let current = head_object(
+            &state,
+            head_object_request(key, None, http::HeaderMap::new()),
+        )
+        .await
+        .unwrap()
+        .output;
+        assert_eq!(current.version_id.as_deref(), Some(last.as_str()));
+        assert_eq!(current.content_length, Some(11));
+        let historical = head_object(
+            &state,
+            head_object_request(key, Some(&first), http::HeaderMap::new()),
+        )
+        .await
+        .unwrap()
+        .output;
+        assert_eq!(historical.version_id.as_deref(), Some(first.as_str()));
+        assert_eq!(historical.content_length, Some(4));
+        let claims = crate::store::primary_pins::claim(db, 2, 0).await.unwrap();
+        assert_eq!(
+            claims.iter().map(|c| c.cid.as_str()).collect::<Vec<_>>(),
+            [PIN_CID]
+        );
+        assert!(!crate::store::hot_unpin::has_due(db).await.unwrap());
     }
 
     #[tokio::test]
@@ -4936,48 +4997,13 @@ mod tests {
         .await
         .unwrap();
 
-        async fn publish(state: &Arc<AppState>, id: &str, key: &str, cid: &str) -> String {
-            crate::store::object::upsert(
-                state.store.db(),
-                id,
-                "bucket",
-                key,
-                cid,
-                1,
-                None,
-                cid,
-                None,
-                false,
-                None,
-                None,
-                false,
-            )
-            .await
-            .unwrap();
-            let object = crate::store::object::get_by_id(state.store.db(), id)
-                .await
-                .unwrap();
-            state
-                .store
-                .db()
-                .transaction(move |txn| {
-                    Box::pin(async move {
-                        crate::store::object_version::install_content_version(
-                            txn,
-                            BucketVersioningState::Enabled,
-                            &object,
-                            Utc::now(),
-                        )
-                        .await
-                    })
-                })
-                .await
-                .unwrap()
+        for (id, key, cid) in [
+            ("visible-old", "visible", "QmVisibleOld"),
+            ("visible-new", "visible", "QmVisibleNew"),
+            ("deleted-content", "deleted", "QmDeleted"),
+        ] {
+            publish_versioned_read_object(&state, id, key, cid, false, None, None, vec![]).await;
         }
-
-        publish(&state, "visible-old", "visible", "QmVisibleOld").await;
-        publish(&state, "visible-new", "visible", "QmVisibleNew").await;
-        publish(&state, "deleted-content", "deleted", "QmDeleted").await;
         state
             .store
             .db()

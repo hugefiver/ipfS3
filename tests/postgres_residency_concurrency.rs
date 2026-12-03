@@ -22,7 +22,7 @@ use ipfs_s3_gateway::{
         database_clock::database_now,
         entities::{
             lifecycle_action, object_version, physical_residency, residency_backfill,
-            residency_reference, version_residency,
+            version_residency,
         },
         import::ownership::admit_content_mutation,
         lifecycle_config::put_configuration,
@@ -131,12 +131,11 @@ async fn assert_completed_backfill(db: &DatabaseConnection) {
     assert!(state.lease_until.is_none());
 }
 
-async fn physical(db: &DatabaseConnection, cid: &str) -> physical_residency::Model {
+async fn physical(db: &DatabaseConnection, cid: &str) -> Option<physical_residency::Model> {
     physical_residency::Entity::find_by_id(("hot".to_owned(), cid.to_owned()))
         .one(db)
         .await
         .expect("load hot physical residency")
-        .expect("hot physical residency exists")
 }
 
 #[tokio::test]
@@ -203,10 +202,7 @@ async fn postgres_put_overwrite_wins_during_backfill_io_and_stale_receipt_is_rej
         VerificationState::Pending
     );
     assert!(residency.physical.verification_receipt.is_none());
-    assert_eq!(
-        physical(&fixture.db, OLD_CID).await.verification_state,
-        "pending"
-    );
+    assert!(physical(&fixture.db, OLD_CID).await.is_none());
     assert_completed_backfill(&fixture.db).await;
     fixture.cleanup().await;
 }
@@ -326,7 +322,7 @@ async fn postgres_backfill_writeback_blocks_then_loses_to_put_overwrite_without_
             .verification_receipt
             .is_none()
     );
-    let old_physical = physical(&fixture.db, OLD_CID).await;
+    let old_physical = physical(&fixture.db, OLD_CID).await.unwrap();
     assert_eq!(old_physical.verification_state, "verified");
     assert_eq!(old_physical.verification_receipt.as_deref(), Some(RECEIPT));
     assert_completed_backfill(&fixture.db).await;
@@ -382,9 +378,7 @@ async fn postgres_exact_delete_wins_during_backfill_io_and_stale_receipt_is_reje
             .expect("query exactly deleted version")
             .is_none()
     );
-    let old_physical = physical(&fixture.db, OLD_CID).await;
-    assert_eq!(old_physical.verification_state, "pending");
-    assert!(old_physical.verification_receipt.is_none());
+    assert!(physical(&fixture.db, OLD_CID).await.is_none());
     assert_completed_backfill(&fixture.db).await;
     fixture.cleanup().await;
 }
@@ -493,7 +487,7 @@ async fn postgres_backfill_writeback_blocks_exact_delete_then_preserves_only_phy
             .expect("query released exact-delete residency")
             .is_none()
     );
-    let old_physical = physical(&fixture.db, OLD_CID).await;
+    let old_physical = physical(&fixture.db, OLD_CID).await.unwrap();
     assert_eq!(old_physical.verification_state, "verified");
     assert_eq!(old_physical.verification_receipt.as_deref(), Some(RECEIPT));
     assert_completed_backfill(&fixture.db).await;
@@ -696,14 +690,15 @@ async fn postgres_lifecycle_expiration_releases_only_selected_shared_cid_owner()
         Some(RECEIPT)
     );
 
-    let retained = residency_reference::Entity::find()
-        .filter(residency_reference::Column::Reason.eq("retained_version"))
-        .filter(residency_reference::Column::Cid.eq(SHARED_CID))
-        .all(&fixture.db)
-        .await
-        .expect("load surviving shared-CID references");
-    assert_eq!(retained.len(), 1);
-    assert_eq!(retained[0].version_row_id, current_version.id);
+    let txn = fixture.db.begin().await.unwrap();
+    let retained = ipfs_s3_gateway::store::residency::reference_summary_in_transaction(
+        &txn,
+        &remaining.primary,
+    )
+    .await
+    .expect("load surviving shared-CID references");
+    assert_eq!(retained.retained_versions, 1);
+    txn.commit().await.unwrap();
 
     let pin_refs = fixture
         .db
@@ -838,11 +833,7 @@ async fn postgres_backfill_epoch_takeover_fences_old_receipt_checkpoint_and_rele
         "the receipt mutation must execute before its epoch checkpoint is rejected"
     );
 
-    let physical = physical(&fixture.db, OLD_CID).await;
-    assert_eq!(physical.verification_state, "pending");
-    assert!(physical.node_identity.is_none());
-    assert!(physical.verification_receipt.is_none());
-    assert!(physical.verified_at.is_none());
+    assert!(physical(&fixture.db, OLD_CID).await.is_none());
     let state = residency_backfill::Entity::find_by_id("hot_verification")
         .one(&fixture.db)
         .await

@@ -13,7 +13,7 @@
 5. Allow `ipfs3-import` and `decompress-zip` on the same submission.
 6. Preserve normal S3 behavior and visibility for every request that does not exactly match the custom action.
 7. Ensure a superseded worker can never publish stale content, even if its network operation ignores cooperative cancellation temporarily.
-8. Make every later content replacement or deletion of the same destination take precedence over an active import.
+8. Preserve admission precedence between guarded operations. An ordinary S3 PUT racing an import takes effect in successful commit order.
 
 ## 2. Non-goals
 
@@ -269,7 +269,7 @@ Fields:
 - `job_id`, `bucket`, normalized `prefix`
 - claim generation/creation order
 
-A combined import claims its normalized decompression prefix at submission time. This is necessary because output keys are not known until ZIP parsing. A later content mutation whose destination key falls under the prefix supersedes the job before that output entry is discovered. An empty prefix intentionally claims the whole bucket for conflict detection.
+A combined import claims its normalized decompression prefix at submission time. This is necessary because output keys are not known until ZIP parsing. A later guarded content mutation whose destination key falls under the prefix supersedes the job before that output entry is discovered. An empty prefix intentionally claims the whole bucket for conflict detection.
 
 Overlapping active prefix claims in the same bucket supersede the older job. A new exact destination inside an active prefix also supersedes the prefix-owning job, except when the operation belongs to that same job.
 
@@ -439,9 +439,10 @@ The submission transaction:
 
 ### 11.2 Standard content mutations
 
-At operation admission, the following destination mutations increment the exact-key generation, clear active import ownership, supersede matching exact/prefix jobs, and install a durable standard-mutation token on the destination row:
+An ordinary `PutObject` leaves import generations and leases untouched. When a PUT and an import publish the same key, the later successful commit is current; a failed PUT has no effect on the import. ZIP uploads retain their own admission rules.
 
-- `PutObject`
+At admission, the following guarded destination mutations supersede matching exact/prefix jobs:
+
 - destination side of `CopyObject`
 - `DeleteObject` and each `DeleteObjects` key
 - `CompleteMultipartUpload`
@@ -450,7 +451,7 @@ At operation admission, the following destination mutations increment the exact-
 
 Admission returns a `StandardMutationGuard` containing the token, exact destination generation, and, for direct or multipart ZIP decompression, the normalized output prefix. Later exact admission invalidates an older token for the same key and any older active prefix token containing that key. Later prefix admission invalidates older active exact tokens under the prefix and overlapping prefix tokens. Import submission and extracted-target admission perform the same invalidation. Comparisons are literal and case-sensitive, so `%` and `_` are data rather than SQL wildcards. Active-token scans are keyset-paginated in canonical key order and never scan ownerless destination history.
 
-Admission order determines the winner even if the later operation subsequently fails. Multipart creation, part upload, abort, reads, listing, and tagging do not replace object content and do not supersede an import or invalidate a standard mutation token. A standard mutation that fails after admission still leaves the import superseded; the previously committed object remains visible until a later successful publication.
+Among guarded operations, admission order determines the winner even if the later operation subsequently fails. Multipart creation, part upload, abort, reads, listing, and tagging do not replace object content and do not supersede an import or invalidate a standard mutation token. A standard mutation that fails after admission still leaves the import superseded; the previously committed object remains visible until a later successful publication.
 
 Every ownership-changing transaction locks the bucket row first, then job/destination rows in canonical key order. PostgreSQL uses a row lock; SQLite acquires write intent through the same bucket row. Submission, exact/prefix admission, extracted-target claims, terminal claim release, guarded publication, and bucket deletion all follow this order so concurrent prefix/exact operations cannot miss uncommitted ownership changes.
 
@@ -578,7 +579,7 @@ Use the existing real-TCP SigV4 harness, mock Kubo, and mock HTTPS source:
 4. Existing object remains readable throughout an overwrite import; a new key returns `NoSuchKey` until completion.
 5. Combined import/decompress remains invisible until one atomic publication and returns paginated results.
 6. Fatal ZIP failure preserves all previous objects.
-7. A standard destination mutation supersedes a running job without changing that standard operation's response.
+7. A guarded destination mutation supersedes a running job. A successful or failed ordinary PUT leaves the job able to publish afterward.
 8. With an older standard multipart or direct ZIP operation blocked after admission, a newer overlapping import completes first; releasing the older operation returns `OperationAborted` and creates no stale object, result, pin reference, or shared resource state.
 9. Wrong credentials fail before job lookup or mutation.
 10. URL redirect, forbidden DNS answer, rebinding attempt, timeout, and over-limit stream fail safely.

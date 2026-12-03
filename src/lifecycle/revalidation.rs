@@ -17,8 +17,8 @@ use crate::{
     },
     store::{
         database_clock::database_now,
-        entities::object_version,
-        lifecycle_action::{action_kind_from_db, lock_claim_for_execution, target_from_action},
+        entities::{lifecycle_action, object_version},
+        lifecycle_action::{action_kind_from_db, locked_claim_is_live, target_from_action},
         pinning::tags::list_object_tags,
     },
 };
@@ -28,14 +28,12 @@ use crate::{
 pub(crate) async fn revalidate_transition(
     txn: &DatabaseTransaction,
     claim: &ClaimedLifecycleAction,
+    action: &lifecycle_action::Model,
 ) -> AppResult<Option<VersionLifecycleCandidate>> {
-    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
-        return Ok(None);
-    };
-    if !same_action_definition(&action, &claim.action) {
+    if !locked_claim_is_live(txn, action).await? || !same_action_definition(action, &claim.action) {
         return Ok(None);
     }
-    let LifecycleTargetIdentity::Version(target) = target_from_action(&action)? else {
+    let LifecycleTargetIdentity::Version(target) = target_from_action(action)? else {
         return Ok(None);
     };
     let Some(row) = lock_lifecycle_configuration(txn, &target.bucket).await? else {
@@ -77,7 +75,7 @@ pub(crate) async fn revalidate_transition(
     })?;
     if !expected
         .as_ref()
-        .is_some_and(|expected| action_matches_expected(&action, expected))
+        .is_some_and(|expected| action_matches_expected(action, expected))
     {
         return Ok(None);
     }

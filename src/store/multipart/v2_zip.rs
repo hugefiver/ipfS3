@@ -46,7 +46,30 @@ pub struct Record {
     pub captured_config: String,
 }
 
+pub(crate) struct CompletionIntake {
+    pub record: Record,
+    pub part_contract: Option<String>,
+    pub response_xml: Option<String>,
+    pub response_headers: Option<String>,
+}
+
 impl Record {
+    fn from_row(row: &sea_orm::QueryResult) -> Result<Self, sea_orm::DbErr> {
+        Ok(Self {
+            original_upload_id: row.try_get("", "original_upload_id")?,
+            active_upload_id: row.try_get("", "active_upload_id")?,
+            execution_id: row.try_get("", "execution_id")?,
+            owner: row.try_get("", "owner")?,
+            token: row.try_get("", "token")?,
+            bucket: row.try_get("", "bucket")?,
+            archive_key: row.try_get("", "archive_key")?,
+            target_prefix: row.try_get("", "target_prefix")?,
+            request_fingerprint: row.try_get("", "request_fingerprint")?,
+            captured_options: row.try_get("", "captured_options")?,
+            captured_config: row.try_get("", "captured_config")?,
+        })
+    }
+
     /// Receipt decoding only. Bare historical options are not admission authority.
     pub fn options(&self) -> AppResult<ZipV2Options> {
         capture::read(self).map(|(options, _)| options)
@@ -109,9 +132,10 @@ pub async fn capture_complete(
     let contract = complete_request_contract(parts)?;
     let tx = db.begin().await?;
     crate::store::import::ownership::lock_bucket_for_ownership(&tx, bucket).await?;
-    let current = read_by_upload(&tx, &record.original_upload_id)
+    let completion = read_completion(&tx, &record.original_upload_id)
         .await?
         .ok_or_else(conflict)?;
+    let current = &completion.record;
     if current.owner != owner
         || current.bucket != bucket
         || current.archive_key != key
@@ -137,40 +161,22 @@ pub async fn capture_complete(
     {
         return Err(conflict());
     }
-    if current.active_upload_id.as_deref() == Some(record.original_upload_id.as_str())
-        && execution.state == "pending"
-    {
-        super::get_upload(&tx, &record.original_upload_id)
-            .await
-            .map_err(|_| conflict())?;
-        tx.execute(query(&tx,
-            "INSERT INTO zip_v2_mpu_completions (upload_id,owner,token,execution_id,bucket,archive_key,part_contract) VALUES (?,?,?,?,?,?,?) ON CONFLICT(upload_id) DO NOTHING",
-            "INSERT INTO zip_v2_mpu_completions (upload_id,owner,token,execution_id,bucket,archive_key,part_contract) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(upload_id) DO NOTHING",
-            vec![record.original_upload_id.clone().into(),owner.into(),record.token.clone().into(),
-                record.execution_id.clone().into(),bucket.into(),key.into(),contract.clone().into()]
-        )).await?;
+    let active = current.active_upload_id.as_deref() == Some(record.original_upload_id.as_str());
+    match completion.part_contract.as_deref() {
+        Some(frozen) if frozen == contract => {}
+        None if active && execution.state == "pending" => {
+            let changed = tx.execute(Statement::from_sql_and_values(
+                tx.get_database_backend(),
+                "UPDATE zip_v2_mpu_intakes SET part_contract=$1 WHERE original_upload_id=$2 AND active_upload_id=$2 AND part_contract IS NULL",
+                [contract.into(), record.original_upload_id.as_str().into()],
+            )).await?;
+            if changed.rows_affected() != 1 {
+                return Err(conflict());
+            }
+        }
+        _ => return Err(conflict()),
     }
-    let row = tx
-        .query_one(query(
-            &tx,
-            "SELECT * FROM zip_v2_mpu_completions WHERE upload_id=?",
-            "SELECT * FROM zip_v2_mpu_completions WHERE upload_id=$1",
-            vec![record.original_upload_id.clone().into()],
-        ))
-        .await?
-        .ok_or_else(conflict)?;
-    if row.try_get::<String>("", "owner")? != owner
-        || row.try_get::<String>("", "token")? != record.token
-        || row.try_get::<String>("", "execution_id")? != record.execution_id
-        || row.try_get::<String>("", "bucket")? != bucket
-        || row.try_get::<String>("", "archive_key")? != key
-        || row.try_get::<String>("", "part_contract")? != contract
-    {
-        return Err(conflict());
-    }
-    let xml: Option<String> = row.try_get("", "response_xml")?;
-    let headers: Option<String> = row.try_get("", "response_headers")?;
-    let state = match (xml, headers) {
+    let state = match (completion.response_xml, completion.response_headers) {
         (Some(xml), Some(headers))
             if execution.state == "completed" && current.active_upload_id.is_none() =>
         {
@@ -202,10 +208,7 @@ pub async fn capture_complete(
             }
             CompleteState::Completed(CompleteReceipt { xml, headers })
         }
-        (None, None)
-            if current.active_upload_id.as_deref() == Some(record.original_upload_id.as_str())
-                && matches!(execution.state.as_str(), "pending" | "admitted") =>
-        {
+        (None, None) if active && matches!(execution.state.as_str(), "pending" | "admitted") => {
             CompleteState::Pending
         }
         _ => return Err(conflict()),
@@ -258,7 +261,6 @@ pub(crate) async fn verify_published_source(
         || !version.is_latest
         || source.bucket != execution.bucket
         || source.key != execution.source_key
-        || !source.is_latest
         || execution.input_art_cid.as_deref() != Some(source.cid.as_str())
         || execution.input_art_size != Some(source.size)
         || source.etag != source.cid
@@ -284,25 +286,6 @@ pub async fn finalize_complete_in_transaction(
         .ok_or_else(conflict)?;
     if record.original_upload_id != record.execution_id
         || record.active_upload_id.as_deref() != Some(claim.batch_id.as_str())
-    {
-        return Err(conflict());
-    }
-    let row = tx
-        .query_one(query(
-            tx,
-            "SELECT * FROM zip_v2_mpu_completions WHERE upload_id=?",
-            "SELECT * FROM zip_v2_mpu_completions WHERE upload_id=$1",
-            vec![claim.batch_id.clone().into()],
-        ))
-        .await?
-        .ok_or_else(conflict)?;
-    if row.try_get::<String>("", "owner")? != record.owner
-        || row.try_get::<String>("", "token")? != record.token
-        || row.try_get::<String>("", "execution_id")? != record.execution_id
-        || row.try_get::<String>("", "bucket")? != record.bucket
-        || row.try_get::<String>("", "archive_key")? != record.archive_key
-        || row.try_get::<String>("", "part_contract")? != contract
-        || row.try_get::<Option<String>>("", "response_xml")?.is_some()
     {
         return Err(conflict());
     }
@@ -456,10 +439,10 @@ pub async fn finalize_complete_in_transaction(
         root.source_published,
         terminal["status"].as_str().ok_or_else(conflict)?,
     );
-    let changed = tx.execute(query(tx,
-        "UPDATE zip_v2_mpu_completions SET response_xml=?,response_headers=? WHERE upload_id=? AND response_xml IS NULL AND part_contract=?",
-        "UPDATE zip_v2_mpu_completions SET response_xml=$1,response_headers=$2 WHERE upload_id=$3 AND response_xml IS NULL AND part_contract=$4",
-        vec![xml.into(),serde_json::to_string(&headers).map_err(|_| conflict())?.into(),claim.batch_id.clone().into(),contract.into()],
+    let changed = tx.execute(Statement::from_sql_and_values(
+        tx.get_database_backend(),
+        "UPDATE zip_v2_mpu_intakes SET response_xml=$1,response_headers=$2 WHERE original_upload_id=$3 AND active_upload_id=$3 AND response_xml IS NULL AND part_contract=$4",
+        [xml.into(), serde_json::to_string(&headers).map_err(|_| conflict())?.into(), claim.batch_id.as_str().into(), contract.into()],
     )).await?;
     if changed.rows_affected() != 1 {
         return Err(conflict());
@@ -488,27 +471,31 @@ pub async fn read_by_upload<C: ConnectionTrait>(
     db: &C,
     upload_id: &str,
 ) -> AppResult<Option<Record>> {
-    let row = db
-        .query_one(query(
-            db,
-            "SELECT * FROM zip_v2_mpu_intakes WHERE original_upload_id=?",
+    let row = db.query_one(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "SELECT original_upload_id,active_upload_id,execution_id,owner,token,bucket,archive_key,target_prefix,request_fingerprint,captured_options,captured_config FROM zip_v2_mpu_intakes WHERE original_upload_id=$1",
+        [upload_id.into()],
+    )).await?;
+    Ok(row.as_ref().map(Record::from_row).transpose()?)
+}
+
+pub(crate) async fn read_completion(
+    tx: &DatabaseTransaction,
+    upload_id: &str,
+) -> AppResult<Option<CompletionIntake>> {
+    let row = tx
+        .query_one(Statement::from_sql_and_values(
+            tx.get_database_backend(),
             "SELECT * FROM zip_v2_mpu_intakes WHERE original_upload_id=$1",
-            vec![upload_id.into()],
+            [upload_id.into()],
         ))
         .await?;
     row.map(|row| {
-        Ok(Record {
-            original_upload_id: row.try_get("", "original_upload_id")?,
-            active_upload_id: row.try_get("", "active_upload_id")?,
-            execution_id: row.try_get("", "execution_id")?,
-            owner: row.try_get("", "owner")?,
-            token: row.try_get("", "token")?,
-            bucket: row.try_get("", "bucket")?,
-            archive_key: row.try_get("", "archive_key")?,
-            target_prefix: row.try_get("", "target_prefix")?,
-            request_fingerprint: row.try_get("", "request_fingerprint")?,
-            captured_options: row.try_get("", "captured_options")?,
-            captured_config: row.try_get("", "captured_config")?,
+        Ok(CompletionIntake {
+            record: Record::from_row(&row)?,
+            part_contract: row.try_get("", "part_contract")?,
+            response_xml: row.try_get("", "response_xml")?,
+            response_headers: row.try_get("", "response_headers")?,
         })
     })
     .transpose()

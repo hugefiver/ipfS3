@@ -353,6 +353,48 @@ pub async fn publish_decided_object(
     .await
 }
 
+pub(crate) async fn publish_plain_put(
+    db: &DatabaseConnection,
+    request: PublicationRequest,
+    incarnation: String,
+    captured: DecidedPublish<'_>,
+) -> AppResult<PublicationResult> {
+    validate_request(&request)?;
+    captured.validate(&request)?;
+    let snapshot = captured.snapshot(&request.policy)?;
+    let pin_mode = captured.config.primary_pin_mode;
+    retry_publication(|| {
+        let request = request.clone();
+        let snapshot = snapshot.clone();
+        let incarnation = incarnation.clone();
+        db.transaction(move |txn| {
+            Box::pin(async move {
+                let state = crate::store::bucket::lock_plain_publication(
+                    txn,
+                    &request.object.bucket,
+                    &incarnation,
+                    &request.object.key,
+                )
+                .await?;
+                let (result, _) = publish_locked_object(
+                    txn,
+                    &request,
+                    state,
+                    None,
+                    &snapshot.limits,
+                    Some(&snapshot.decision),
+                )
+                .await?;
+                if pin_mode == PrimaryPinMode::Async {
+                    crate::store::primary_pins::enqueue(txn, &[&request.object.cid]).await?;
+                }
+                Ok(result)
+            })
+        })
+    })
+    .await
+}
+
 /// Guarded standard writes without a separate hot verification receipt retain
 /// the same admission fence as the existing publication path.
 pub async fn publish_decided_standard_object(
@@ -1018,6 +1060,7 @@ pub async fn reconcile_completed_publication(
         upload.as_ref(),
     ) {
         ReconciledCommitOutcome::Committed => {
+            // A retained version can prove the attempt after a later publication advances current.
             match publication_result_for_internal_object(db, &object).await {
                 Ok(result) => ReconciledPublicationOutcome::Committed(result),
                 Err(error) => ReconciledPublicationOutcome::Unknown(error),
@@ -1087,11 +1130,13 @@ pub(crate) async fn delete_version_with_admission(
                         locked_delete_target_object_id(&txn, bucket, key, &PublicVersionId::Null)
                             .await?
                     }
-                    (VersionSelector::Current, BucketVersioningState::Unversioned) => {
-                        lock_current_object_projection(&txn, bucket, key)
-                            .await?
-                            .map(|object| object.id)
-                    }
+                    (VersionSelector::Current, BucketVersioningState::Unversioned) => match current
+                    {
+                        Some(row) => row.object_id,
+                        None => {
+                            crate::store::object::lock_legacy_current_id(&txn, bucket, key).await?
+                        }
+                    },
                     (VersionSelector::Current, BucketVersioningState::Enabled) => {
                         current.and_then(|row| row.object_id)
                     }
@@ -1264,21 +1309,24 @@ pub(crate) async fn delete_unversioned_current_in_transaction(
     let null_slot =
         crate::store::object_version::lock_indexed_version(db, bucket, key, &PublicVersionId::Null)
             .await?;
-    let current = lock_current_object_projection(db, bucket, key).await?;
-    if let (Some((row, _)), Some(current)) = (&null_slot, &current)
-        && row.object_id.as_deref() != Some(current.id.as_str())
-    {
-        return Err(AppError::Internal(
-            "unversioned null index does not match the current object projection".to_owned(),
-        ));
+    match null_slot {
+        Some((row, _)) if row.is_latest => {
+            if let Some(id) = row.object_id {
+                resources::release_owner(db, &id, now).await?;
+                tags::replace_object_tags(db, &id, &[]).await?;
+            }
+            let removed_bytes =
+                crate::store::object_version::remove_null_slot(db, bucket, key).await?;
+            crate::store::bucket::settle_usage(db, bucket, -removed_bytes).await?;
+        }
+        None => {
+            if let Some(id) = crate::store::object::retire_legacy_current(db, bucket, key).await? {
+                resources::release_owner(db, &id, now).await?;
+                tags::replace_object_tags(db, &id, &[]).await?;
+            }
+        }
+        Some(_) => {}
     }
-    if let Some(current) = current {
-        crate::store::object::set_only_latest(db, bucket, key, None).await?;
-        resources::release_owner(db, &current.id, now).await?;
-        tags::replace_object_tags(db, &current.id, &[]).await?;
-    }
-    let removed_bytes = crate::store::object_version::remove_null_slot(db, bucket, key).await?;
-    crate::store::bucket::settle_usage(db, bucket, -removed_bytes).await?;
     Ok(DeleteVersionResult {
         version_id: None,
         deleted_delete_marker: false,
@@ -1317,16 +1365,10 @@ pub(crate) async fn delete_suspended_current_in_transaction(
         crate::store::object_version::lock_indexed_version(db, bucket, key, &PublicVersionId::Null)
             .await?;
     let _ = crate::store::object_version::allocate_next_sequence(db, bucket, key).await?;
-    let _ = lock_current_object_projection(db, bucket, key).await?;
     if let Some((_, resolved)) = &null_slot
         && let Some(object) = &resolved.object
     {
-        let locked = lock_object_by_id(db, &object.id).await?;
-        if locked != *object {
-            return Err(AppError::Internal(
-                "null version object changed during delete".to_owned(),
-            ));
-        }
+        lock_object_by_id(db, &object.id).await?;
         resources::release_owner(db, &object.id, now).await?;
         tags::replace_object_tags(db, &object.id, &[]).await?;
     }
@@ -1366,14 +1408,8 @@ pub(crate) async fn delete_exact_in_transaction(
                 key: key.to_owned(),
                 version_id: requested_version_id.clone(),
             })?;
-    let _ = lock_current_object_projection(db, bucket, key).await?;
     if let Some(object) = &resolved.object {
-        let locked = lock_object_by_id(db, &object.id).await?;
-        if locked != *object {
-            return Err(AppError::Internal(
-                "selected version object changed during delete".to_owned(),
-            ));
-        }
+        lock_object_by_id(db, &object.id).await?;
         resources::release_owner(db, &object.id, now).await?;
         tags::replace_object_tags(db, &object.id, &[]).await?;
         crate::store::bucket::settle_usage(db, bucket, -object.size).await?;
@@ -1433,38 +1469,24 @@ async fn run_publication_with_retries_and_hot_receipt(
     decision: Option<DecidedSnapshot>,
     primary_pin_mode: PrimaryPinMode,
 ) -> AppResult<PublicationResult> {
-    let result = async {
-        for retry in 0..=MAX_TRANSACTION_RETRIES {
-            match publication_attempt(
-                db,
-                request.clone(),
-                entries.clone(),
-                batch.clone(),
-                upload_target.clone(),
-                standard_guard.clone(),
-                import_guard.clone(),
-                result_rows.clone(),
-                import_now,
-                hot_receipt.clone(),
-                limits.clone(),
-                decision.clone(),
-                None,
-                primary_pin_mode,
-            )
-            .await
-            {
-                Ok(result) => return Ok(result),
-                Err(TransactionError::Transaction(error))
-                    if is_retryable_transaction_conflict(&error)
-                        && retry < MAX_TRANSACTION_RETRIES =>
-                {
-                    publication_retry_delay(retry).await;
-                }
-                Err(error) => return Err(transaction_error_into_app(error)),
-            }
-        }
-        unreachable!("publication retry loop exhausted without returning")
-    }
+    let result = retry_publication(|| {
+        publication_attempt(
+            db,
+            request.clone(),
+            entries.clone(),
+            batch.clone(),
+            upload_target.clone(),
+            standard_guard.clone(),
+            import_guard.clone(),
+            result_rows.clone(),
+            import_now,
+            hot_receipt.clone(),
+            limits.clone(),
+            decision.clone(),
+            None,
+            primary_pin_mode,
+        )
+    })
     .await;
     release_failed_mutation(db, standard_guard.as_ref(), result.is_err()).await;
     result
@@ -1689,50 +1711,15 @@ async fn publish_in_transaction_with_batch(
     }
     let versioning_state =
         crate::store::bucket::lock_versioning_state(db, &request.object.bucket).await?;
-    let object_id = request.object.id.clone();
-
-    crate::store::object_version::lock_current_row(db, &request.object.bucket, &request.object.key)
-        .await?;
-    crate::store::residency::prepare_hot_publication_frontier(db, vec![request.object.cid.clone()])
-        .await?;
-    if let Some(receipt) = hot_receipt {
-        crate::store::residency::apply_hot_publication_verification(
-            db,
-            &request.object.cid,
-            receipt.verification(),
-        )
-        .await?;
-    }
-    let publication_time = crate::store::database_clock::database_now(db).await?;
-
-    let (publication_result, delta) = write_object_version_and_update_lifecycle(
+    let (publication_result, publication_time) = publish_locked_object(
         db,
-        &request.object,
+        &request,
         versioning_state,
-        publication_time,
+        hot_receipt,
+        decided.map_or(limits, |snapshot| &snapshot.limits),
+        decided.map(|snapshot| &snapshot.decision),
     )
     .await?;
-    crate::store::bucket::settle_usage(db, &request.object.bucket, delta).await?;
-    tags::replace_object_tags(db, &object_id, &request.tags).await?;
-
-    if let Some(decision) = decided.map(|snapshot| &snapshot.decision) {
-        super::decision::write_for_object_in_transaction(db, &object_id, decision).await?;
-    }
-
-    let limits = decided.map_or(limits, |snapshot| &snapshot.limits);
-    for intent in &request.policy.leases {
-        if intent.content_mode == ContentMode::Object {
-            resources::attach(
-                db,
-                &object_id,
-                &request.object_target,
-                intent,
-                limits,
-                publication_time,
-            )
-            .await?;
-        }
-    }
     if let Some(upload_target) = upload_target {
         match crate::store::multipart::abort_exact_incomplete_upload_in_transaction(
             db,
@@ -1771,20 +1758,42 @@ async fn publish_in_transaction_with_batch(
     Ok(publication_result)
 }
 
-async fn lock_current_object_projection<C: ConnectionTrait>(
-    db: &C,
-    bucket_name: &str,
-    key: &str,
-) -> AppResult<Option<object::Model>> {
-    let query = object::Entity::find()
-        .filter(object::Column::Bucket.eq(bucket_name))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true));
-    Ok(if db.get_database_backend() == DatabaseBackend::Postgres {
-        query.lock_exclusive().one(db).await?
-    } else {
-        query.one(db).await?
-    })
+async fn publish_locked_object(
+    db: &DatabaseTransaction,
+    request: &PublicationRequest,
+    versioning_state: BucketVersioningState,
+    hot_receipt: Option<&HotPublicationReceipt>,
+    limits: &ProviderLimitMap,
+    decision: Option<&ExtensionDecision>,
+) -> AppResult<(PublicationResult, DateTime<Utc>)> {
+    let object = &request.object;
+    let current =
+        crate::store::object_version::lock_current_row(db, &object.bucket, &object.key).await?;
+    if let Some(receipt) = hot_receipt {
+        crate::store::residency::apply_hot_publication_verification(
+            db,
+            &object.cid,
+            receipt.verification(),
+        )
+        .await?;
+    }
+    let now = crate::store::database_clock::database_now(db).await?;
+    let (result, delta) =
+        write_object_version_and_update_lifecycle(db, object, versioning_state, now, current)
+            .await?;
+    crate::store::bucket::settle_usage(db, &object.bucket, delta).await?;
+    if !request.tags.is_empty() {
+        tags::replace_object_tags(db, &object.id, &request.tags).await?;
+    }
+    if let Some(decision) = decision {
+        super::decision::write_for_object_in_transaction(db, &object.id, decision).await?;
+    }
+    for intent in &request.policy.leases {
+        if intent.content_mode == ContentMode::Object {
+            resources::attach(db, &object.id, &request.object_target, intent, limits, now).await?;
+        }
+    }
+    Ok((result, now))
 }
 
 async fn lock_null_object_id<C: ConnectionTrait>(
@@ -1845,6 +1854,7 @@ async fn write_object_version_and_update_lifecycle(
     object: &PublicationObject,
     state: BucketVersioningState,
     now: DateTime<Utc>,
+    current: Option<object_version::Model>,
 ) -> AppResult<(PublicationResult, i64)> {
     if object.logical_size < 0 {
         return Err(invalid_publication(
@@ -1852,12 +1862,13 @@ async fn write_object_version_and_update_lifecycle(
         ));
     }
 
+    let legacy_id = if current.is_none() {
+        crate::store::object::retire_legacy_current(db, &object.bucket, &object.key).await?
+    } else {
+        None
+    };
     let displaced_object_id = match state {
-        BucketVersioningState::Unversioned => {
-            lock_current_object_projection(db, &object.bucket, &object.key)
-                .await?
-                .map(|object| object.id)
-        }
+        BucketVersioningState::Unversioned => current.and_then(|row| row.object_id).or(legacy_id),
         BucketVersioningState::Enabled => None,
         BucketVersioningState::Suspended => {
             lock_null_object_id(db, &object.bucket, &object.key).await?
@@ -1922,6 +1933,24 @@ fn is_retryable_transaction_conflict(error: &AppError) -> bool {
         || sqlite_write_conflict
         || unique_conflict
         || postgres_transaction_conflict
+}
+
+async fn retry_publication<F>(mut attempt: impl FnMut() -> F) -> AppResult<PublicationResult>
+where
+    F: Future<Output = Result<PublicationResult, TransactionError<AppError>>>,
+{
+    for retry in 0..=MAX_TRANSACTION_RETRIES {
+        match attempt().await {
+            Ok(result) => return Ok(result),
+            Err(TransactionError::Transaction(error))
+                if is_retryable_transaction_conflict(&error) && retry < MAX_TRANSACTION_RETRIES =>
+            {
+                publication_retry_delay(retry).await;
+            }
+            Err(error) => return Err(transaction_error_into_app(error)),
+        }
+    }
+    unreachable!("publication retry loop exhausted without returning")
 }
 
 async fn publication_retry_delay(retry: usize) {

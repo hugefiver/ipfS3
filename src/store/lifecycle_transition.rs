@@ -11,9 +11,13 @@ pub use crate::kubo::LocalResidencyVerificationReceipt as TierCopyReceipt;
 
 use crate::{
     error::{AppError, AppResult},
-    lifecycle::model::{ClaimedLifecycleAction, VersionLifecycleCandidate},
+    lifecycle::{
+        model::{ClaimedLifecycleAction, VersionLifecycleCandidate},
+        revalidation::revalidate_transition,
+    },
     residency::{
-        KuboTier, ReferenceReason, ResidencyLocation, StorageClass, VersionResidencyIdentity,
+        KuboTier, PhysicalVerification, ReferenceReason, ResidencyLocation,
+        ResolvedVersionResidency, StorageClass, VerificationState, VersionResidencyIdentity,
     },
     store::{
         database_clock::database_now,
@@ -28,11 +32,12 @@ use crate::{
         },
         lifecycle_action::{
             FAILURE_CANCELLED_STALE, FAILURE_INTERNAL_DEPENDENCY, lock_claim_for_execution,
-            mark_cancelled, mark_succeeded, retry_at, schedule_retry,
+            locked_claim_is_live, mark_cancelled, mark_succeeded, retry_at, schedule_retry,
         },
         residency::{
-            attach_transition_hold_in_transaction, lock_residency_frontier,
-            release_transition_hold_in_transaction,
+            attach_hot_in_transaction, attach_transition_hold_in_transaction,
+            lock_residency_frontier, release_transition_hold_in_transaction,
+            resolve_version_residency,
         },
     },
 };
@@ -96,7 +101,7 @@ pub struct TransitionPublicationReceipt {
 }
 
 /// Revalidates and prepares a transition while preserving the global lock order:
-/// lifecycle claim first, bucket ownership second, then version/residency rows.
+/// bucket ownership, lifecycle claim, saga, then version/residency rows.
 ///
 /// `DependencyWaiting` is intentionally distinct from `Stale`: a still-winning
 /// STANDARD target whose hot residency awaits verification must be retried without
@@ -125,13 +130,12 @@ pub async fn prepare(
     }
     validate_guard_binding(claim, guard)?;
 
-    lock_bucket_for_ownership(txn, &action.bucket).await?;
-    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(TransitionPrepareResult::Stale);
-    };
+    }
     verify_standard_mutation_guard(txn, guard, &action.bucket, &action.object_key, &[]).await?;
 
-    let Some(candidate) = shared_revalidate_transition(txn, claim).await? else {
+    let Some(candidate) = revalidate_transition(txn, claim, &action).await? else {
         return Ok(TransitionPrepareResult::Stale);
     };
     validate_candidate_snapshot(&action, &candidate)?;
@@ -149,18 +153,19 @@ pub async fn prepare(
         false,
     )
     .await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(TransitionPrepareResult::Stale);
     }
 
-    let source = load_verified_source(txn, &candidate, source_node_identity).await?;
+    let source =
+        load_verified_source(txn, &candidate.target.version_row_id, source_node_identity).await?;
     let prepared = PreparedLifecycleTransition {
         source_residency_revision: source.revision,
         expected_source_node_identity: source_node_identity.to_owned(),
         expected_destination_node_identity: destination_node_identity.to_owned(),
         ownership_generation: guard.expected_generation,
     };
-    let saga = insert_prepared_after_claim(txn, action, claim, prepared).await?;
+    let saga = insert_prepared_after_claim(txn, action, claim, prepared, source).await?;
     attach_transition_hold_in_transaction(
         txn,
         &saga.id,
@@ -186,7 +191,6 @@ pub async fn insert_prepared_in_transaction(
     };
     validate_transition_action(&action)?;
     let existing = lock_optional_saga_for_action(txn, claim).await?;
-    lock_bucket_for_ownership(txn, &action.bucket).await?;
     lock_transition_frontier(
         txn,
         &action.bucket,
@@ -197,11 +201,16 @@ pub async fn insert_prepared_in_transaction(
         false,
     )
     .await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(None);
     }
-    validate_prepared_source(txn, &action, &prepared).await?;
-    insert_prepared_after_claim(txn, action, claim, prepared)
+    let source = load_verified_source(
+        txn,
+        action.target_version_row_id.as_deref().unwrap_or_default(),
+        &prepared.expected_source_node_identity,
+    )
+    .await?;
+    insert_prepared_after_claim(txn, action, claim, prepared, source)
         .await
         .map(Some)
 }
@@ -213,9 +222,9 @@ pub async fn record_copy(
     claim: &ClaimedLifecycleAction,
     saga: &lifecycle_transition::Model,
 ) -> AppResult<Option<lifecycle_transition::Model>> {
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
         return Ok(None);
-    }
+    };
     let stored = lock_saga(txn, claim, saga).await?;
     if !matches!(stored.checkpoint.as_str(), "prepare" | "copy" | "verify")
         || stored.settlement_kind.is_some()
@@ -230,7 +239,7 @@ pub async fn record_copy(
         return Ok(None);
     }
     lock_transition_frontier_for_saga(txn, &stored, false).await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(None);
     }
     if matches!(stored.checkpoint.as_str(), "copy" | "verify") {
@@ -260,9 +269,9 @@ pub async fn record_verified(
     saga: &lifecycle_transition::Model,
     receipt: &TierCopyReceipt,
 ) -> AppResult<Option<lifecycle_transition::Model>> {
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
         return Ok(None);
-    }
+    };
     let stored = lock_saga(txn, claim, saga).await?;
     if !matches!(stored.checkpoint.as_str(), "copy" | "verify") || stored.settlement_kind.is_some()
     {
@@ -276,7 +285,7 @@ pub async fn record_verified(
         return Ok(None);
     }
     lock_transition_frontier_for_saga(txn, &stored, false).await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(None);
     }
     validate_tier_receipt(&stored, receipt)?;
@@ -309,8 +318,8 @@ pub async fn record_verified(
     Ok(Some(reload_saga(txn, &stored.id).await?))
 }
 
-/// Performs the final E2 publication fence. The claim is locked before the
-/// bucket, shared lifecycle eligibility is rerun, the current ownership guard
+/// Performs the final E2 publication fence. With the bucket and claim locked,
+/// shared lifecycle eligibility is rerun, the current ownership guard
 /// is checked, and cold primary/class/reference plus publication receipt are
 /// committed atomically.
 pub async fn publish(
@@ -334,12 +343,11 @@ pub async fn publish(
         return Err(invalid_state("publish checkpoint"));
     }
 
-    lock_bucket_for_ownership(txn, &action.bucket).await?;
-    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(TransitionPublishResult::Stale);
-    };
+    }
     verify_standard_mutation_guard(txn, guard, &action.bucket, &action.object_key, &[]).await?;
-    let Some(candidate) = shared_revalidate_transition(txn, claim).await? else {
+    let Some(candidate) = revalidate_transition(txn, claim, &action).await? else {
         return Ok(TransitionPublishResult::Stale);
     };
     validate_candidate_snapshot(&action, &candidate)?;
@@ -347,7 +355,7 @@ pub async fn publish(
         return Ok(TransitionPublishResult::DependencyWaiting);
     }
     lock_transition_frontier_for_saga(txn, &saga, false).await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(TransitionPublishResult::Stale);
     }
     validate_source_snapshot(txn, &saga, &candidate).await?;
@@ -365,9 +373,9 @@ pub async fn cleanup(
     guard: &StandardMutationGuard,
     saga: &lifecycle_transition::Model,
 ) -> AppResult<bool> {
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    let Some(action) = lock_claim_for_execution(txn, claim).await? else {
         return Ok(false);
-    }
+    };
     validate_guard_target(claim, guard)?;
     let stored = lock_saga(txn, claim, saga).await?;
     if stored.checkpoint == "cleanup"
@@ -382,7 +390,7 @@ pub async fn cleanup(
 
     lock_bucket_for_ownership(txn, &stored.bucket).await?;
     lock_transition_frontier_for_saga(txn, &stored, true).await?;
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(false);
     }
     release_all_transition_holds(txn, &stored).await?;
@@ -466,7 +474,6 @@ async fn settle_unpublished(
         Some(saga) => Some(lock_saga(txn, claim, saga).await?),
         None => lock_optional_saga_for_action(txn, claim).await?,
     };
-    lock_bucket_for_ownership(txn, &action.bucket).await?;
     if let Some(stored) = stored.as_ref() {
         lock_transition_frontier_for_saga(txn, stored, true).await?;
     } else {
@@ -481,7 +488,7 @@ async fn settle_unpublished(
         )
         .await?;
     }
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(false);
     }
     if let Some(stored) = stored.as_ref() {
@@ -551,7 +558,6 @@ pub async fn settle_retry(
     };
     validate_guard_target(claim, guard)?;
     let saga = lock_optional_saga_for_action(txn, claim).await?;
-    lock_bucket_for_ownership(txn, &action.bucket).await?;
     if let Some(saga) = saga.as_ref() {
         lock_transition_frontier_for_saga(txn, saga, true).await?;
     } else {
@@ -566,7 +572,7 @@ pub async fn settle_retry(
         )
         .await?;
     }
-    if lock_claim_for_execution(txn, claim).await?.is_none() {
+    if !locked_claim_is_live(txn, &action).await? {
         return Ok(false);
     }
     let now = database_now(txn).await?;
@@ -659,6 +665,7 @@ async fn insert_prepared_after_claim(
     action: lifecycle_action::Model,
     claim: &ClaimedLifecycleAction,
     prepared: PreparedLifecycleTransition,
+    source: ResolvedVersionResidency,
 ) -> AppResult<lifecycle_transition::Model> {
     validate_prepared(&prepared)?;
     let target_version_row_id = required(action.target_version_row_id.clone(), "target version")?;
@@ -668,16 +675,17 @@ async fn insert_prepared_after_claim(
     let target_sequence = action.target_sequence.ok_or_else(|| {
         AppError::InvalidArgument("transition action has no target sequence".to_owned())
     })?;
-    let residency = version_residency::Entity::find_by_id(&target_version_row_id)
-        .one(txn)
-        .await?
-        .ok_or_else(|| invalid_state("transition source residency missing"))?;
-    if residency.object_id != target_object_id
-        || residency.primary_tier != "hot"
-        || residency.storage_class != "STANDARD"
-        || residency.revision != prepared.source_residency_revision
+    if source.identity.object_id != target_object_id
+        || source.revision != prepared.source_residency_revision
     {
         return Err(invalid_state("transition source residency snapshot"));
+    }
+    if version_residency::Entity::find_by_id(&target_version_row_id)
+        .one(txn)
+        .await?
+        .is_none()
+    {
+        attach_hot_in_transaction(txn, &source.identity, &PhysicalVerification::Pending).await?;
     }
     let now = database_now(txn).await?;
     lifecycle_transition::Entity::insert(lifecycle_transition::ActiveModel {
@@ -694,8 +702,8 @@ async fn insert_prepared_after_claim(
         target_sequence: Set(target_sequence),
         source_tier: Set("hot".to_owned()),
         destination_tier: Set("cold".to_owned()),
-        source_cid: Set(residency.cid.clone()),
-        destination_cid: Set(residency.cid),
+        source_cid: Set(source.identity.cid.clone()),
+        destination_cid: Set(source.identity.cid),
         source_residency_revision: Set(prepared.source_residency_revision),
         expected_source_node_identity: Set(prepared.expected_source_node_identity.clone()),
         expected_destination_node_identity: Set(prepared
@@ -719,6 +727,7 @@ async fn insert_prepared_after_claim(
     .await?;
     let stored = lock_saga_for_action(txn, claim).await?;
     validate_replayed_snapshot(&stored, &prepared)?;
+    super::hot_unpin::reacquire(txn, &[&stored.source_cid]).await?;
     Ok(stored)
 }
 
@@ -832,6 +841,17 @@ async fn publish_residency(
             "version residency publication compare-and-set",
         ));
     }
+    let version = object_version::Entity::update_many()
+        .col_expr(object_version::Column::StorageTier, Expr::value("cold"))
+        .filter(object_version::Column::Id.eq(&identity.version_row_id))
+        .filter(object_version::Column::ObjectId.eq(&identity.object_id))
+        .filter(object_version::Column::Sequence.eq(saga.target_sequence))
+        .filter(object_version::Column::StorageTier.eq("hot"))
+        .exec(txn)
+        .await?;
+    if version.rows_affected != 1 {
+        return Err(invalid_state("version tier publication compare-and-set"));
+    }
     let released_hot = release_transition_hold_in_transaction(
         txn,
         &saga.id,
@@ -887,72 +907,17 @@ async fn publish_residency(
 
 async fn load_verified_source(
     txn: &DatabaseTransaction,
-    candidate: &VersionLifecycleCandidate,
+    version_row_id: &str,
     expected_node: &str,
-) -> AppResult<version_residency::Model> {
-    let residency = version_residency::Entity::find_by_id(&candidate.target.version_row_id)
-        .one(txn)
-        .await?
-        .ok_or_else(|| invalid_state("transition source residency missing"))?;
-    if residency.object_id != candidate.target.object_id.as_deref().unwrap_or_default()
-        || residency.primary_tier != "hot"
-        || residency.storage_class != "STANDARD"
-        || residency.revision <= 0
-    {
-        return Err(invalid_state("transition source residency is not STANDARD"));
-    }
-    let physical =
-        physical_residency::Entity::find_by_id(("hot".to_owned(), residency.cid.clone()))
-            .one(txn)
-            .await?
-            .ok_or_else(|| invalid_state("transition source physical residency missing"))?;
-    if physical.verification_state != "verified"
-        || physical.node_identity.as_deref() != Some(expected_node)
-        || physical
-            .verification_receipt
-            .as_deref()
-            .is_none_or(str::is_empty)
-        || physical.verified_at.is_none()
+) -> AppResult<ResolvedVersionResidency> {
+    let source = resolve_version_residency(txn, version_row_id).await?;
+    if source.primary.tier != KuboTier::Hot
+        || source.physical.verification_state != VerificationState::Verified
+        || source.physical.node_identity.as_deref() != Some(expected_node)
     {
         return Err(invalid_state("transition source node verification"));
     }
-    Ok(residency)
-}
-
-async fn validate_prepared_source(
-    txn: &DatabaseTransaction,
-    action: &lifecycle_action::Model,
-    prepared: &PreparedLifecycleTransition,
-) -> AppResult<()> {
-    let version_id = required(action.target_version_row_id.clone(), "target version")?;
-    let object_id = required(action.target_object_id.clone(), "target object")?;
-    let source = version_residency::Entity::find_by_id(version_id)
-        .one(txn)
-        .await?
-        .ok_or_else(|| invalid_state("transition source residency missing"))?;
-    if source.object_id != object_id
-        || source.primary_tier != "hot"
-        || source.storage_class != "STANDARD"
-        || source.revision != prepared.source_residency_revision
-    {
-        return Err(invalid_state("transition source residency revision"));
-    }
-    let physical = physical_residency::Entity::find_by_id(("hot".to_owned(), source.cid))
-        .one(txn)
-        .await?
-        .ok_or_else(|| invalid_state("transition source physical residency missing"))?;
-    if physical.verification_state != "verified"
-        || physical.node_identity.as_deref()
-            != Some(prepared.expected_source_node_identity.as_str())
-        || physical
-            .verification_receipt
-            .as_deref()
-            .is_none_or(str::is_empty)
-        || physical.verified_at.is_none()
-    {
-        return Err(invalid_state("transition source node verification"));
-    }
-    Ok(())
+    Ok(source)
 }
 
 async fn validate_source_snapshot(
@@ -960,10 +925,15 @@ async fn validate_source_snapshot(
     saga: &lifecycle_transition::Model,
     candidate: &VersionLifecycleCandidate,
 ) -> AppResult<()> {
-    let source = load_verified_source(txn, candidate, &saga.expected_source_node_identity).await?;
+    let source = load_verified_source(
+        txn,
+        &candidate.target.version_row_id,
+        &saga.expected_source_node_identity,
+    )
+    .await?;
     if source.revision != saga.source_residency_revision
-        || source.cid != saga.source_cid
-        || source.object_id != saga.target_object_id
+        || source.identity.cid != saga.source_cid
+        || source.identity.object_id != saga.target_object_id
     {
         return Err(invalid_state("immutable source residency snapshot"));
     }
@@ -1063,6 +1033,8 @@ async fn release_all_transition_holds(
     txn: &DatabaseTransaction,
     saga: &lifecycle_transition::Model,
 ) -> AppResult<()> {
+    // Settlement ends the saga's own source hold even if no staging row was written.
+    super::hot_unpin::enqueue(txn, &saga.bucket, &saga.source_cid).await?;
     residency_reference::Entity::delete_many()
         .filter(residency_reference::Column::OwnerKind.eq(OWNER_TRANSITION))
         .filter(residency_reference::Column::OwnerId.eq(&saga.id))
@@ -1227,36 +1199,22 @@ async fn lock_transition_frontier(
         return Err(invalid_state("transition frontier target missing"));
     }
 
-    let cid = match expected_cid {
-        Some(cid) if !cid.is_empty() => Some(cid.to_owned()),
-        Some(_) => return Err(invalid_state("transition frontier CID")),
-        None => version_residency::Entity::find_by_id(version_row_id)
-            .one(txn)
-            .await?
-            .map(|residency| residency.cid),
-    };
+    let cid = expected_cid.or_else(|| owner.as_ref().map(|owner| owner.cid.as_str()));
     let locations = cid
-        .as_ref()
         .map(|cid| {
             vec![
-                ResidencyLocation::new(KuboTier::Hot, cid.clone()),
-                ResidencyLocation::new(KuboTier::Cold, cid.clone()),
+                ResidencyLocation::new(KuboTier::Hot, cid),
+                ResidencyLocation::new(KuboTier::Cold, cid),
             ]
         })
         .unwrap_or_default();
     lock_residency_frontier(txn, &[version_row_id.to_owned()], &locations).await?;
-
-    if !allow_deleted_target {
+    if !allow_deleted_target && expected_cid.is_some() {
         let residency = version_residency::Entity::find_by_id(version_row_id)
             .one(txn)
             .await?
             .ok_or_else(|| invalid_state("transition frontier residency missing"))?;
-        if residency.object_id != object_id
-            || cid.as_deref() != Some(residency.cid.as_str())
-            || owner
-                .as_ref()
-                .is_none_or(|owner| owner.cid != residency.cid)
-        {
+        if residency.object_id != object_id || Some(residency.cid.as_str()) != expected_cid {
             return Err(invalid_state("transition frontier residency binding"));
         }
     }
@@ -1577,13 +1535,6 @@ fn required(value: Option<String>, field: &str) -> AppResult<String> {
     value.filter(|value| !value.is_empty()).ok_or_else(|| {
         AppError::InvalidArgument(format!("transition action has no {field} identity"))
     })
-}
-
-async fn shared_revalidate_transition(
-    txn: &DatabaseTransaction,
-    claim: &ClaimedLifecycleAction,
-) -> AppResult<Option<VersionLifecycleCandidate>> {
-    crate::lifecycle::revalidation::revalidate_transition(txn, claim).await
 }
 
 #[cfg(test)]

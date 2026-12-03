@@ -356,19 +356,14 @@ async fn prepare_and_build_root(
 ) -> Result<RootResult, ImportExecutionError> {
     ensure_active(cancellation)?;
     let db = state.store.db();
-    let admitted = crate::store::zip::read(db, &job.id)
-        .await
-        .map_err(|error| map_publication_error(error, cancellation))?
-        .ok_or(ImportExecutionError::Superseded)?;
-    if admitted.state != "open" || !admitted.manifest_prepared {
-        return Err(ImportExecutionError::Superseded);
-    }
-    let items = manifest.manifest_items();
     let snapshot = crate::store::zip::snapshot(db, &job.id)
         .await
         .map_err(|error| map_publication_error(error, cancellation))?
         .ok_or(ImportExecutionError::Superseded)?;
-    if !results::matches_zip_manifest(&snapshot.entries, &items) {
+    if snapshot.batch.state != "open" || !snapshot.batch.manifest_prepared {
+        return Err(ImportExecutionError::Superseded);
+    }
+    if !results::matches_zip_manifest(&snapshot.entries, &manifest.manifest_items()) {
         return Err(terminal_failure(
             ImportFailureCode::PublicationFailed,
             "ZIP import manifest changed on worker recovery",
@@ -389,44 +384,38 @@ async fn prepare_and_build_root(
     // must not rebuild the same root just because the import claim changed.
     // The batch's current, unexpired root epoch remains the durable authority;
     // the final import publication still fences the *new* import claim.
-    if admitted.root_revision > 0 {
-        let snapshot = crate::store::zip::snapshot(db, &job.id)
-            .await
-            .map_err(|error| map_publication_error(error, cancellation))?
-            .ok_or(ImportExecutionError::Superseded)?;
-        if snapshot.batch.state == "open"
-            && let Some(build) = snapshot.builds.iter().find(|build| {
-                build.revision == snapshot.batch.root_revision
-                    && build.epoch == snapshot.batch.root_epoch
-                    && build.status == "verified"
-            })
-            && let Some(reference) = snapshot.references.iter().find(|reference| {
-                reference.revision == build.revision
-                    && reference.epoch == build.epoch
-                    && reference.state == "retained"
-                    && reference.verification_receipt.is_some()
-                    && reference.logical_released_at.is_none()
-            })
-        {
-            let root_claim = crate::store::zip::RootClaim {
-                batch_id: job.id.clone(),
-                revision: build.revision,
-                epoch: build.epoch,
-                worker: build.worker.clone(),
-            };
-            match crate::store::zip::renew_claim(db, &root_claim, 45).await {
-                Ok(()) => {
-                    return Ok(RootResult::Unclaimed(RootOutcome::Verified {
-                        claim: root_claim,
-                        node_identity: reference.node_identity.clone(),
-                        tier: reference.tier.clone(),
-                        cid: reference.cid.clone(),
-                    }));
-                }
-                Err(AppError::Internal(message))
-                    if message == "stale ZIP batch ownership or root claim" => {}
-                Err(error) => return Err(map_publication_error(error, cancellation)),
+    if snapshot.batch.root_revision > 0
+        && let Some(build) = snapshot.builds.iter().find(|build| {
+            build.revision == snapshot.batch.root_revision
+                && build.epoch == snapshot.batch.root_epoch
+                && build.status == "verified"
+        })
+        && let Some(reference) = snapshot.references.iter().find(|reference| {
+            reference.revision == build.revision
+                && reference.epoch == build.epoch
+                && reference.state == "retained"
+                && reference.verification_receipt.is_some()
+                && reference.logical_released_at.is_none()
+        })
+    {
+        let root_claim = crate::store::zip::RootClaim {
+            batch_id: job.id.clone(),
+            revision: build.revision,
+            epoch: build.epoch,
+            worker: build.worker.clone(),
+        };
+        match crate::store::zip::renew_claim(db, &root_claim, 45).await {
+            Ok(()) => {
+                return Ok(RootResult::Unclaimed(RootOutcome::Verified {
+                    claim: root_claim,
+                    node_identity: reference.node_identity.clone(),
+                    tier: reference.tier.clone(),
+                    cid: reference.cid.clone(),
+                }));
             }
+            Err(AppError::Internal(message))
+                if message == "stale ZIP batch ownership or root claim" => {}
+            Err(error) => return Err(map_publication_error(error, cancellation)),
         }
     }
 

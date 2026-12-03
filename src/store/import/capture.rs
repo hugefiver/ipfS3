@@ -6,8 +6,8 @@ use crate::{
     store::entities::import_job::{self, Column},
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, FromQueryResult, QueryFilter, QuerySelect,
-    sea_query::Expr,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QuerySelect, sea_query::Expr,
 };
 
 #[derive(FromQueryResult)]
@@ -40,13 +40,12 @@ impl CapturedImport {
     }
 }
 
-/// The caller owns the transaction and its ownership fence. Locks follow the
-/// claim order: hot state first, frozen inputs second.
+/// The caller owns the transaction and its ownership fence.
 pub(crate) async fn load<C: ConnectionTrait>(
     db: &C,
     id: &str,
 ) -> AppResult<Option<CapturedImport>> {
-    let mut query = import_job::Entity::find_state().select_only();
+    let mut query = import_job::Entity::find().select_only();
     for (column, name) in [(Column::Bucket, "bucket"), (Column::Key, "key")] {
         let bytes = if db.get_database_backend() == DatabaseBackend::Sqlite {
             format!("length(CAST(\"{name}\" AS BLOB))")

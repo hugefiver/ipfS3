@@ -57,7 +57,7 @@ impl Offer {
 pub(super) async fn run(
     store: Store,
     mut lanes: Vec<Lane>,
-    limits: &ProviderLimitMap,
+    limits: Arc<ProviderLimitMap>,
     width: usize,
     idle: Duration,
     mut wake: watch::Receiver<()>,
@@ -142,7 +142,7 @@ pub(super) async fn run(
         } = match resources::claim_batch(
             store.db(),
             &offer.rows,
-            limits,
+            &limits,
             &offer.budgets,
             free,
             now,
@@ -180,6 +180,7 @@ pub(super) async fn run(
                 store.clone(),
                 lane.provider.clone(),
                 claim,
+                limits.clone(),
                 lane.metrics.clone(),
             );
             let writer = writer.clone();

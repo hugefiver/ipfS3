@@ -1,8 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use sea_orm::{ConnectionTrait, DatabaseTransaction, Value};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, Statement, Value};
 
-use super::{AppResult, stmt};
+use super::{
+    AppResult,
+    refs::{HELD_CIDS, reacquire_refs},
+    stmt,
+};
 
 type RefKey<'a> = (&'a str, &'a str, String, &'a str, &'a str, &'a str);
 
@@ -39,14 +43,18 @@ impl RefBatch<'_> {
                 ]
             },
         );
-        // Upsert in key order. An unsent removal is cancelled; an attempted removal finishes first.
-        insert(
+        // A source spelling can change even when the incoming ref does not extend the lease.
+        let mut sources = BTreeSet::new();
+        for statement in inserts(
             tx,
             "pin_resources(provider,cid,source_cid,logical_size,status,action,next_at)",
             resources,
-            ATTACH_RESOURCE,
-        )
-        .await?;
+            &format!("{ATTACH_RESOURCE} RETURNING source_cid"),
+        ) {
+            for row in tx.query_all(statement).await? {
+                sources.insert(row.try_get::<String>("", "source_cid")?);
+            }
+        }
         let refs = std::mem::take(&mut self.refs).into_iter().map(
             |((owner, provider, cid, source, policy, content), (expires, remaining))| {
                 vec![
@@ -61,24 +69,30 @@ impl RefBatch<'_> {
                 ]
             },
         );
-        insert(
+        let mut changed = Vec::new();
+        for statement in inserts(
             tx,
             "pin_refs(owner_object_id,provider,cid,source,policy_id,content_mode,expires_at,remaining_providers)",
             refs,
-            "ON CONFLICT (owner_object_id,provider,cid,source,policy_id,content_mode) DO UPDATE
-             SET expires_at=excluded.expires_at WHERE excluded.expires_at>pin_refs.expires_at",
-        )
-        .await
+            &format!(
+                "ON CONFLICT (owner_object_id,provider,cid,source,policy_id,content_mode) DO UPDATE
+             SET expires_at=excluded.expires_at WHERE excluded.expires_at>pin_refs.expires_at
+             RETURNING {HELD_CIDS}"
+            ),
+        ) {
+            changed.extend(tx.query_all(statement).await?);
+        }
+        reacquire_refs(tx, &changed, sources).await
     }
 }
 
-async fn insert(
-    tx: &DatabaseTransaction,
-    table: &str,
-    mut rows: impl Iterator<Item = Vec<Value>>,
-    on_conflict: &str,
-) -> AppResult<()> {
-    loop {
+fn inserts<'a>(
+    tx: &'a DatabaseTransaction,
+    table: &'a str,
+    mut rows: impl Iterator<Item = Vec<Value>> + 'a,
+    on_conflict: &'a str,
+) -> impl Iterator<Item = Statement> + 'a {
+    std::iter::from_fn(move || {
         let mut values = Vec::new();
         let mut groups = Vec::new();
         // Eight parameters per reference; also fit SQLite builds with a 999-bind limit.
@@ -91,9 +105,9 @@ async fn insert(
             values.extend(row);
         }
         if groups.is_empty() {
-            return Ok(());
+            return None;
         }
-        tx.execute(stmt(
+        Some(stmt(
             tx,
             &format!(
                 "INSERT INTO {table} VALUES {} {on_conflict}",
@@ -101,6 +115,5 @@ async fn insert(
             ),
             values,
         ))
-        .await?;
-    }
+    })
 }

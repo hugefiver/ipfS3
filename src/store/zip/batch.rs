@@ -21,13 +21,9 @@ pub struct BatchAdmission {
     /// direct, mpu or import. MPU upload ID / import job ID / signed direct v2 token.
     pub source: String,
     pub token: String,
-    /// For a v2 mirror use the literal "pending", not a guessed ZIP digest.
-    /// The v2 execution owns the signed request contract and binds the actual
-    /// input SHA-256 only after the reader reaches clean EOF.
     pub fingerprint: String,
     pub bucket: String,
     pub archive_key: String,
-    /// For a v2 mirror use the literal "pending" until v2 binds input bytes.
     pub input_identity: String,
     /// Captured options/policy as an immutable serialized snapshot.
     pub captured_options: String,
@@ -205,6 +201,7 @@ pub async fn capture_prepared_archive(
             return Err(replay_conflict());
         }
     } else {
+        require_live_legacy_mpu_upload(&tx, &batch).await?;
         let changed = tx.execute(statement(&tx,
             "UPDATE zip_mpu_replays SET prepared_archive_cid=? WHERE batch_id=? AND prepared_archive_cid IS NULL AND archive_cid IS NULL",
             "UPDATE zip_mpu_replays SET prepared_archive_cid=$1 WHERE batch_id=$2 AND prepared_archive_cid IS NULL AND archive_cid IS NULL",
@@ -213,8 +210,27 @@ pub async fn capture_prepared_archive(
         if changed.rows_affected() != 1 {
             return Err(super::stale());
         }
+        crate::store::hot_unpin::reacquire(&tx, &[cid]).await?;
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// The caller holds the batch lock, which upload deletion also takes before dropping staging.
+pub(super) async fn require_live_legacy_mpu_upload(
+    tx: &DatabaseTransaction,
+    batch: &zip_batch::Model,
+) -> AppResult<()> {
+    if batch.source == "mpu" && batch.execution_id.is_none() {
+        // A plain read lets the batch lock order staging against deletion without inverting locks.
+        crate::store::multipart::get_upload_for_key(
+            tx,
+            &batch.bucket,
+            &batch.archive_key,
+            &batch.id,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -297,6 +313,7 @@ pub async fn replay_lookup(
         db.begin().await?
     };
     let Some(batch) = zip_batch::Entity::find_by_id(request.upload_id)
+        .filter(zip_batch::Column::RootAttached.eq(true))
         .one(&tx)
         .await?
     else {
@@ -558,7 +575,7 @@ pub async fn admit(
     validate_admission(request)?;
     let tx = db.begin().await?;
     crate::store::import::ownership::lock_bucket_for_ownership(&tx, &request.bucket).await?;
-    let found = insert_or_find(&tx, request, false).await?;
+    let found = insert_or_find(&tx, request).await?;
     tx.commit().await?;
     Ok(found)
 }
@@ -580,22 +597,7 @@ impl BatchAdmission {
         {
             return Err(invalid());
         }
-        insert_or_find(tx, request, false).await
-    }
-
-    /// Caller holds the bucket ownership lock. Never commit on an error: the
-    /// v2 guard admission and both manifests share this transaction. The v2
-    /// execution alone attests the signed contract and clean input SHA-256.
-    pub(crate) async fn admit_in_transaction(
-        tx: &DatabaseTransaction,
-        request: &BatchAdmission,
-    ) -> AppResult<zip_batch::Model> {
-        supported(tx)?;
-        validate_admission(request)?;
-        if request.fingerprint != "pending" || request.input_identity != "pending" {
-            return Err(invalid());
-        }
-        insert_or_find(tx, request, true).await
+        insert_or_find(tx, request).await
     }
 }
 
@@ -624,7 +626,6 @@ fn validate_admission(request: &BatchAdmission) -> AppResult<()> {
 async fn insert_or_find(
     tx: &DatabaseTransaction,
     request: &BatchAdmission,
-    exact_mirror: bool,
 ) -> AppResult<zip_batch::Model> {
     let now = Utc::now();
     zip_batch::Entity::insert(zip_batch::ActiveModel {
@@ -638,6 +639,8 @@ async fn insert_or_find(
         input_identity: Set(request.input_identity.clone()),
         captured_options: Set(request.captured_options.clone()),
         state: Set("open".into()),
+        execution_id: Set(None),
+        root_attached: Set(true),
         manifest_prepared: Set(false),
         source_published: Set(false),
         terminal_result: Set(None),
@@ -649,18 +652,11 @@ async fn insert_or_find(
         created_at: Set(now),
         updated_at: Set(now),
     })
-    .on_conflict(
-        OnConflict::columns([
-            zip_batch::Column::Owner,
-            zip_batch::Column::Source,
-            zip_batch::Column::Token,
-        ])
-        .do_nothing()
-        .to_owned(),
-    )
+    .on_conflict(OnConflict::new().do_nothing().to_owned())
     .exec_without_returning(tx)
     .await?;
     let found = zip_batch::Entity::find()
+        .filter(zip_batch::Column::RootAttached.eq(true))
         .filter(zip_batch::Column::Owner.eq(&request.owner))
         .filter(zip_batch::Column::Source.eq(&request.source))
         .filter(zip_batch::Column::Token.eq(&request.token))
@@ -676,26 +672,14 @@ async fn insert_or_find(
             "ZIP idempotency token conflict".into(),
         ));
     }
-    // Unlike the legacy public replay lookup, a new v2 mirror must never
-    // borrow a terminal/source-published row (nor a root claim in progress).
-    if exact_mirror
-        && (found.id != request.id
-            || found.state != "open"
-            || found.source_published
-            || found.terminal_result.is_some()
-            || found.root_status != "pending"
-            || found.root_revision != 0
-            || found.root_epoch != 0)
-    {
-        return Err(AppError::InvalidZipParameter(
-            "ZIP idempotency token conflict".into(),
-        ));
-    }
     Ok(found)
 }
 
 pub async fn read(db: &DatabaseConnection, id: &str) -> AppResult<Option<zip_batch::Model>> {
-    Ok(zip_batch::Entity::find_by_id(id).one(db).await?)
+    Ok(zip_batch::Entity::find_by_id(id)
+        .filter(zip_batch::Column::RootAttached.eq(true))
+        .one(db)
+        .await?)
 }
 
 /// Read a consistent recovery/outcome snapshot; no current-key lookup is used.
@@ -711,7 +695,11 @@ pub async fn snapshot(db: &DatabaseConnection, id: &str) -> AppResult<Option<Bat
     } else {
         db.begin().await?
     };
-    let Some(batch) = zip_batch::Entity::find_by_id(id).one(&tx).await? else {
+    let Some(batch) = zip_batch::Entity::find_by_id(id)
+        .filter(zip_batch::Column::RootAttached.eq(true))
+        .one(&tx)
+        .await?
+    else {
         tx.commit().await?;
         return Ok(None);
     };

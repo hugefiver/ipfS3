@@ -71,40 +71,25 @@ async fn cold_source_state() -> (Arc<AppState>, MockServer, MockServer) {
 }
 
 async fn bind_existing_hot(state: &Arc<AppState>, node: &str) {
-    use sea_orm::sea_query::Expr;
-
     let now = Utc::now();
     let receipt = serde_json::to_string(&crate::kubo::LocalResidencyVerificationReceipt {
         node_identity: node.to_owned(),
         cid: CID.to_owned(),
     })
     .unwrap();
-    crate::store::entities::physical_residency::Entity::update_many()
-        .col_expr(
-            crate::store::entities::physical_residency::Column::VerificationState,
-            Expr::value("verified"),
-        )
-        .col_expr(
-            crate::store::entities::physical_residency::Column::NodeIdentity,
-            Expr::value(Some(node.to_owned())),
-        )
-        .col_expr(
-            crate::store::entities::physical_residency::Column::VerificationReceipt,
-            Expr::value(Some(receipt)),
-        )
-        .col_expr(
-            crate::store::entities::physical_residency::Column::VerifiedAt,
-            Expr::value(Some(now)),
-        )
-        .col_expr(
-            crate::store::entities::physical_residency::Column::UpdatedAt,
-            Expr::value(now),
-        )
-        .filter(crate::store::entities::physical_residency::Column::Tier.eq("hot"))
-        .filter(crate::store::entities::physical_residency::Column::Cid.eq(CID))
-        .exec(state.store.db())
-        .await
-        .unwrap();
+    physical_residency::Entity::insert(physical_residency::ActiveModel {
+        tier: Set("hot".into()),
+        cid: Set(CID.into()),
+        verification_state: Set("verified".into()),
+        node_identity: Set(Some(node.into())),
+        verification_receipt: Set(Some(receipt)),
+        verified_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    })
+    .exec(state.store.db())
+    .await
+    .unwrap();
 }
 
 async fn publication_counts(state: &Arc<AppState>) -> (u64, u64, u64, u64) {

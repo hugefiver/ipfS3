@@ -120,6 +120,7 @@ async fn provider_ack_is_observed_even_if_database_settlement_fails() {
         store,
         coordinator.provider("noop").unwrap(),
         claim,
+        Arc::new(coordinator.provider_limits().clone()),
         Some(metrics.pin_for("noop")),
     )
     .await;
@@ -306,7 +307,7 @@ async fn canonical_resource_uploads_with_original_cidv0_unixfs_profile() {
                 Duration::ZERO,
                 None,
             )],
-            &BTreeMap::from([("rpc".to_owned(), limits)]),
+            Arc::new(BTreeMap::from([("rpc".to_owned(), limits)])),
             1,
             Duration::from_secs(60),
             receiver,

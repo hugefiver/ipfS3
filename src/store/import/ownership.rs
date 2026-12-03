@@ -1205,8 +1205,7 @@ pub async fn renew_zip_v2_source_in_transaction<C: ConnectionTrait>(
     renew_standard_mutation_in_transaction(txn, guard).await
 }
 
-/// Durable exact source guard, written only after the v2 execution and legacy
-/// manifest mirror have been admitted in the caller's one short transaction.
+/// Bind the exact source generation in the output admission transaction.
 pub async fn capture_zip_v2_source_guard_in_transaction<C: ConnectionTrait>(
     txn: &C,
     claim: &crate::store::zip::execution::Claim,
@@ -1226,10 +1225,7 @@ pub async fn capture_zip_v2_source_guard_in_transaction<C: ConnectionTrait>(
         return Err(AppError::StaleContentMutation);
     }
     verify_standard_mutation_guard(txn, guard, &guard.bucket, &guard.key, &[]).await?;
-    // Open batches require terminal_result IS NULL; the mirror's immutable
-    // input_identity is otherwise only `pending` for v2 direct, so reserve a
-    // non-pending marker carrying the exact generation. The token is derived
-    // from the immutable execution ID, never supplied by the HTTP request.
+    // Recovery derives the token from the execution ID and uses the originally admitted generation.
     let updated = zip_batch::Entity::update_many()
         .col_expr(
             zip_batch::Column::InputIdentity,
@@ -1400,13 +1396,9 @@ pub async fn renew_zip_v2_direct_group(
         }
         renew_zip_output_guards_in_transaction(&txn, &row.bucket, &row.source_key, &keys, &guards).await?;
         let backend = txn.get_database_backend();
-        let (sql, values) = if backend == DatabaseBackend::Postgres {
-            ("UPDATE zip_v2_executions SET lease_until=$1,updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND state='admitted' AND lease_until>clock_timestamp()",
-            vec![(now + chrono::Duration::seconds(seconds)).into(), now.into(), claim.batch_id.clone().into(), claim.epoch.into(), claim.worker.clone().into()])
-        } else {
-            ("UPDATE zip_v2_executions SET lease_until=?,updated_at=? WHERE id=? AND epoch=? AND worker=? AND state='admitted' AND julianday(lease_until)>julianday('now')",
-            vec![(now + chrono::Duration::seconds(seconds)).into(), now.into(), claim.batch_id.clone().into(), claim.epoch.into(), claim.worker.clone().into()])
-        };
+        let live = if backend == DatabaseBackend::Postgres { "lease_until>clock_timestamp()" } else { "julianday(lease_until)>julianday('now')" };
+        let sql = format!("UPDATE zip_batches SET lease_until=$1,v2_updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND v2_state='admitted' AND {live}");
+        let values = [(now + chrono::Duration::seconds(seconds)).into(), now.into(), claim.batch_id.clone().into(), claim.epoch.into(), claim.worker.clone().into()];
         if txn.execute(Statement::from_sql_and_values(backend, sql, values)).await?.rows_affected() != 1 {
             return Err(AppError::StaleContentMutation);
         }
@@ -1953,10 +1945,16 @@ async fn clear_standard_mutation_in_transaction<C: ConnectionTrait>(
     if require_active && cleared.rows_affected == 0 {
         return Ok(false);
     }
-    standard_mutation_lease::Entity::delete_many()
+    let deleted = standard_mutation_lease::Entity::delete_many()
         .filter(mutation_lease_identity(guard))
         .exec(txn)
         .await?;
+    if deleted.rows_affected == 1 {
+        crate::store::hot_unpin::release_from(txn,
+            "SELECT b.bucket,m.cid FROM zip_batches b JOIN zip_manifest_entries m ON m.batch_id=b.id
+             WHERE b.id=$1 AND b.bucket=$2 AND b.archive_key=$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+            vec![guard.mutation_id.as_str().into(),guard.bucket.as_str().into(),guard.key.as_str().into()]).await?;
+    }
     Ok(cleared.rows_affected == 1)
 }
 
@@ -2023,6 +2021,7 @@ async fn release_job_ownership_with_invalidation<C: ConnectionTrait>(
     invalidation_prefix: Option<(&str, &str)>,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
+    crate::store::hot_unpin::release_import(txn, job_id).await?;
     let mut after_destination: Option<(String, String)> = None;
     loop {
         let mut query = import_destination::Entity::find()
@@ -2240,6 +2239,12 @@ async fn upsert_standard_mutation<C: ConnectionTrait>(
 ) -> AppResult<StandardMutationGuard> {
     let generation = match existing {
         Some(destination) => {
+            crate::store::hot_unpin::release_from(txn,
+                "SELECT b.bucket,m.cid FROM standard_mutation_leases l JOIN zip_batches b
+                 ON b.id=l.mutation_id AND b.bucket=l.bucket AND b.archive_key=l.key
+                 JOIN zip_manifest_entries m ON m.batch_id=b.id
+                 WHERE l.bucket=$1 AND l.key=$2 AND l.mutation_id<>$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+                vec![bucket_name.into(),key.into(),mutation_id.into()]).await?;
             let next = destination.generation.checked_add(1).ok_or_else(|| {
                 AppError::Internal("import destination generation exhausted".to_owned())
             })?;
@@ -2853,9 +2858,7 @@ mod tests {
         pinning::tags::ObjectTag,
         store::{
             self,
-            entities::{
-                import_destination, import_job, import_job_target, import_prefix_claim,
-            },
+            entities::{import_destination, import_job, import_job_target, import_prefix_claim},
             import::jobs::{NewImportJob, SubmitImportOutcome, claim_due},
         },
     };
@@ -2941,7 +2944,7 @@ mod tests {
         .unwrap();
         let claim = claim_one(&db, "worker", time(1)).await;
         let generation = destination(&db, "archive").await.generation;
-        db.execute_unprepared("UPDATE import_job_requests SET source_value=X'FF',metadata_json=X'FF',tags_json=X'FF',pin_decision_json=X'FF',zip_intent_json=X'FF',root_capture_json=X'FF' WHERE job_id='hot-fence'").await.unwrap();
+        db.execute_unprepared("UPDATE import_jobs SET source_value=X'FF',metadata_json=X'FF',tags_json=X'FF',pin_decision_json=X'FF',zip_intent_json=X'FF',root_capture_json=X'FF' WHERE id='hot-fence'").await.unwrap();
         let tx = db.begin().await.unwrap();
         lock_bucket_for_ownership(&tx, "bucket").await.unwrap();
         verify_active_claim(&tx, &claim, "bucket").await.unwrap();
@@ -3395,6 +3398,11 @@ mod tests {
     #[tokio::test]
     async fn extracted_claim_and_terminal_failure_are_epoch_fenced_and_release_claims() {
         let db = setup().await;
+        db.execute_unprepared("INSERT INTO hot_unpin_buckets VALUES ('bucket');
+            INSERT INTO zip_batches(id,owner,source,token,fingerprint,bucket,archive_key,input_identity,captured_options,created_at,updated_at)
+            VALUES ('job','owner','import','job','fp','bucket','archive.zip','job','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+            INSERT INTO zip_manifest_entries(batch_id,path,object_key,cid,size,created_at)
+            VALUES ('job','out','out/file.txt','staged',1,CURRENT_TIMESTAMP)").await.unwrap();
         submit(
             &db,
             request("job", "archive.zip", None, Some("out/")),
@@ -3426,6 +3434,7 @@ mod tests {
             assert!(matches!(stale, Err(AppError::StaleImportOwnership)));
         }
 
+        assert!(!crate::store::hot_unpin::has_due(&db).await.unwrap());
         let generation = claim_extracted_target(&db, &second, "bucket", "out/file.txt", time(31))
             .await
             .unwrap();
@@ -3444,6 +3453,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(job(&db, "job").await.state, STATE_FAILED);
+        assert!(crate::store::hot_unpin::has_due(&db).await.unwrap());
         let released = destination(&db, "out/file.txt").await;
         assert_eq!((released.generation, released.owner_job_id), (1, None));
         assert!(

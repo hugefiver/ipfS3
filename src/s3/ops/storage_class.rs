@@ -199,13 +199,15 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
             continue;
         };
         let Some(residency) = residencies_by_object.get(&object_id) else {
-            // Indexed legacy live versions are the lifecycle scanner's explicit
-            // no-residency branch and remain STANDARD until backfilled.
+            if version.storage_tier != "hot" {
+                return Err(corrupt("cold version has no published residency"));
+            }
             classes.insert(object_id, ResidencyStorageClass::Standard);
             continue;
         };
         let object = selected[&object_id];
-        if residency.version_row_id != version.id
+        if residency.primary_tier != version.storage_tier
+            || residency.version_row_id != version.id
             || residency.object_id != object.id
             || version.object_id.as_deref() != Some(object.id)
             || residency.cid != object.cid
@@ -360,6 +362,11 @@ mod tests {
             node_identity: "node".to_owned(),
         })
         .unwrap();
+        db.execute_unprepared(&format!(
+            "UPDATE object_versions SET storage_tier='{tier}' WHERE id='version-{object_id}'"
+        ))
+        .await
+        .unwrap();
         let encoded_receipt = format!("'{receipt_json}'");
         let (node_identity, receipt, verified_at) = if verification_state == "verified" {
             ("'node'", encoded_receipt.as_str(), "CURRENT_TIMESTAMP")
@@ -438,6 +445,11 @@ mod tests {
         .await
         .unwrap();
 
+        db.execute_unprepared(
+            "UPDATE object_versions SET storage_tier='cold' WHERE id='version-cold-shared'",
+        )
+        .await
+        .unwrap();
         let classes = classes_for_objects(&db, &[&hot, &cold, &shared])
             .await
             .unwrap();

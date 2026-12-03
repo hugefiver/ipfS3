@@ -15,8 +15,13 @@ fn wide(bytes: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
 }
 
-pub(super) fn extra_fields(mut fields: &[u8]) -> S3Result<(Option<&[u8]>, Option<&[u8]>)> {
-    let (mut zip64, mut unicode) = (None, None);
+pub(super) struct ExtraFields<'a> {
+    zip64: Option<&'a [u8]>,
+    pub(super) unicode_path: Option<&'a [u8]>,
+}
+
+pub(super) fn extra_fields(mut fields: &[u8]) -> S3Result<ExtraFields<'_>> {
+    let (mut zip64, mut unicode_path) = (None, None);
     while !fields.is_empty() {
         if fields.len() < 4 {
             return Err(invalid());
@@ -25,12 +30,15 @@ pub(super) fn extra_fields(mut fields: &[u8]) -> S3Result<(Option<&[u8]>, Option
         let data = fields.get(4..4 + len).ok_or_else(invalid)?;
         match short(fields, 0) {
             1 if zip64.replace(data).is_some() => return Err(invalid()),
-            0x7075 if unicode.replace(data).is_some() => return Err(invalid()),
+            0x7075 if unicode_path.replace(data).is_some() => return Err(invalid()),
             _ => (),
         }
         fields = &fields[4 + len..];
     }
-    Ok((zip64, unicode))
+    Ok(ExtraFields {
+        zip64,
+        unicode_path,
+    })
 }
 
 pub(super) async fn check<R: AsyncRead + Unpin>(
@@ -53,8 +61,8 @@ pub(super) async fn check<R: AsyncRead + Unpin>(
         }
         variable.resize(name_len + extra_len + comment_len, 0);
         r.read_exact(&mut variable).await.map_err(|_| invalid())?;
-        let (zip64, unicode) = extra_fields(&variable[name_len..name_len + extra_len])?;
-        let mut zip64 = zip64.unwrap_or_default();
+        let extra = extra_fields(&variable[name_len..name_len + extra_len])?;
+        let mut zip64 = extra.zip64.unwrap_or_default();
         let mut expand = |value: u32| -> S3Result<u64> {
             if value != u32::MAX {
                 return Ok(value.into());
@@ -70,7 +78,7 @@ pub(super) async fn check<R: AsyncRead + Unpin>(
         let compressed = expand(long(&h, 16))?;
         let offset = expand(long(&h, 38))?;
         let local = files.remove(&offset).ok_or_else(invalid)?;
-        let names_match = match (&local.alias, unicode) {
+        let names_match = match (&local.alias, extra.unicode_path) {
             (Some((legacy, crc)), Some(field)) => {
                 legacy == &variable[..name_len]
                     && field.first() == Some(&1)

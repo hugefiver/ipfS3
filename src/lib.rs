@@ -5,6 +5,10 @@
 #[cfg(test)]
 extern crate self as ipfs_s3_gateway;
 
+#[cfg(test)]
+#[path = "../tests/support/baseline_postgres.rs"]
+mod baseline_postgres;
+
 pub mod access;
 pub mod auth;
 pub mod config;

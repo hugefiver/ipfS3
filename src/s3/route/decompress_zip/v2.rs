@@ -241,8 +241,6 @@ async fn admitted_manifest(
     crate::zip::batch::FinalZipManifest,
     Option<crate::store::import::ownership::StandardMutationGuard>,
 )> {
-    use crate::zip::batch::{FinalZipManifest, ManifestFailure, ManifestFile};
-
     let stored = zip::snapshot(state.store.db(), &snapshot.id)
         .await?
         .ok_or_else(conflict)?;
@@ -281,10 +279,20 @@ async fn admitted_manifest(
         }
         None
     };
+    let manifest = manifest_from_stored_entries(stored.entries, prefix).ok_or_else(conflict)?;
+    Ok((manifest, source_guard))
+}
+
+pub(super) fn manifest_from_stored_entries(
+    entries: Vec<crate::store::entities::zip_manifest_entry::Model>,
+    prefix: &str,
+) -> Option<crate::zip::batch::FinalZipManifest> {
+    use crate::zip::batch::{FinalZipManifest, ManifestFailure, ManifestFile};
+
     let mut manifest = FinalZipManifest::default();
-    for entry in stored.entries {
+    for entry in entries {
         if entry.version_row_id.is_some() {
-            return Err(conflict());
+            return None;
         }
         match (entry.object_key, entry.cid, entry.size, entry.error_code) {
             (Some(key), Some(cid), Some(size), None) if size >= 0 => {
@@ -303,17 +311,17 @@ async fn admitted_manifest(
                     "entry_read_failed" => "entry_read_failed",
                     "entry_upload_failed" => "entry_upload_failed",
                     "entry_failed" => "entry_failed",
-                    _ => return Err(conflict()),
+                    _ => return None,
                 };
                 manifest.failed.push(ManifestFailure {
                     path: entry.path,
                     code,
                 });
             }
-            _ => return Err(conflict()),
+            _ => return None,
         }
     }
-    Ok((manifest, source_guard))
+    Some(manifest)
 }
 
 fn failure(message: &'static str) -> s3s::S3Error {
@@ -797,11 +805,6 @@ pub(super) async fn put(
             &saved.request_contract,
         )
         .map_err(|_| conflict())?;
-        let historical = crate::zip::options::decode_historical_zip_options(
-            &saved.captured_options,
-            contract_expected.as_deref(),
-        )
-        .map_err(|_| conflict())?;
         (
             execution::Admission {
                 id: saved.id.clone(),
@@ -814,7 +817,7 @@ pub(super) async fn put(
                 source_key: saved.source_key.clone(),
                 captured_options: saved.captured_options.clone(),
             },
-            historical.expected_sha256,
+            contract_expected,
             saved,
         )
     } else {
@@ -1125,17 +1128,6 @@ pub(super) async fn put(
     let source_guard = if execution.state == "admitted" {
         recovered_source_guard
     } else {
-        let batch = zip::BatchAdmission {
-            id: id.clone(),
-            owner: principal,
-            source: "direct".into(),
-            token: options.token.clone(),
-            fingerprint: "pending".into(),
-            bucket: parsed.bucket.clone(),
-            archive_key: parsed.key.clone(),
-            input_identity: "pending".into(),
-            captured_options: execution.captured_options.clone(),
-        };
         let tx = state.store.db().begin().await.map_err(AppError::from)?;
         crate::store::import::ownership::lock_bucket_for_ownership(&tx, &parsed.bucket).await?;
         let items = manifest.manifest_items();
@@ -1160,9 +1152,7 @@ pub(super) async fn put(
             } else {
                 None
             };
-            execution::admit_mirror_items_in_transaction(&tx, &claim, &items, &ids).await?;
-            zip::BatchAdmission::admit_in_transaction(&tx, &batch).await?;
-            zip::ManifestItem::prepare_manifest_in_transaction(&tx, &id, &items).await?;
+            execution::admit_manifest_in_transaction(&tx, &claim, &items, &ids).await?;
             if let Some(guard) = &source_guard {
                 crate::store::import::ownership::capture_zip_v2_source_guard_in_transaction(
                     &tx, &claim, guard,
@@ -1276,8 +1266,8 @@ pub(super) async fn put(
                 } else {
                     execution::fence_if_lost(state.store.db(), &claim).await
                 };
-                if let Err(error) = fenced {
-                    tracing::warn!(%error, "ZIP guard reconciliation deferred");
+                if fenced.is_err() {
+                    tracing::warn!("ZIP guard reconciliation deferred");
                 }
             }
             return Err(store_error(error));

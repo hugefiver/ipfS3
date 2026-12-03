@@ -14,9 +14,10 @@ pub enum SchemaState {
 }
 
 fn required() -> DbErr {
-    DbErr::Migration(
-        "database schema is not current; for a supported older layout, stop all database writers, take a restorable backup, then run --upgrade-database with the gateway from commit bd6d731 before starting this version".into(),
-    )
+    DbErr::Migration(format!(
+        "expected latest database schema {}; stop all writers, take a restorable backup, and follow the offline steps for your current marker in docs/database-storage.md",
+        migrations::VERSION
+    ))
 }
 
 const SQLITE_OBJECTS: &str = "SELECT type='table' AND name='seaql_migrations' AS ledger

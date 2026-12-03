@@ -37,6 +37,7 @@ async fn active_object_versions_transition_and_backup_hold_globally() {
             lifecycle_age_started_at,created_at,updated_at)
          SELECT id,bucket,key,id,'object',id,1,is_latest,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
          FROM objects WHERE id<>'legacy';
+         UPDATE object_versions SET storage_tier='cold' WHERE id IN ('cold','shared-cold','unverified');
          INSERT INTO objects(id,bucket,key,cid,size,etag,is_latest) VALUES
              ('deleted','first','deleted','deleted-cid',1,'etag',FALSE);
          INSERT INTO physical_residencies(tier,cid,verification_state,node_identity,verification_receipt,
@@ -118,13 +119,17 @@ async fn a_page_returns_only_matching_spellings() {
     let db = database().await;
     db.execute_unprepared(
         "INSERT INTO multipart_uploads(upload_id,object_id,bucket,key) VALUES ('upload','object','second','key');
-         INSERT INTO multipart_parts(upload_id,part_number,cid,size,etag) VALUES ('upload',1,'part-cid',1,'etag');",
+         INSERT INTO multipart_parts(upload_id,part_number,cid,size,etag) VALUES ('upload',1,'part-cid',1,'etag');
+         INSERT INTO primary_pins(cid,state) VALUES ('pinning','claimed'),('pending','pending'),('ack','pinned');",
     )
     .await
     .unwrap();
     let mut page: Vec<_> = (0..1200).map(|i| format!("unreferenced-{i}")).collect();
-    page.extend(["part-cid".to_owned(), "part-cid".to_owned()]);
-    assert_eq!(held(&db, &page).await.unwrap(), ["part-cid".into()].into());
+    page.extend(["part-cid", "part-cid", "pending", "pinning", "ack"].map(str::to_owned));
+    assert_eq!(
+        held(&db, &page).await.unwrap(),
+        ["part-cid", "pending", "pinning"].map(str::to_owned).into()
+    );
     assert!(held(&db, &[]).await.unwrap().is_empty());
 }
 
@@ -134,14 +139,12 @@ async fn legacy_zip_holds_only_live_input_manifest_and_prepared_mpu_archive() {
     db.execute_unprepared(
         r#"INSERT INTO import_jobs(id,bucket,key,source_type,request_fingerprint,state,phase,attempts,
              next_attempt_at,providers_observed,pin_nodes_processed,pin_bytes_processed,downloaded_bytes,
-             ipfs_add_bytes,entries_processed,entries_succeeded,entries_failed,decompressed_bytes,created_at,updated_at)
-          SELECT id,'second',id,kind,'fp',state,'queued',0,CURRENT_TIMESTAMP,0,0,0,0,0,0,0,0,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
-          FROM (SELECT 'zip-import' AS id,'url' AS kind,'running' AS state UNION ALL
-                SELECT 'cid-import','cid','queued' UNION ALL SELECT 'terminal-import','cid','failed');
-          INSERT INTO import_job_requests(job_id,source_value,metadata_json,tags_json,decompress_prefix) VALUES
-            ('zip-import','url-value','{}','[]','unpacked/'),
-            ('cid-import','cid-job','{}','[]',NULL),
-            ('terminal-import','terminal-source','{}','[]',NULL);
+             ipfs_add_bytes,entries_processed,entries_succeeded,entries_failed,decompressed_bytes,created_at,updated_at,
+             source_value,metadata_json,tags_json,decompress_prefix)
+          SELECT id,'second',id,kind,'fp',state,'queued',0,CURRENT_TIMESTAMP,0,0,0,0,0,0,0,0,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,
+             value,'{}','[]',prefix
+          FROM (SELECT 'zip-import' AS id,'url' AS kind,'running' AS state,'url-value' AS value,'unpacked/' AS prefix UNION ALL
+                SELECT 'cid-import','cid','queued','cid-job',NULL UNION ALL SELECT 'terminal-import','cid','failed','terminal-source',NULL);
           INSERT INTO multipart_uploads(upload_id,object_id,bucket,key) VALUES ('zip-mpu','unused','second','zip-mpu');
           INSERT INTO zip_batches(id,owner,source,token,fingerprint,bucket,archive_key,input_identity,
               captured_options,manifest_prepared,created_at,updated_at)
@@ -207,11 +210,13 @@ async fn legacy_zip_holds_only_live_input_manifest_and_prepared_mpu_archive() {
 async fn v2_holds_bound_work_and_only_unbound_cid_sources() {
     let db = database().await;
     db.execute_unprepared(
-        r#"INSERT INTO zip_v2_executions(id,owner,source,token,request_fingerprint,request_contract,bucket,source_key,
-             captured_options,input_sha256,input_art_cid,input_art_size,state,terminal_result,created_at,updated_at)
+        r#"INSERT INTO zip_batches(id,owner,source,token,request_fingerprint,request_contract,bucket,archive_key,
+             captured_options,input_sha256,input_art_cid,input_art_size,v2_state,v2_terminal_result,created_at,updated_at,
+             execution_id,v2_created_at,v2_updated_at,epoch,root_attached,fingerprint,input_identity)
           SELECT id,'owner',source,id,hex(zeroblob(32)),'[]','second',id,'{}',
              CASE WHEN cid IS NOT NULL THEN hex(zeroblob(32)) END,cid,
-             CASE WHEN cid IS NOT NULL THEN 1 END,state,terminal,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+             CASE WHEN cid IS NOT NULL THEN 1 END,state,terminal,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,
+             id,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,0,FALSE,'pending','pending'
           FROM (SELECT 'cid' AS id,'import' AS source,'pending' AS state,NULL AS cid,NULL AS terminal UNION ALL
                 SELECT 'url','import','pending',NULL,NULL UNION ALL
                 SELECT 'rejected','import','pending',NULL,NULL UNION ALL
@@ -224,8 +229,8 @@ async fn v2_holds_bound_work_and_only_unbound_cid_sources() {
                  ('url','owner','second','url','url','unpacked/','["url","not-a-cid-descriptor"]','[]','pending'),
                  ('rejected','owner','second','rejected','rejected','unpacked/','["cid","failed-descriptor"]','[]','failed'),
                  ('bound','owner','second','bound','bound','unpacked/','["cid","replaced-descriptor"]','[]','pending');
-          INSERT INTO zip_v2_manifest(batch_id,path,object_key,cid,size,created_at)
-          SELECT id,'leaf','unpacked/leaf',id || '-leaf',1,CURRENT_TIMESTAMP FROM zip_v2_executions
+          INSERT INTO zip_manifest_entries(batch_id,path,object_key,cid,size,created_at,execution_id,v2_created_at)
+          SELECT id,'leaf','unpacked/leaf',id || '-leaf',1,CURRENT_TIMESTAMP,id,CURRENT_TIMESTAMP FROM zip_v2_executions
           WHERE state IN ('admitted','completed','fenced');"#,
     )
     .await

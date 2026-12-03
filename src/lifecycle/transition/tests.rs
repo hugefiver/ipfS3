@@ -33,7 +33,7 @@ use crate::{
         policy::{LeaseIntent, LeaseSource, PublicationPolicy},
         tags::{ContentMode, ObjectTag},
     },
-    residency::{KuboTier, PhysicalVerification, StorageClass, VersionResidencyIdentity},
+    residency::{KuboTier, ResidencyLocation, StorageClass, VersionResidencyIdentity},
     store::{
         self, Store,
         entities::{
@@ -455,14 +455,15 @@ async fn guarded_publish_replacement(
 
 async fn verify_hot(db: &DatabaseConnection, version: &object_version::Model) {
     let txn = db.begin().await.unwrap();
-    store::residency::attach_hot_in_transaction(
+    store::residency::mark_hot_verified_in_transaction(
         &txn,
         &VersionResidencyIdentity::new(
             version.id.clone(),
             version.object_id.as_deref().unwrap(),
             CID,
         ),
-        &PhysicalVerification::verified(HOT_NODE, "verified-hot-fixture"),
+        HOT_NODE,
+        "verified-hot-fixture",
     )
     .await
     .unwrap();
@@ -735,7 +736,10 @@ async fn successful_transition_changes_only_target_residency_and_preserves_share
             .await
             .unwrap()
             .unwrap(),
-        before_version
+        object_version::Model {
+            storage_tier: "cold".into(),
+            ..before_version
+        }
     );
     assert_eq!(
         list_object_tags(fixture.db(), "primary-object")
@@ -751,15 +755,18 @@ async fn successful_transition_changes_only_target_residency_and_preserves_share
             .is_some(),
         "shared hot physical state must survive target cleanup"
     );
+    let txn = fixture.db().begin().await.unwrap();
     assert_eq!(
-        residency_reference::Entity::find()
-            .filter(residency_reference::Column::OwnerId.eq(&shared.id))
-            .filter(residency_reference::Column::Tier.eq("hot"))
-            .count(fixture.db())
-            .await
-            .unwrap(),
+        store::residency::reference_summary_in_transaction(
+            &txn,
+            &ResidencyLocation::new(KuboTier::Hot, CID)
+        )
+        .await
+        .unwrap()
+        .retained_versions,
         1
     );
+    txn.commit().await.unwrap();
     let cold_requests = harness.cold_server.received_requests().await.unwrap();
     let import = cold_requests
         .iter()
@@ -815,7 +822,10 @@ async fn successful_noncurrent_transition_preserves_current_version_and_immutabl
             .await
             .unwrap()
             .unwrap(),
-        before_old
+        object_version::Model {
+            storage_tier: "cold".into(),
+            ..before_old
+        }
     );
     assert_eq!(
         object_version::Entity::find_by_id(&current.id)

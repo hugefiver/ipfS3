@@ -14,6 +14,15 @@ pub(super) struct Placement {
     providers: BTreeMap<String, ProviderPlacement>,
 }
 
+pub(super) struct PlacementTarget<'a> {
+    pub(super) owner: &'a str,
+    pub(super) cid: &'a str,
+    pub(super) source: &'a str,
+    pub(super) policy: &'a str,
+    pub(super) content: &'a str,
+    pub(super) size: i64,
+}
+
 struct ProviderPlacement {
     pins: i64,
     bytes: i128,
@@ -154,15 +163,18 @@ impl Placement {
 
     pub(super) fn select<'a>(
         &self,
-        owner: &str,
-        cid: &str,
-        source: &str,
-        policy: &str,
-        content: &str,
-        size: i64,
+        target: &PlacementTarget<'_>,
         candidates: &[&'a str],
         limits: &ProviderLimitMap,
     ) -> &'a str {
+        let PlacementTarget {
+            owner,
+            cid,
+            source,
+            policy,
+            content,
+            size,
+        } = *target;
         candidates
             .iter()
             .copied()
@@ -200,16 +212,15 @@ impl Placement {
             .unwrap()
     }
 
-    pub(super) fn record(
-        &mut self,
-        provider: &str,
-        cid: &str,
-        size: i64,
-        owner: &str,
-        source: &str,
-        policy: &str,
-        content: &str,
-    ) {
+    pub(super) fn record(&mut self, provider: &str, target: &PlacementTarget<'_>) {
+        let PlacementTarget {
+            owner,
+            cid,
+            source,
+            policy,
+            content,
+            size,
+        } = *target;
         let Some(state) = self.providers.get_mut(provider) else {
             return;
         };

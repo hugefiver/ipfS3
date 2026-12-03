@@ -1,7 +1,5 @@
 //! ZIP v2 contract at the real authenticated Axum/s3s HTTP boundary.
 //! Real SigV4, transport, replay and output ownership boundaries.
-#[path = "support/pin_rows.rs"]
-mod pin_rows;
 #[allow(dead_code)]
 mod support;
 
@@ -34,6 +32,7 @@ use support::decompress::{
     AddReply, KuboScript, TestHarness, legal_single_entry_zip, legal_two_entry_zip,
     start_harness_with_root_default, start_kubo_harness,
 };
+use support::pin_rows;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SOURCE: &str = "source.zip";
@@ -1373,109 +1372,158 @@ async fn v2_default_on_local_root_failure_still_publishes_outputs_without_exposi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn successor_takes_output_after_manifest_admission_and_batch_never_downgrades_guard_loss_to_root_warning()
- {
+async fn admitted_zip_outlives_plain_put_but_not_a_guarded_delete() {
     use std::sync::mpsc;
     use wiremock::{
         Mock, ResponseTemplate,
         matchers::{method, path},
     };
     const VALID_LEAF: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-    let script = KuboScript {
-        add_replies: vec![
-            AddReply::Ok("QmStagedZip"),
-            AddReply::Ok(VALID_LEAF),
-            AddReply::Ok("QmReplacement"),
-        ],
-        cat_bodies: HashMap::from([("QmStagedZip".into(), legal_single_entry_zip())]),
-    };
-    let harness = start_harness_with_root_default(script, true).await;
-    let (reached_tx, reached_rx) = mpsc::channel();
-    Mock::given(method("POST"))
-        .and(path("/api/v0/files/stat"))
-        .respond_with(move |_: &wiremock::Request| {
-            reached_tx.send(()).unwrap();
-            // WireMock Respond is synchronous; blocking it also blocks the
-            // successor's Kubo add. Delay the response asynchronously instead.
-            ResponseTemplate::new(503).set_delay(std::time::Duration::from_secs(5))
+    for guarded_delete in [false, true] {
+        let script = KuboScript {
+            add_replies: vec![
+                AddReply::Ok("QmStagedZip"),
+                AddReply::Ok(VALID_LEAF),
+                AddReply::Ok("QmReplacement"),
+                AddReply::Ok("QmLastPut"),
+            ],
+            cat_bodies: HashMap::from([("QmStagedZip".into(), legal_single_entry_zip())]),
+        };
+        let harness = start_harness_with_root_default(script, true).await;
+        let (reached_tx, reached_rx) = mpsc::channel();
+        Mock::given(method("POST"))
+            .and(path("/api/v0/files/stat"))
+            .respond_with(move |_: &wiremock::Request| {
+                reached_tx.send(()).unwrap();
+                // WireMock Respond is synchronous; blocking it also blocks the
+                // successor's Kubo add. Delay the response asynchronously instead.
+                ResponseTemplate::new(503).set_delay(std::time::Duration::from_secs(5))
+            })
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&harness.kubo)
+            .await;
+        let endpoint = harness.endpoint.clone();
+        let bucket = harness.bucket.clone();
+        let first = tokio::spawn(async move {
+            support::sigv4::send_sigv4(
+                reqwest::Method::PUT,
+                &endpoint,
+                &bucket,
+                SOURCE,
+                QUERY,
+                legal_single_entry_zip(),
+                controls("after-admission-race"),
+                "test",
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || {
+            reached_rx
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap()
         })
-        .with_priority(1)
-        .up_to_n_times(1)
-        .mount(&harness.kubo)
-        .await;
-    let endpoint = harness.endpoint.clone();
-    let bucket = harness.bucket.clone();
-    let first = tokio::spawn(async move {
-        support::sigv4::send_sigv4(
-            reqwest::Method::PUT,
-            &endpoint,
-            &bucket,
-            SOURCE,
-            QUERY,
-            legal_single_entry_zip(),
-            controls("after-admission-race"),
-            "test",
-        )
         .await
-    });
-    tokio::task::spawn_blocking(move || {
-        reached_rx
-            .recv_timeout(std::time::Duration::from_secs(8))
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    let batch = zip_batch::Entity::find()
-        .one(harness.state.store.db())
-        .await
-        .unwrap()
         .unwrap();
-    let execution =
-        store::pinning::publication::v2_execution::read(harness.state.store.db(), &batch.id)
+        let batch = zip_batch::Entity::find()
+            .one(harness.state.store.db())
             .await
             .unwrap()
             .unwrap();
-    assert_eq!(
-        execution.state, "admitted",
-        "the race happens after exact output guards are acquired"
-    );
-    let successor = support::sigv4::send_sigv4(
-        reqwest::Method::PUT,
-        &harness.endpoint,
-        &harness.bucket,
-        OUTPUT,
-        &[],
-        b"successor".to_vec(),
-        HeaderMap::new(),
-        "test",
-    )
-    .await;
-    assert_eq!(successor.status(), StatusCode::OK);
-    let failed = first.await.unwrap();
-    assert_ne!(
-        failed.status(),
-        StatusCode::OK,
-        "lost guard cannot publish a partial batch"
-    );
-    assert_eq!(
-        store::object::get_latest(harness.state.store.db(), &harness.bucket, OUTPUT)
-            .await
-            .unwrap()
-            .cid,
-        "QmReplacement"
-    );
-    let snapshot = store::zip::snapshot(harness.state.store.db(), &batch.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(
-        snapshot.batch.state, "published",
-        "a root warning cannot hide lost ownership"
-    );
+        let execution =
+            store::pinning::publication::v2_execution::read(harness.state.store.db(), &batch.id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            execution.state, "admitted",
+            "the race happens after exact output guards are acquired"
+        );
+        let successor = support::sigv4::send_sigv4(
+            reqwest::Method::PUT,
+            &harness.endpoint,
+            &harness.bucket,
+            OUTPUT,
+            &[],
+            b"successor".to_vec(),
+            HeaderMap::new(),
+            "test",
+        )
+        .await;
+        assert_eq!(successor.status(), StatusCode::OK);
+        assert_eq!(
+            store::object::get_latest(harness.state.store.db(), &harness.bucket, OUTPUT)
+                .await
+                .unwrap()
+                .cid,
+            "QmReplacement"
+        );
+        if guarded_delete {
+            let deleted = support::sigv4::send_sigv4(
+                reqwest::Method::DELETE,
+                &harness.endpoint,
+                &harness.bucket,
+                OUTPUT,
+                &[],
+                vec![],
+                HeaderMap::new(),
+                "test",
+            )
+            .await;
+            assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        }
+        let zip = first.await.unwrap();
+        let db = harness.state.store.db();
+        let snapshot = store::zip::snapshot(db, &batch.id).await.unwrap().unwrap();
+        if guarded_delete {
+            assert_ne!(
+                zip.status(),
+                StatusCode::OK,
+                "lost guard cannot publish a partial batch"
+            );
+            assert_ne!(
+                snapshot.batch.state, "published",
+                "a root warning cannot hide lost ownership"
+            );
+            assert!(matches!(
+                store::object::get_latest(db, &harness.bucket, OUTPUT).await,
+                Err(ipfs_s3_gateway::error::AppError::NoSuchKey(_))
+            ));
+        } else {
+            assert_eq!(zip.status(), StatusCode::OK);
+            assert_eq!(snapshot.batch.state, "published");
+            assert_eq!(
+                store::object::get_latest(db, &harness.bucket, OUTPUT)
+                    .await
+                    .unwrap()
+                    .cid,
+                VALID_LEAF
+            );
+            let put = support::sigv4::send_sigv4(
+                reqwest::Method::PUT,
+                &harness.endpoint,
+                &harness.bucket,
+                OUTPUT,
+                &[],
+                b"last".to_vec(),
+                HeaderMap::new(),
+                "test",
+            )
+            .await;
+            assert_eq!(put.status(), StatusCode::OK);
+            assert_eq!(
+                store::object::get_latest(db, &harness.bucket, OUTPUT)
+                    .await
+                    .unwrap()
+                    .cid,
+                "QmLastPut"
+            );
+        }
+    }
 }
 
 #[tokio::test]
-async fn mirror_failure_after_exact_admission_rolls_back_guards_and_both_manifests() {
+async fn failed_admission_rolls_back_output_guards_and_manifest() {
     let harness = new_harness().await;
     seed_source(&harness).await;
     let source_guard = ownership::admit_content_and_prefix_mutation(
@@ -1490,9 +1538,8 @@ async fn mirror_failure_after_exact_admission_rolls_back_guards_and_both_manifes
     .unwrap();
     let before = source_snapshot(&harness).await;
     let db = harness.state.store.db();
-    // Fail only if execution has first acquired the complete exact guard set.
-    // A mirror inserted before admission cannot satisfy this trigger.
-    db.execute_unprepared("CREATE TRIGGER zip_v2_mirror_reject BEFORE INSERT ON zip_manifest_entries WHEN EXISTS (SELECT 1 FROM zip_v2_targets WHERE batch_id=NEW.batch_id) BEGIN SELECT RAISE(ABORT, 'mirror failure after admission'); END")
+    // Fail after both the entry and its target were recorded but before commit.
+    db.execute_unprepared("CREATE TRIGGER reject_zip_admission BEFORE UPDATE OF v2_state ON zip_batches WHEN NEW.v2_state='admitted' AND EXISTS (SELECT 1 FROM zip_v2_targets WHERE batch_id=NEW.id) BEGIN SELECT RAISE(ABORT, 'admission failure'); END")
         .await.unwrap();
     let response = signed_zip(
         &harness,
@@ -1504,7 +1551,7 @@ async fn mirror_failure_after_exact_admission_rolls_back_guards_and_both_manifes
     assert_ne!(
         response.status(),
         StatusCode::OK,
-        "mirror SQL failure must roll back the whole admission"
+        "admission failure must roll back every output"
     );
     assert_eq!(source_snapshot(&harness).await, before);
     ownership::renew_standard_mutation(db, &source_guard)
@@ -1516,9 +1563,8 @@ async fn mirror_failure_after_exact_admission_rolls_back_guards_and_both_manifes
             .is_err()
     );
     for table in [
-        "zip_batches",
+        "zip_batches WHERE root_attached",
         "zip_manifest_entries",
-        "zip_v2_manifest",
         "zip_v2_targets",
     ] {
         let row = db
@@ -1543,9 +1589,9 @@ async fn mirror_failure_after_exact_admission_rolls_back_guards_and_both_manifes
         .unwrap();
     assert!(
         owners.is_empty(),
-        "no output mutation token can survive a failed mirror"
+        "no output mutation token can survive a failed admission"
     );
-    db.execute_unprepared("DROP TRIGGER zip_v2_mirror_reject")
+    db.execute_unprepared("DROP TRIGGER reject_zip_admission")
         .await
         .unwrap();
 }
@@ -1999,7 +2045,7 @@ async fn current_automatic_deny_resumes_pending_retry_with_local_publication_onl
     )
     .await;
     let db = harness.state.store.db();
-    db.execute_unprepared("CREATE TRIGGER zip_v2_stale_revision_setup BEFORE INSERT ON zip_manifest_entries WHEN EXISTS (SELECT 1 FROM zip_v2_targets WHERE batch_id=NEW.batch_id) BEGIN SELECT RAISE(ABORT, 'force pending retry'); END")
+    db.execute_unprepared("CREATE TRIGGER zip_v2_stale_revision_setup BEFORE UPDATE OF v2_state ON zip_batches WHEN NEW.v2_state='admitted' BEGIN SELECT RAISE(ABORT, 'force pending retry'); END")
         .await.unwrap();
     let send = || {
         support::sigv4::send_sigv4(
@@ -2030,7 +2076,7 @@ async fn current_automatic_deny_resumes_pending_retry_with_local_publication_onl
     let captured: String = row.try_get("", "captured_options").unwrap();
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "UPDATE zip_v2_executions SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
+        "UPDATE zip_batches SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
         [id.clone().into()],
     ))
     .await
@@ -2129,7 +2175,7 @@ async fn local_only_pending_retry_reads_historical_ignored_rule_digest() {
     )
     .await;
     let db = harness.state.store.db();
-    db.execute_unprepared("CREATE TRIGGER zip_v2_pending_rollback BEFORE INSERT ON zip_batches BEGIN SELECT RAISE(ABORT, 'force pending retry'); END")
+    db.execute_unprepared("CREATE TRIGGER zip_v2_pending_rollback BEFORE UPDATE OF v2_state ON zip_batches WHEN NEW.v2_state='admitted' BEGIN SELECT RAISE(ABORT, 'force pending retry'); END")
         .await
         .unwrap();
     let send = || {
@@ -2158,7 +2204,7 @@ async fn local_only_pending_retry_reads_historical_ignored_rule_digest() {
     captured["rule_revision"] = serde_json::Value::String("unrelated-change".into());
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "UPDATE zip_v2_executions SET captured_options=?,lease_until='2000-01-01T00:00:00Z' WHERE id=?",
+        "UPDATE zip_batches SET captured_options=?,lease_until='2000-01-01T00:00:00Z' WHERE id=?",
         [captured.to_string().into(), id.into()],
     ))
     .await
@@ -2212,7 +2258,7 @@ async fn admitted_batch_retry_reuses_manifest_and_guards_after_publication_rollb
     let before = harness.kubo.received_requests().await.unwrap().len();
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "UPDATE zip_v2_executions SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
+        "UPDATE zip_batches SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
         [id.into()],
     ))
     .await
@@ -2279,7 +2325,7 @@ async fn admitted_source_batch_retry_reuses_original_source_guard_after_rollback
     let before = harness.kubo.received_requests().await.unwrap().len();
     db.execute(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "UPDATE zip_v2_executions SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
+        "UPDATE zip_batches SET lease_until='2000-01-01T00:00:00Z' WHERE id=?",
         [id.into()],
     ))
     .await

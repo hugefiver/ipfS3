@@ -27,9 +27,6 @@ async fn settled_receipt_does_not_permanently_prevent_empty_bucket_deletion() {
     db.execute_unprepared("DELETE FROM object_versions")
         .await
         .unwrap();
-    db.execute_unprepared("UPDATE objects SET is_latest = FALSE")
-        .await
-        .unwrap();
     store::bucket::delete(&db, "bucket").await.unwrap();
     assert!(!store::bucket::exists(&db, "bucket").await.unwrap());
     assert_eq!(
@@ -57,7 +54,7 @@ async fn seed_claim(
         .unwrap();
     db.execute_unprepared(&format!(
         "INSERT INTO objects (id, bucket, key, cid, size, etag, is_latest, created_at) \
-         VALUES ('object', 'bucket', 'key', '{CID}', 7, '{CID}', TRUE, CURRENT_TIMESTAMP)"
+         VALUES ('object', 'bucket', 'key', '{CID}', 7, '{CID}', FALSE, CURRENT_TIMESTAMP)"
     ))
     .await
     .unwrap();
@@ -217,6 +214,12 @@ fn recovery_guard(
 async fn cold_publication_moves_only_the_version_reference_and_keeps_hot_physical_state() {
     let db = db().await;
     let claim = seed_claim(&db, "publish-transition", 1).await;
+    db.execute_unprepared(&format!(
+        "INSERT INTO hot_unpin_buckets VALUES ('bucket');
+        INSERT INTO primary_pins(cid,state) VALUES ('{CID}','released')"
+    ))
+    .await
+    .unwrap();
     let guard = admit(&db, &claim).await;
     let saga = prepared_saga(&db, &claim, guard.expected_generation).await;
     let txn = db.begin().await.unwrap();
@@ -231,7 +234,19 @@ async fn cold_publication_moves_only_the_version_reference_and_keeps_hot_physica
         .unwrap();
     txn.commit().await.unwrap();
 
+    let repin = crate::store::primary_pins::claim(&db, 1, 0).await.unwrap();
+    assert_eq!(repin[0].cid, CID);
+    assert!(crate::store::hot_unpin::has_due(&db).await.unwrap());
     assert_eq!(published.checkpoint, "publish");
+    assert_eq!(
+        object_version::Entity::find_by_id("version")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .storage_tier,
+        "cold"
+    );
     let residency = version_residency::Entity::find_by_id("version")
         .one(&db)
         .await

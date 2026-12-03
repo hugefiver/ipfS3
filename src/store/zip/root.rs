@@ -277,7 +277,7 @@ pub async fn retain_candidate(
         return Err(stale());
     }
     let now = Utc::now();
-    zip_root_reference::Entity::insert(zip_root_reference::ActiveModel {
+    let inserted = zip_root_reference::Entity::insert(zip_root_reference::ActiveModel {
         batch_id: Set(claim.batch_id.clone()),
         revision: Set(claim.revision),
         epoch: Set(claim.epoch),
@@ -304,6 +304,9 @@ pub async fn retain_candidate(
     )
     .exec_without_returning(&tx)
     .await?;
+    if inserted == 1 && tier == "hot" {
+        crate::store::hot_unpin::reacquire(&tx, &[cid]).await?;
+    }
     tx.commit().await?;
     Ok(())
 }

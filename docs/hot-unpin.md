@@ -18,6 +18,8 @@ Use gateway-managed repositories. An external client that pins data or writes bl
 
 ## Processing and recovery
 
+Gateway writes record a released CID and its owning bucket in the same transaction that removes the holder. Publishing or staging a CID again, even in a different bucket, requeues any released primary pin. Use the gateway for object, upload, pin and directory-root mutations; direct metadata edits bypass these write boundaries.
+
 The maintenance executor processes a bounded page with its writers parked. It checks object, multipart, import, backup, tier-transition and directory-root holders in bulk, including CIDv0 and the equivalent DAG-PB CIDv1. A still-held candidate is deferred. A new release event in its enabled bucket makes the candidate due again unless a prior removal is unresolved. Each exact Kubo pin index requires its own receipt. An ambiguous batch is retried one member at a time; Kubo's explicit “not pinned or pinned indirectly” response settles that member. New references after a release schedule a new primary pin. Repository GC waits while an outcome is unresolved.
 
 ```sql

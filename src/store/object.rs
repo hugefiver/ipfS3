@@ -2,11 +2,50 @@ use crate::error::{AppError, AppResult};
 use chrono::Utc;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::Expr,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::{Alias, Expr, Order, Query, UnionType},
 };
 use serde_json::Value as JsonValue;
 
-use super::entities::object;
+use super::entities::{object, object_version};
+
+pub(super) fn legacy_current() -> sea_orm::Condition {
+    sea_orm::Condition::all()
+        .add(Expr::cust("objects.is_latest = TRUE"))
+        .add(Expr::cust(
+            "NOT EXISTS (SELECT 1 FROM object_versions v \
+             WHERE v.bucket = objects.bucket AND v.key = objects.key)",
+        ))
+}
+
+fn current_content() -> sea_orm::Condition {
+    sea_orm::Condition::any()
+        .add(Expr::cust(
+            "EXISTS (SELECT 1 FROM object_versions v \
+             WHERE v.bucket = objects.bucket AND v.key = objects.key \
+             AND v.is_latest = TRUE AND v.kind = 'object' AND v.object_id = objects.id)",
+        ))
+        .add(legacy_current())
+}
+
+pub(crate) async fn lock_legacy_current_id<C: ConnectionTrait>(
+    db: &C,
+    bucket: &str,
+    key: &str,
+) -> AppResult<Option<String>> {
+    let query = object::Entity::find()
+        .select_only()
+        .column(object::Column::Id)
+        .filter(object::Column::Bucket.eq(bucket))
+        .filter(object::Column::Key.eq(key))
+        .filter(legacy_current());
+    let query = if db.get_database_backend() == DatabaseBackend::Postgres {
+        query.lock_exclusive()
+    } else {
+        query
+    };
+    Ok(query.into_tuple().one(db).await?)
+}
 
 #[cfg(test)]
 pub(crate) mod query_meter;
@@ -31,32 +70,47 @@ pub struct LatestObjectRow {
 pub(crate) async fn write_latest_in_transaction<C: ConnectionTrait>(
     db: &C,
     row: LatestObjectRow,
-) -> Result<Option<String>, sea_orm::DbErr> {
-    let bucket = row.bucket.clone();
-    let key = row.key.clone();
+) -> AppResult<Option<String>> {
+    if object_version::Entity::find()
+        .select_only()
+        .column(object_version::Column::Id)
+        .filter(object_version::Column::Bucket.eq(&row.bucket))
+        .filter(object_version::Column::Key.eq(&row.key))
+        .limit(1)
+        .into_tuple::<String>()
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::InvalidArgument(
+            "legacy object write requires a key without versions".to_owned(),
+        ));
+    }
     let previous_query = object::Entity::find()
-        .filter(object::Column::Bucket.eq(bucket.clone()))
-        .filter(object::Column::Key.eq(key.clone()))
-        .filter(object::Column::IsLatest.eq(true));
+        .filter(object::Column::Bucket.eq(&row.bucket))
+        .filter(object::Column::Key.eq(&row.key))
+        .filter(legacy_current());
     let previous = if db.get_database_backend() == DatabaseBackend::Postgres {
         previous_query.lock_exclusive().one(db).await?
     } else {
         previous_query.one(db).await?
     };
 
-    let updated = object::Entity::update_many()
-        .col_expr(object::Column::IsLatest, false.into())
-        .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
-        .exec(db)
-        .await?;
-    if updated.rows_affected != u64::from(previous.is_some()) {
-        return Err(sea_orm::DbErr::Custom(
-            "latest object changed during replacement".to_owned(),
-        ));
+    if let Some(previous) = &previous {
+        let updated = object::Entity::update_many()
+            .col_expr(object::Column::IsLatest, false.into())
+            .filter(object::Column::Id.eq(&previous.id))
+            .filter(legacy_current())
+            .exec(db)
+            .await?;
+        if updated.rows_affected != 1 {
+            return Err(AppError::Database(
+                "latest legacy object changed during replacement".to_owned(),
+            ));
+        }
+        super::hot_unpin::enqueue(db, &previous.bucket, &previous.cid).await?;
     }
-
+    super::hot_unpin::reacquire(db, &[&row.cid]).await?;
     object::Entity::insert(object::ActiveModel {
         id: Set(row.id),
         bucket: Set(row.bucket),
@@ -85,26 +139,26 @@ pub(crate) async fn insert_immutable_in_transaction<C: ConnectionTrait>(
     db: &C,
     row: LatestObjectRow,
 ) -> AppResult<object::Model> {
-    let object_id = row.id.clone();
-    object::Entity::insert(object::ActiveModel {
-        id: Set(row.id),
-        bucket: Set(row.bucket),
-        key: Set(row.key),
-        cid: Set(row.cid),
-        size: Set(row.size),
-        content_type: Set(row.content_type),
-        etag: Set(row.etag),
-        metadata: Set(row.metadata),
-        encrypted: Set(row.encrypted),
-        key_wrap: Set(row.key_wrap),
-        sse_c_key_fingerprint: Set(row.sse_c_key_fingerprint),
-        multipart: Set(row.multipart),
-        is_latest: Set(false),
-        created_at: Set(row.created_at),
-    })
-    .exec(db)
-    .await?;
-    get_by_id(db, &object_id).await
+    let object = object::Model {
+        id: row.id,
+        bucket: row.bucket,
+        key: row.key,
+        cid: row.cid,
+        size: row.size,
+        content_type: row.content_type,
+        etag: row.etag,
+        metadata: row.metadata,
+        encrypted: row.encrypted,
+        key_wrap: row.key_wrap,
+        sse_c_key_fingerprint: row.sse_c_key_fingerprint,
+        multipart: row.multipart,
+        is_latest: false,
+        created_at: row.created_at,
+    };
+    object::Entity::insert(object::ActiveModel::from(object.clone()))
+        .exec_without_returning(db)
+        .await?;
+    Ok(object)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,7 +214,7 @@ pub async fn upsert<C: ConnectionTrait + TransactionTrait>(
                     // non-latest between our UPDATE and INSERT.
                     continue;
                 }
-                return Err(AppError::from(db_err));
+                return Err(db_err);
             }
             Err(sea_orm::TransactionError::Connection(db_err)) => {
                 return Err(AppError::from(db_err));
@@ -204,7 +258,7 @@ pub async fn get_latest<C: ConnectionTrait>(
     object::Entity::find()
         .filter(object::Column::Bucket.eq(bucket))
         .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
+        .filter(current_content())
         .one(db)
         .await?
         .ok_or_else(|| AppError::NoSuchKey(format!("{bucket}/{key}")))
@@ -217,71 +271,43 @@ pub async fn get_by_id<C: ConnectionTrait>(db: &C, object_id: &str) -> AppResult
         .ok_or_else(|| AppError::NoSuchKey(object_id.to_owned()))
 }
 
-/// Rebuilds the ordinary current-object projection for one key. The caller must
-/// own the surrounding transaction and any required version-row locks.
-pub(crate) async fn set_only_latest<C: ConnectionTrait>(
+pub(crate) async fn retire_legacy_current<C: ConnectionTrait>(
     db: &C,
     bucket: &str,
     key: &str,
-    object_id: Option<&str>,
-) -> AppResult<()> {
-    if let Some(object_id) = object_id {
-        let selected = get_by_id(db, object_id).await?;
-        if selected.bucket != bucket || selected.key != key {
-            return Err(AppError::InvalidArgument(
-                "selected object does not belong to the requested bucket/key".to_owned(),
-            ));
-        }
+) -> AppResult<Option<String>> {
+    let id = lock_legacy_current_id(db, bucket, key).await?;
+    if let Some(id) = &id {
+        // Removing the last version must not expose the former legacy object again.
+        let cleared = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                db.get_database_backend(),
+                "UPDATE objects SET is_latest=FALSE WHERE id=$1 RETURNING cid",
+                [id.as_str().into()],
+            ))
+            .await?
+            .ok_or_else(|| AppError::Internal("locked legacy object disappeared".into()))?;
+        super::hot_unpin::enqueue(db, bucket, &cleared.try_get::<String>("", "cid")?).await?;
     }
-
-    let cleared = object::Entity::update_many()
-        .col_expr(object::Column::IsLatest, Expr::value(false))
-        .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
-        .exec(db)
-        .await?;
-    if cleared.rows_affected > 1 {
-        return Err(AppError::Internal(
-            "multiple current object projections for one key".to_owned(),
-        ));
-    }
-
-    if let Some(object_id) = object_id {
-        let updated = object::Entity::update_many()
-            .col_expr(object::Column::IsLatest, Expr::value(true))
-            .filter(object::Column::Id.eq(object_id))
-            .filter(object::Column::Bucket.eq(bucket))
-            .filter(object::Column::Key.eq(key))
-            .filter(object::Column::IsLatest.eq(false))
-            .exec(db)
-            .await?;
-        if updated.rows_affected != 1 {
-            return Err(AppError::Internal(
-                "selected object changed while rebuilding current projection".to_owned(),
-            ));
-        }
-    }
-    Ok(())
+    Ok(id)
 }
 
-pub async fn delete_latest_if_present<C: ConnectionTrait>(
+pub async fn delete_latest_if_present<C: ConnectionTrait + TransactionTrait>(
     db: &C,
     bucket: &str,
     key: &str,
 ) -> AppResult<bool> {
-    let result = object::Entity::update_many()
-        .col_expr(object::Column::IsLatest, false.into())
-        .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::Key.eq(key))
-        .filter(object::Column::IsLatest.eq(true))
-        .exec(db)
-        .await?;
-
-    Ok(result.rows_affected > 0)
+    let tx = db.begin().await?;
+    let removed = retire_legacy_current(&tx, bucket, key).await?.is_some();
+    tx.commit().await?;
+    Ok(removed)
 }
 
-pub async fn delete_latest<C: ConnectionTrait>(db: &C, bucket: &str, key: &str) -> AppResult<()> {
+pub async fn delete_latest<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    bucket: &str,
+    key: &str,
+) -> AppResult<()> {
     if !delete_latest_if_present(db, bucket, key).await? {
         return Err(AppError::NoSuchKey(format!("{bucket}/{key}")));
     }
@@ -327,7 +353,47 @@ pub(crate) fn listing_query(
     continuation_token: Option<&str>,
     max_keys: u64,
 ) -> sea_orm::Select<object::Entity> {
-    let mut query = object::Entity::find()
+    let mut indexed = Query::select();
+    indexed
+        .columns([
+            object_version::Column::ObjectId,
+            object_version::Column::Key,
+        ])
+        .from(object_version::Entity)
+        .and_where(object_version::Column::Bucket.eq(bucket))
+        .and_where(Expr::cust("object_versions.is_latest = TRUE"))
+        .and_where(object_version::Column::Kind.eq("object"))
+        .and_where(Expr::cust(
+            "EXISTS (SELECT 1 FROM objects o WHERE o.id = object_versions.object_id \
+             AND o.bucket = object_versions.bucket AND o.key = object_versions.key)",
+        ));
+    let mut legacy = Query::select();
+    legacy
+        .columns([object::Column::Id, object::Column::Key])
+        .from(object::Entity)
+        .and_where(object::Column::Bucket.eq(bucket))
+        .cond_where(legacy_current());
+    if let Some(prefix) = prefix {
+        let prefix = key_prefix(backend, prefix);
+        indexed.cond_where(prefix.clone());
+        legacy.cond_where(prefix);
+    }
+    if let Some(token) = continuation_token.filter(|token| !token.is_empty()) {
+        indexed.and_where(object_version::Column::Key.gt(token));
+        legacy.and_where(object::Column::Key.gt(token));
+    }
+    // Page the two disjoint current indexes before loading content metadata.
+    let page = indexed
+        .union(UnionType::All, legacy)
+        .order_by(Alias::new("key"), Order::Asc)
+        .limit(max_keys)
+        .to_owned();
+    let page_ids = Query::select()
+        .column(Alias::new("object_id"))
+        .from_subquery(page, Alias::new("current_page"))
+        .to_owned();
+
+    object::Entity::find()
         .select_only()
         .columns([
             object::Column::Id,
@@ -338,20 +404,8 @@ pub(crate) fn listing_query(
             object::Column::Etag,
             object::Column::CreatedAt,
         ])
-        .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::IsLatest.eq(true));
-
-    if let Some(pfx) = prefix {
-        query = query.filter(key_prefix(backend, pfx));
-    }
-
-    if let Some(token) = continuation_token
-        && !token.is_empty()
-    {
-        query = query.filter(object::Column::Key.gt(token));
-    }
-
-    query.order_by_asc(object::Column::Key).limit(max_keys)
+        .filter(object::Column::Id.in_subquery(page_ids))
+        .order_by_asc(object::Column::Key)
 }
 
 pub async fn list<C: ConnectionTrait>(
@@ -377,7 +431,7 @@ pub async fn list<C: ConnectionTrait>(
 pub async fn count<C: ConnectionTrait>(db: &C, bucket: &str) -> AppResult<u64> {
     let count = object::Entity::find()
         .filter(object::Column::Bucket.eq(bucket))
-        .filter(object::Column::IsLatest.eq(true))
+        .filter(current_content())
         .count(db)
         .await?;
     Ok(count)

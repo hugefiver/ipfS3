@@ -31,6 +31,8 @@ Each process registers once and uses a local reader/writer lock for mutations ac
 
 The hot worker checks the batch's CIDs against holders before unpinning. Cold GC additionally checks open multipart uploads (including uploads in other buckets), unconfirmed or failed primary pins, import/ZIP staging and root recovery obligations, and unresolved unpins. Live hot roots without a verification receipt can enter the normal recursive-pin worker in pages of 64. GC waits for confirmation; those pins run **outside** the maintenance window. A permitted cold window sends one `repo/gc` to the primary daemon and consumes its full response.
 
+Reference identities are immutable: the gateway replaces a residency or pin owner by removing the old reference and inserting the new one. ZIP manifest CIDs and ZIP import source descriptors are fixed at insertion. Do not reassign these identities with direct SQL updates: the maintenance queues observe the supported insert and release operations.
+
 ## Inspect and recover
 
 ```sql

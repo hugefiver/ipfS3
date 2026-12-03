@@ -44,6 +44,7 @@ async fn sqlite_prefetch_is_discardable_and_one_transaction_claims_only_free_slo
             &db,
             &first.claims[0],
             Outcome::Submitted("late".into()),
+            Some(&limits),
             time(12)
         )
         .await
@@ -135,10 +136,7 @@ async fn sqlite_independent_connections_prefetch_under_writer_and_share_one_quot
         dir.path().join("claims.db").display()
     );
     let first = Database::connect(&url).await.unwrap();
-    first
-        .execute_unprepared(include_str!("../schema.sql"))
-        .await
-        .unwrap();
+    crate::store::run_migrations(&first).await.unwrap();
     let second = Database::connect(&url).await.unwrap();
     let limits = limits();
     let demand = intent(LeaseSource::Manual, ProviderMode::One, &["alpha"]);

@@ -314,10 +314,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        residency::{PhysicalVerification, VerificationState, VersionResidencyIdentity},
+        residency::VerificationState,
         store::{
             entities::{object, object_version, physical_residency, residency_backfill},
-            residency::{attach_hot_in_transaction, resolve_version_residency},
+            residency::resolve_version_residency,
             run_migrations,
         },
     };
@@ -364,7 +364,7 @@ mod tests {
             key_wrap: Set(None),
             sse_c_key_fingerprint: Set(None),
             multipart: Set(false),
-            is_latest: Set(true),
+            is_latest: Set(false),
             created_at: Set(now),
         }
         .insert(store.db())
@@ -378,6 +378,7 @@ mod tests {
             kind: Set("object".to_owned()),
             object_id: Set(Some(object_id.clone())),
             pin_decision: Set(None),
+            storage_tier: Set("hot".into()),
             sequence: Set(1),
             is_latest: Set(true),
             lifecycle_age_started_at: Set(now),
@@ -388,15 +389,6 @@ mod tests {
         .insert(store.db())
         .await
         .unwrap();
-        let txn = store.db().begin().await.unwrap();
-        attach_hot_in_transaction(
-            &txn,
-            &VersionResidencyIdentity::new(version_id, object_id, cid),
-            &PhysicalVerification::Pending,
-        )
-        .await
-        .unwrap();
-        txn.commit().await.unwrap();
     }
 
     async fn wait_verified(store: &Store, version_id: &str) {
@@ -493,10 +485,14 @@ mod tests {
         seed_pending(&store, "a", CID_A).await;
         seed_pending(&store, "b", CID_B).await;
         seed_pending(&store, "c", CID_C).await;
-        store.db().execute_unprepared(
-            "CREATE TRIGGER reject_receipt BEFORE UPDATE OF verification_receipt ON physical_residencies \
+        store
+            .db()
+            .execute_unprepared(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON physical_residencies \
              BEGIN SELECT RAISE(ABORT, 'injected write failure'); END",
-        ).await.unwrap();
+            )
+            .await
+            .unwrap();
         let verifier = ScriptedVerifier {
             failures: Mutex::new(HashMap::from([
                 (CID_A.to_owned(), 1),
@@ -647,10 +643,8 @@ mod tests {
         let physical = physical_residency::Entity::find_by_id(("hot".to_owned(), CID_A.to_owned()))
             .one(store.db())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(physical.verification_state, "pending");
-        assert!(physical.verification_receipt.is_none());
+        assert!(physical.is_none());
         handle.shutdown(Duration::from_secs(1)).await;
     }
 
@@ -711,9 +705,8 @@ mod tests {
         let physical = physical_residency::Entity::find_by_id(("hot".to_owned(), CID_A.to_owned()))
             .one(store.db())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(physical.verification_state, "pending");
+        assert!(physical.is_none());
         let state = residency_backfill::Entity::find_by_id("hot_verification")
             .one(store.db())
             .await

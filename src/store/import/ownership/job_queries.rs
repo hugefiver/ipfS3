@@ -13,7 +13,7 @@ pub(super) async fn find_job_for_update<C: ConnectionTrait>(
     txn: &C,
     job_id: &str,
 ) -> AppResult<Option<JobState>> {
-    let mut query = import_job::Entity::find_state().select_only();
+    let mut query = import_job::Entity::find().select_only();
     for column in [
         import_job::Column::Bucket,
         import_job::Column::Key,
@@ -55,7 +55,7 @@ pub(super) async fn active<C: ConnectionTrait>(
     filter: Condition,
     bucket_name: &str,
 ) -> AppResult<()> {
-    let mut query = import_job::Entity::find_state()
+    let mut query = import_job::Entity::find()
         .select_only()
         .column_as(Expr::value(1), "present")
         .filter(filter)
