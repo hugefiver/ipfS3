@@ -1189,7 +1189,6 @@ pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
         if cp.checksum_crc32.is_some()
             || cp.checksum_crc32c.is_some()
             || cp.checksum_crc64nvme.is_some()
-            || cp.checksum_crc64nvme.is_some()
             || cp.checksum_sha1.is_some()
         {
             // Part records store no checksum. Never claim an unchecked checksum was verified.
