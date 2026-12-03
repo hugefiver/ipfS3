@@ -1,8 +1,5 @@
 use chrono::{DateTime, Utc};
-use sea_orm::{
-    ConnectionTrait, DatabaseBackend, Statement,
-    sea_query::{Expr, SimpleExpr},
-};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
 use crate::error::{AppError, AppResult};
 
@@ -23,25 +20,5 @@ fn database_now_sql(backend: DatabaseBackend) -> Option<&'static str> {
         DatabaseBackend::Postgres => Some("SELECT clock_timestamp() AS now"),
         DatabaseBackend::Sqlite => Some("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now"),
         DatabaseBackend::MySql => None,
-    }
-}
-
-#[allow(dead_code)] // Used by the lifecycle action claimer added in a later task.
-fn action_lease_expired(backend: DatabaseBackend) -> SimpleExpr {
-    match backend {
-        DatabaseBackend::Postgres => Expr::cust("\"lease_until\" <= clock_timestamp()"),
-        DatabaseBackend::Sqlite => Expr::cust("julianday(\"lease_until\") <= julianday('now')"),
-        DatabaseBackend::MySql => Expr::cust("FALSE"),
-    }
-}
-
-#[allow(dead_code)] // Used by the lifecycle scan claimer added in a later task.
-fn scan_lease_expired(backend: DatabaseBackend) -> SimpleExpr {
-    match backend {
-        DatabaseBackend::Postgres => Expr::cust("\"scan_lease_until\" <= clock_timestamp()"),
-        DatabaseBackend::Sqlite => {
-            Expr::cust("julianday(\"scan_lease_until\") <= julianday('now')")
-        }
-        DatabaseBackend::MySql => Expr::cust("FALSE"),
     }
 }
