@@ -1,6 +1,6 @@
 [decompress_zip]
 unixfs_directory_root = true
-max_archive_bytes = 16777216
+max_archive_bytes = 67108864
 max_decompressed_bytes = 67108864
 max_single_entry_bytes = 67108864
 max_entries = 1000

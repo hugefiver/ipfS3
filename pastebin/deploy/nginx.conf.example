@@ -6,8 +6,8 @@ server {
     listen 443 ssl;
     server_name s3.example.com;
 
-    # Match config.js maxUploadBytes and decompress_zip.max_archive_bytes.
-    client_max_body_size 16m;
+    # Per request, including each multipart part. The ZIP limit applies to the whole archive.
+    client_max_body_size 64m;
     client_body_timeout 60s;
 
     # Dedicated path-style S3 virtual host: preserve bucket roots and object paths.

@@ -139,6 +139,22 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  pastebin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Pastebin module tests
+        run: node --test pastebin/test/*.test.mjs
+
+      - name: Run Pastebin browser XML tests
+        run: node pastebin/test/run-browser.mjs
+
   test:
     if: ${{ always() }}
     needs:
@@ -148,6 +164,7 @@ jobs:
       - other-test-harnesses
       - native-runner
       - fmt
+      - pastebin
     runs-on: ubuntu-latest
     steps:
       - name: Require every CI task to pass
@@ -159,6 +176,7 @@ jobs:
           OTHER_RESULT: ${{ needs.other-test-harnesses.result }}
           NATIVE_RESULT: ${{ needs.native-runner.result }}
           FMT_RESULT: ${{ needs.fmt.result }}
+          PASTEBIN_RESULT: ${{ needs.pastebin.result }}
         run: |
           $results = [ordered]@{
             clippy = $env:CLIPPY_RESULT
@@ -167,6 +185,7 @@ jobs:
             other = $env:OTHER_RESULT
             native = $env:NATIVE_RESULT
             fmt = $env:FMT_RESULT
+            pastebin = $env:PASTEBIN_RESULT
           }
           $results.GetEnumerator() | ForEach-Object { Write-Host "$($_.Key): $($_.Value)" }
           if (@($results.Values | Where-Object { $_ -ne 'success' }).Count -ne 0) {

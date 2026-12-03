@@ -144,22 +144,24 @@ bucket ACL or SigV4 authorization.
 
 ### Upload and ZIP limits
 
-Keep all three boundaries aligned:
+The examples use 64 MiB at three different boundaries:
 
-1. `config.js`: `maxUploadBytes = 64 * 1024 * 1024`.
+1. [`config.js`](config.js): `maxUploadBytes = 64 * 1024 * 1024` is the browser's
+   default limit on the total upload Blob, including any encryption envelope.
 2. [`deploy/nginx.conf.example`](deploy/nginx.conf.example):
-   `client_max_body_size 16m` on a dedicated path-style S3 virtual host, whose
-   `location /` covers both bucket-root operations and object keys.
+   `client_max_body_size 64m` limits each HTTP request body, including each S3
+   multipart part. The dedicated path-style S3 virtual host covers bucket-root
+   and object requests and buffers request bodies before forwarding them.
 3. [`deploy/ipfs-s3.zip.toml.example`](deploy/ipfs-s3.zip.toml.example):
-   `max_archive_bytes = 16777216`, plus actual decompressed, entry, metadata,
-   staging and processing-deadline budgets.
+   `max_archive_bytes = 67108864` limits the entire ZIP input, including an
+   archive uploaded in multiple parts.
 
-The example permits 64 MiB total and per-entry decompressed bytes, 1,000 entries,
-16 MiB metadata accounting and a 120-second processing deadline. These are real
-server extraction limits, not a claim that the browser limit limits decompressed
-output. Tune them for the deployment and keep `max_archive_bytes` no larger than
-the browser and reverse-proxy compressed upload limits. Proxy request buffering
-allows the ingress body limit to run before forwarding the upload.
+The archive limit includes ZIP headers and the central directory. A 64 MiB file
+stored in a ZIP without compression exceeds the input limit once wrapped. ZIP
+extraction also has independent limits: 64 MiB of expanded data per archive and
+per entry, 1,000 entries, 16 MiB of metadata accounting, 1,000 staged adds and a
+120-second processing deadline. Changing the browser limit does not change the
+proxy or gateway limits.
 
 To cap the total storage used by a bucket, set its [ipfS3 bucket quota](../docs/bucket-quota.md). The server rejects an over-quota publication, including ZIP output, regardless of the settings in this page.
 
@@ -175,12 +177,13 @@ aws --endpoint-url https://s3.example.com s3api put-bucket-lifecycle-configurati
   --bucket pastebin --lifecycle-configuration file://pastebin/deploy/lifecycle.example.json
 ```
 
-The example's empty `Filter` applies to the whole bucket. `Expiration.Days = 30`
-expires current object versions; `NoncurrentVersionExpiration.NoncurrentDays = 7`
-expires eligible noncurrent versions. On a versioning-enabled bucket, current
-expiration can create a delete marker and leave the content noncurrent until the
-noncurrent rule applies. Review existing objects and versioning before applying
-an empty whole-bucket filter.
+The [lifecycle example](deploy/lifecycle.example.json) uses 30 days for current
+objects (`Expiration.Days`) and 7 days after a version becomes noncurrent
+(`NoncurrentVersionExpiration.NoncurrentDays`). Set either duration to suit your
+bucket. On a versioning-enabled bucket, current expiration can create a delete
+marker and leave the content noncurrent until the noncurrent rule applies.
+Review existing objects and versioning before applying the example's empty
+whole-bucket `Filter`.
 
 Expiration ends ipfS3's S3 metadata and storage commitment. It does not promise
 that a CID disappears from IPFS, other pins, caches or remote providers. The
@@ -194,4 +197,19 @@ No package installation is needed. Run deterministic module tests with:
 node --test "pastebin/test/*.test.mjs"
 ```
 
-Open `test/publish.browser.html` on the static site to exercise native browser XML parsing. To include the live signed PUT and anonymous read tests, set `PASTEBIN_TEST_ENDPOINT`, `PASTEBIN_TEST_BUCKET`, `PASTEBIN_TEST_ACCESS_KEY` and `PASTEBIN_TEST_SECRET_KEY` for a dedicated public-read test bucket. The test publishes new objects.
+Run the same offline browser test as PR CI with an installed Chrome or Chromium
+browser and Node.js 22 or later:
+
+```powershell
+node pastebin/test/run-browser.mjs google-chrome
+```
+
+Replace `google-chrome` with the browser executable path when it is not on `PATH`.
+The runner serves the test on loopback and uses a temporary browser profile. The
+[test page](test/publish.browser.html) calls `publish` with simulated S3 responses
+and native `DOMParser`; it does not upload anything. You can also open it on the
+locally served source site.
+
+To include the live signed PUT and anonymous read tests, set `PASTEBIN_TEST_ENDPOINT`,
+`PASTEBIN_TEST_BUCKET`, `PASTEBIN_TEST_ACCESS_KEY` and `PASTEBIN_TEST_SECRET_KEY`
+for a dedicated public-read test bucket. The live test publishes new objects.

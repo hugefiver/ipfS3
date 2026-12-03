@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self'">
 <title>Pastebin ZIP publisher browser tests</title>
 <output id="result">Running browser tests</output>
 <script type="module">
@@ -55,6 +56,7 @@
     return publish(input, config);
   }
 
+  let passed = false;
   try {
     for (const rootStatus of ['complete', 'partial']) {
       const receipt = await publishZip(rootStatus);
@@ -87,10 +89,14 @@
       check(/stored.*extraction result/.test(error?.message), `Expected rejection: ${label}; got ${error?.message}`);
     }
     output.textContent = 'PASS: complete/partial ZIP results, native XML entities, invalid responses';
+    passed = true;
   } catch (error) {
     output.textContent = `FAIL: ${error.message}`;
   } finally {
     globalThis.fetch = realFetch;
+  }
+  if (new URLSearchParams(location.search).has('report')) {
+    await realFetch(`?result=${passed ? 'pass' : 'fail'}`, { method: 'POST', body: output.textContent });
   }
 </script>
 </html>
