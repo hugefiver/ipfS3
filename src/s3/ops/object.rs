@@ -441,32 +441,6 @@ fn capture_publication_decision(
         .map_err(Into::into)
 }
 
-/// Validate before admission, then capture again with the actual guard ID.
-/// The provisional ID is never stored; only the second capture may be published.
-pub(crate) const PREFLIGHT_MUTATION_ID: &str = "preflight";
-
-pub(crate) fn verify_publication_preflight(
-    expected: &(PublicationPolicy, ExtensionDecision),
-    actual: &(PublicationPolicy, ExtensionDecision),
-) -> S3Result<()> {
-    let (expected_policy, expected_decision) = expected;
-    let (policy, decision) = actual;
-    if expected_policy != policy
-        || expected_decision.effect != decision.effect
-        || expected_decision.warning != decision.warning
-        || expected_decision.legacy_unknown != decision.legacy_unknown
-        || expected_decision.control != decision.control
-        || expected_decision.effective_intents != decision.effective_intents
-        || expected_decision.origin.principal_id != decision.origin.principal_id
-    {
-        return Err(s3s::s3_error!(
-            InternalError,
-            "pinning decision changed during content admission"
-        ));
-    }
-    Ok(())
-}
-
 fn decided_publish<'a>(state: &'a AppState, decision: &'a ExtensionDecision) -> DecidedPublish<'a> {
     DecidedPublish {
         decision,
@@ -505,8 +479,7 @@ fn inherited_unexecuted_decision(
         .filter(|tag| !tag.key.starts_with("ipfs-s3:"))
         .cloned()
         .collect();
-    let (automatic, _) =
-        capture_publication_decision(state, bucket, key, &ordinary, principal, mutation_id)?;
+    let automatic = evaluate_publication_policy(state, bucket, key, &ordinary)?;
     let policy = PublicationPolicy {
         tags: tags.to_vec(),
         leases: automatic.leases,
@@ -911,38 +884,20 @@ pub async fn put_object(
         .body
         .ok_or_else(|| s3s::s3_error!(IncompleteBody, "request body is missing"))?;
 
-    let preflight =
-        capture_publication_decision(state, bucket, key, &tags, &origin, PREFLIGHT_MUTATION_ID)?;
+    let mutation_id = uuid::Uuid::new_v4().to_string();
+    let (policy, decision) =
+        capture_publication_decision(state, bucket, key, &tags, &origin, &mutation_id)?;
 
-    let mutation_guard = crate::store::import::ownership::admit_content_mutation(
+    let mutation_guard = crate::store::import::ownership::admit_content_mutation_with_id(
         db,
         bucket,
         key,
+        &mutation_id,
         None,
         crate::import::SupersedeReason::PutObject,
         chrono::Utc::now(),
     )
     .await?;
-
-    let captured = match capture_publication_decision(
-        state,
-        bucket,
-        key,
-        &tags,
-        &origin,
-        &mutation_guard.mutation_id,
-    )
-    .and_then(|captured| {
-        verify_publication_preflight(&preflight, &captured)?;
-        Ok(captured)
-    }) {
-        Ok(captured) => captured,
-        Err(error) => {
-            crate::store::import::ownership::release_standard_mutation(db, &mutation_guard).await?;
-            return Err(error);
-        }
-    };
-    let (policy, decision) = captured;
 
     crate::store::import::ownership::run_mutation(db, &mutation_guard.clone(), |lease| async move {
         // Wrap the body with a byte counter so we can record the plaintext size.
@@ -1571,7 +1526,8 @@ pub async fn copy_object(
     } else {
         None
     };
-    let capture = |mutation_id: &str| match inherited.clone() {
+    let mutation_id = uuid::Uuid::new_v4().to_string();
+    let (policy, decision) = match inherited {
         Some(inherited) => inherited_unexecuted_decision(
             state,
             dst_bucket,
@@ -1579,35 +1535,28 @@ pub async fn copy_object(
             &tags,
             inherited,
             &principal,
-            mutation_id,
+            &mutation_id,
         ),
-        None => {
-            capture_publication_decision(state, dst_bucket, dst_key, &tags, &principal, mutation_id)
-        }
-    };
-    let preflight = capture(PREFLIGHT_MUTATION_ID)?;
+        None => capture_publication_decision(
+            state,
+            dst_bucket,
+            dst_key,
+            &tags,
+            &principal,
+            &mutation_id,
+        ),
+    }?;
 
-    let mutation_guard = crate::store::import::ownership::admit_content_mutation(
+    let mutation_guard = crate::store::import::ownership::admit_content_mutation_with_id(
         db,
         dst_bucket,
         dst_key,
+        &mutation_id,
         None,
         crate::import::SupersedeReason::CopyObject,
         chrono::Utc::now(),
     )
     .await?;
-
-    let captured = capture(&mutation_guard.mutation_id).and_then(|captured| {
-        verify_publication_preflight(&preflight, &captured)?;
-        Ok(captured)
-    });
-    let (policy, decision) = match captured {
-        Ok(captured) => captured,
-        Err(error) => {
-            crate::store::import::ownership::release_standard_mutation(db, &mutation_guard).await?;
-            return Err(error);
-        }
-    };
 
     crate::store::import::ownership::run_mutation(db, &mutation_guard.clone(), |lease| async move {
         let verified_source_fingerprint = match source_sse_c_authentication {

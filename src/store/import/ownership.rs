@@ -700,18 +700,38 @@ pub async fn admit_content_mutation<C: ConnectionTrait + TransactionTrait>(
     reason: SupersedeReason,
     now: DateTime<Utc>,
 ) -> AppResult<StandardMutationGuard> {
-    let mut guards = admit_content_mutations(
+    admit_content_mutation_with_id(
         db,
         bucket_name,
-        &[key.to_owned()],
+        key,
+        &uuid::Uuid::new_v4().to_string(),
         excluding_job,
         reason,
         now,
     )
-    .await?;
-    guards.pop().ok_or_else(|| {
-        AppError::Internal("content admission returned no mutation guard".to_owned())
-    })
+    .await
+}
+
+pub(crate) async fn admit_content_mutation_with_id<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    bucket_name: &str,
+    key: &str,
+    mutation_id: &str,
+    excluding_job: Option<&str>,
+    reason: SupersedeReason,
+    now: DateTime<Utc>,
+) -> AppResult<StandardMutationGuard> {
+    admit_content_mutations_with_ids(
+        db,
+        bucket_name,
+        BTreeMap::from([(key.to_owned(), mutation_id.to_owned())]),
+        excluding_job,
+        reason,
+        now,
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| AppError::Internal("content admission returned no mutation guard".to_owned()))
 }
 
 /// Tries to admit a lifecycle mutation without superseding an in-flight import
@@ -875,12 +895,26 @@ pub async fn admit_content_mutations<C: ConnectionTrait + TransactionTrait>(
     reason: SupersedeReason,
     now: DateTime<Utc>,
 ) -> AppResult<Vec<StandardMutationGuard>> {
+    let mut mutation_ids = BTreeMap::new();
+    for key in keys {
+        mutation_ids
+            .entry(key.clone())
+            .or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    }
+    admit_content_mutations_with_ids(db, bucket_name, mutation_ids, excluding_job, reason, now)
+        .await
+}
+
+async fn admit_content_mutations_with_ids<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    bucket_name: &str,
+    mutation_ids: BTreeMap<String, String>,
+    excluding_job: Option<&str>,
+    reason: SupersedeReason,
+    now: DateTime<Utc>,
+) -> AppResult<Vec<StandardMutationGuard>> {
     let bucket_name = bucket_name.to_owned();
-    let keys = keys.iter().cloned().collect::<BTreeSet<_>>();
-    let mutation_ids = keys
-        .iter()
-        .map(|key| (key.clone(), uuid::Uuid::new_v4().to_string()))
-        .collect::<BTreeMap<_, _>>();
+    let keys = mutation_ids.keys().cloned().collect::<BTreeSet<_>>();
     let excluding_job = excluding_job.map(str::to_owned);
     for retry in 0..=MAX_OWNERSHIP_TRANSACTION_RETRIES {
         let bucket_name = bucket_name.clone();
@@ -961,10 +995,33 @@ pub async fn admit_content_and_prefix_mutation<C: ConnectionTrait + TransactionT
     reason: SupersedeReason,
     now: DateTime<Utc>,
 ) -> AppResult<StandardMutationGuard> {
+    admit_content_and_prefix_mutation_with_id(
+        db,
+        bucket_name,
+        key,
+        prefix,
+        &uuid::Uuid::new_v4().to_string(),
+        reason,
+        now,
+    )
+    .await
+}
+
+pub(crate) async fn admit_content_and_prefix_mutation_with_id<
+    C: ConnectionTrait + TransactionTrait,
+>(
+    db: &C,
+    bucket_name: &str,
+    key: &str,
+    prefix: &str,
+    mutation_id: &str,
+    reason: SupersedeReason,
+    now: DateTime<Utc>,
+) -> AppResult<StandardMutationGuard> {
     let bucket_name = bucket_name.to_owned();
     let key = key.to_owned();
     let prefix = prefix.to_owned();
-    let mutation_id = uuid::Uuid::new_v4().to_string();
+    let mutation_id = mutation_id.to_owned();
     for retry in 0..=MAX_OWNERSHIP_TRANSACTION_RETRIES {
         let bucket_name = bucket_name.clone();
         let key = key.clone();

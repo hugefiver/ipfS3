@@ -920,28 +920,22 @@ impl DecompressZipRoute {
 
         let root_enabled = controls.root.enabled();
         let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
-        let capture = |mutation_id: &str| {
-            let intent = crate::pinning::zip_policy::capture_zip_intent(
-                self.state.pinning.effective_config(),
-                self.state.pinning.decompress_zip_config(),
-                self.state.pinning.control_mode(),
-                crate::pinning::zip_policy::ZipCaptureContext {
-                    bucket: &parsed.bucket,
-                    source_key: &parsed.key,
-                    target_prefix: &parsed.target_prefix,
-                    tags: &tags,
-                },
-                &controls,
-                DecisionOrigin::new(&principal, mutation_id),
-            )
-            .map_err(|_| invalid_pinning_argument("invalid ZIP intent capture"))?;
-            let decision = intent.source_decision().clone();
-            let policy = decision
-                .replay_policy(tags.clone())
-                .map_err(invalid_pinning_argument)?;
-            Ok::<_, s3s::S3Error>(((policy, decision), intent))
-        };
-        let preflight = capture(crate::s3::ops::object::PREFLIGHT_MUTATION_ID)?;
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let zip_intent = crate::pinning::zip_policy::capture_zip_intent(
+            self.state.pinning.effective_config(),
+            self.state.pinning.decompress_zip_config(),
+            self.state.pinning.control_mode(),
+            crate::pinning::zip_policy::ZipCaptureContext {
+                bucket: &parsed.bucket,
+                source_key: &parsed.key,
+                target_prefix: &parsed.target_prefix,
+                tags: &tags,
+            },
+            &controls,
+            DecisionOrigin::new(&principal, &batch_id),
+        )
+        .map_err(|_| invalid_pinning_argument("invalid ZIP intent capture"))?;
+        let warning = zip_intent.source_decision().warning;
 
         let content_type = req
             .headers
@@ -950,36 +944,22 @@ impl DecompressZipRoute {
             .map(str::to_owned);
         let metadata = crate::s3::ops::object::extract_custom_metadata(&req.headers);
 
-        let mutation_guard = crate::store::import::ownership::admit_content_and_prefix_mutation(
-            self.state.store.db(),
-            &parsed.bucket,
-            &parsed.key,
-            &parsed.target_prefix,
-            crate::import::SupersedeReason::DecompressZip,
-            chrono::Utc::now(),
-        )
-        .await?;
-        let ((_, decision), zip_intent) =
-            match capture(&mutation_guard.mutation_id).and_then(|captured| {
-                crate::s3::ops::object::verify_publication_preflight(&preflight.0, &captured.0)?;
-                Ok(captured)
-            }) {
-                Ok(captured) => captured,
-                Err(error) => {
-                    crate::store::import::ownership::release_standard_mutation(
-                        self.state.store.db(),
-                        &mutation_guard,
-                    )
-                    .await?;
-                    return Err(error);
-                }
-            };
+        let mutation_guard =
+            crate::store::import::ownership::admit_content_and_prefix_mutation_with_id(
+                self.state.store.db(),
+                &parsed.bucket,
+                &parsed.key,
+                &parsed.target_prefix,
+                &batch_id,
+                crate::import::SupersedeReason::DecompressZip,
+                chrono::Utc::now(),
+            )
+            .await?;
 
         crate::store::import::ownership::run_mutation(
             self.state.store.db(),
             &mutation_guard.clone(),
             |lease| async move {
-                let batch_id = mutation_guard.mutation_id.clone();
                 let mut admission = legacy_batch_admission(
                     "direct",
                     &batch_id,
@@ -1127,9 +1107,7 @@ impl DecompressZipRoute {
                     http::HeaderValue::from_str(&format!("\"{}\"", archive.cid)).unwrap(),
                 );
                 insert_version_id_header(&mut headers, publication_result.version_id.as_deref())?;
-                headers.extend(crate::s3::ops::object::pin_warning_headers(
-                    decision.warning,
-                ));
+                headers.extend(crate::s3::ops::object::pin_warning_headers(warning));
                 insert_root_headers(&mut headers, &self.state, &batch_id).await;
                 if parsed.return_result_xml {
                     let result = crate::zip::response::DecompressZipResult {
