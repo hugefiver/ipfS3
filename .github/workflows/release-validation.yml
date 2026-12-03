@@ -350,6 +350,9 @@ jobs:
             throw "Unexpected fresh schema migration markers: $($actualMigrations -join ', ')"
           }
 
+      - name: Run Nginx request retry regression
+        run: node --test tests/nginx-retry.mjs
+
       - name: Run direct cross-replica acceptance
         run: cargo test --test multi_gateway multi_gateway_cross_replica_contract -- --ignored --exact --nocapture --test-threads=1
 
