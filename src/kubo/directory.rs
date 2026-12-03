@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use http_body_util::BodyExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -26,7 +27,8 @@ const MAX_DEPTH: usize = 64;
 const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024;
 const BUILD_DEADLINE: Duration = Duration::from_secs(300);
 const DIRECTORY_DATA: &[u8] = &[0x08, 0x01]; // protobuf UnixFS Data { Type: Directory (1) }
-static BUILD_SLOTS: Semaphore = Semaphore::const_new(4);
+const BUILD_CONCURRENCY: usize = 4;
+static BUILD_SLOTS: Semaphore = Semaphore::const_new(BUILD_CONCURRENCY);
 
 /// One final published file, with its relative path and original CID.
 /// Duplicate winners must be resolved by the caller before invoking this builder.
@@ -267,25 +269,11 @@ async fn build(
 
     // Kubo must actually resolve every original leaf by its path; a complete
     // local root alone cannot establish the requested mapping of names to CIDs.
-    for file in files {
-        let expected = parse_cid(&file.cid).expect("file CID validated during construction");
-        let path = format!("/ipfs/{root_cid}/{}", file.path);
-        let url = rpc_url(kubo, "resolve", &[("arg", &path)])?;
-        let resolved: ResolveResponse = {
-            let _slot = acquire_slot(cancel).await?;
-            rpc_json(kubo, kubo.http().post(url), cancel).await?
-        };
-        let terminal = resolved
-            .path
-            .strip_prefix("/ipfs/")
-            .filter(|suffix| !suffix.contains('/'))
-            .ok_or_else(|| AppError::kubo_rpc_detail("invalid Kubo directory path resolution"))?;
-        if parse_cid(terminal)? != expected {
-            return Err(DirectoryBuildError::Kubo(AppError::kubo_rpc_detail(
-                "Kubo directory path did not resolve to the original CID",
-            )));
-        }
-    }
+    stream::iter(0..files.len())
+        .map(|i| resolve_leaf(kubo, &root_cid, &files[i], cancel))
+        .buffer_unordered(BUILD_CONCURRENCY)
+        .try_collect::<()>()
+        .await?;
     let local_residency = {
         let _slot = acquire_slot(cancel).await?;
         tokio::select! {
@@ -297,6 +285,30 @@ async fn build(
         cid: root_cid,
         local_residency,
     }))
+}
+
+async fn resolve_leaf(
+    kubo: &KuboClient,
+    root_cid: &str,
+    file: &DirectoryFile,
+    cancel: &CancellationToken,
+) -> BuildResult<()> {
+    let expected = parse_cid(&file.cid).expect("file CID validated during construction");
+    let path = format!("/ipfs/{root_cid}/{}", file.path);
+    let url = rpc_url(kubo, "resolve", &[("arg", &path)])?;
+    let _slot = acquire_slot(cancel).await?;
+    let resolved: ResolveResponse = rpc_json(kubo, kubo.http().post(url), cancel).await?;
+    let terminal = resolved
+        .path
+        .strip_prefix("/ipfs/")
+        .filter(|suffix| !suffix.contains('/'))
+        .ok_or_else(|| AppError::kubo_rpc_detail("invalid Kubo directory path resolution"))?;
+    if parse_cid(terminal)? != expected {
+        return Err(DirectoryBuildError::Kubo(AppError::kubo_rpc_detail(
+            "Kubo directory path did not resolve to the original CID",
+        )));
+    }
+    Ok(())
 }
 
 async fn acquire_slot(cancel: &CancellationToken) -> BuildResult<SemaphorePermit<'static>> {
