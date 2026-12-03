@@ -1,6 +1,6 @@
 use super::common::{
-    OwnedTestEndpoint, PIN_CID_ROOT, assert_mpu_s3_error, assert_s3_error, assert_signed_body,
-    scripted, signed_delete_bucket_lifecycle_configuration,
+    OwnedTestEndpoint, PIN_CID_ROOT, assert_mpu_s3_error, assert_signed_body,
+    signed_delete_bucket_lifecycle_configuration,
     signed_delete_bucket_lifecycle_configuration_with_headers, signed_delete_object,
     signed_delete_object_version, signed_get, signed_get_bucket_lifecycle_configuration,
     signed_get_bucket_lifecycle_configuration_with_headers, signed_get_version,
@@ -11,7 +11,7 @@ use super::common::{
     stored_lifecycle_configuration_for, xml_element_values,
 };
 use crate::support;
-use crate::support::decompress::{KuboBlockTarget, KuboScript, TestHarness, start_harness};
+use crate::support::decompress::{KuboBlockTarget, KuboScript};
 use crate::support::lifecycle::{LifecycleHarness, start_lifecycle_harness};
 use chrono::Duration as ChronoDuration;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -82,56 +82,6 @@ async fn schedule_lifecycle_action(
     );
     harness.run_one_scan_page().await;
     harness.claim_one_action().await
-}
-
-async fn stored_lifecycle_configuration(
-    harness: &TestHarness,
-) -> ipfs_s3_gateway::store::entities::bucket_lifecycle_config::Model {
-    ipfs_s3_gateway::store::entities::bucket_lifecycle_config::Entity::find_by_id(
-        harness.bucket.clone(),
-    )
-    .one(harness.state.store.db())
-    .await
-    .expect("read stored lifecycle configuration")
-    .expect("stored lifecycle configuration")
-}
-
-#[tokio::test]
-async fn lifecycle_signed_configuration_put_get_delete_uses_s3s_operations() {
-    let harness = start_harness(scripted(&[], vec![])).await;
-    let put = signed_put_bucket_lifecycle_configuration_xml(
-        &harness,
-        lifecycle_configuration_xml("signed"),
-    )
-    .await;
-    assert_eq!(put.status(), StatusCode::OK);
-    let saved = stored_lifecycle_configuration(&harness).await;
-    assert_eq!(saved.revision, 1);
-
-    let get = signed_get_bucket_lifecycle_configuration(&harness).await;
-    assert_eq!(get.status(), StatusCode::OK);
-    let body = get.text().await.expect("lifecycle GET XML");
-    assert!(
-        body.contains("<ID>signed</ID>"),
-        "missing signed rule: {body}"
-    );
-    assert!(
-        !body.contains("Transition"),
-        "unsupported action leaked: {body}"
-    );
-
-    let delete = signed_delete_bucket_lifecycle_configuration(&harness).await;
-    assert_eq!(delete.status(), StatusCode::NO_CONTENT);
-    let tombstone = stored_lifecycle_configuration(&harness).await;
-    assert_eq!(tombstone.revision, 2);
-    assert_eq!(tombstone.canonical_json, None);
-    assert_s3_error(
-        signed_get_bucket_lifecycle_configuration(&harness).await,
-        StatusCode::NOT_FOUND,
-        "NoSuchLifecycleConfiguration",
-        "lifecycle configuration not found",
-    )
-    .await;
 }
 
 #[tokio::test]

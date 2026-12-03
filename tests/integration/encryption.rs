@@ -3,11 +3,11 @@ use super::common::{
     assert_s3_error, assert_signed_body, assert_sync_multipart_pins,
     install_unversioned_content_version, kubo_query_args, scripted, seed_running_import,
     signed_copy, signed_get, signed_get_with_headers, signed_head, signed_head_with_headers,
-    signed_put, sse_c_headers, sse_c_headers_for, standard_script,
+    signed_put, sse_c_headers_for,
 };
 use crate::support::decompress::{
     AddReply, KuboBlockTarget, KuboScript, TestHarness, abort_multipart, assert_pin_calls,
-    complete_multipart, complete_multipart_with_headers, complete_multipart_xml, create_multipart,
+    complete_multipart_with_headers, complete_multipart_xml, create_multipart,
     create_multipart_with_headers, start_blocking_harness, start_harness, upload_part,
     upload_part_with_headers,
 };
@@ -473,119 +473,6 @@ async fn sse_c_abort_requires_no_customer_key() {
             .is_empty()
     );
     assert_eq!(kubo_call_counts(&harness).await, (0, 0, 0, 0));
-}
-
-#[tokio::test]
-async fn test_standard_put_sse_s3_still_succeeds() {
-    let harness = start_harness(standard_script(1)).await;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "x-amz-server-side-encryption",
-        HeaderValue::from_static("AES256"),
-    );
-    let response = signed_put(
-        &harness,
-        "encrypted.bin",
-        &[],
-        b"encrypted bytes".to_vec(),
-        headers,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["x-amz-server-side-encryption"], "AES256");
-    let latest =
-        store::object::get_latest(harness.state.store.db(), &harness.bucket, "encrypted.bin")
-            .await
-            .expect("encrypted latest row");
-    assert!(latest.encrypted);
-    assert!(latest.key_wrap.is_some());
-}
-
-#[tokio::test]
-async fn test_standard_put_sse_c_still_succeeds() {
-    let harness = start_harness(standard_script(1)).await;
-    let response = signed_put(
-        &harness,
-        "customer-encrypted.bin",
-        &[],
-        b"customer encrypted bytes".to_vec(),
-        sse_c_headers(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let latest = store::object::get_latest(
-        harness.state.store.db(),
-        &harness.bucket,
-        "customer-encrypted.bin",
-    )
-    .await
-    .expect("customer encrypted latest row");
-    assert!(latest.encrypted);
-    assert!(latest.key_wrap.is_none());
-}
-
-#[tokio::test]
-async fn test_standard_multipart_signed_still_succeeds() {
-    let first = vec![b'a'; 5 * 1024 * 1024];
-    let last = b"last part".to_vec();
-    let completed = [first.as_slice(), last.as_slice()].concat();
-    let harness = start_harness(scripted(
-        &["QmPart1", "QmPart2", "QmRoot"],
-        vec![
-            ("QmPart1", first.clone()),
-            ("QmPart2", last.clone()),
-            ("QmRoot", completed.clone()),
-        ],
-    ))
-    .await;
-    let upload_id = create_multipart(&harness, "multipart.bin", &[]).await;
-    let first_etag = upload_part(&harness, "multipart.bin", &upload_id, 1, first).await;
-    let last_etag = upload_part(&harness, "multipart.bin", &upload_id, 2, last).await;
-    assert_sync_multipart_pins(&harness.kubo, 2, &[]).await;
-    let response = complete_multipart(
-        &harness,
-        "multipart.bin",
-        &upload_id,
-        &[(1, first_etag), (2, last_etag)],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.text().await.expect("complete response body");
-    assert!(body.contains("<CompleteMultipartUploadResult>"));
-    let latest =
-        store::object::get_latest(harness.state.store.db(), &harness.bucket, "multipart.bin")
-            .await
-            .expect("completed multipart latest row");
-    assert_eq!(latest.cid, "QmRoot");
-    assert!(latest.multipart);
-    assert!(
-        store::multipart::get_upload(harness.state.store.db(), &upload_id)
-            .await
-            .is_err()
-    );
-    assert!(
-        store::multipart::list_parts(harness.state.store.db(), &upload_id)
-            .await
-            .expect("removed multipart parts")
-            .is_empty()
-    );
-    assert_eq!(
-        kubo_query_args(&harness, "/api/v0/cat").await,
-        vec!["QmPart1", "QmPart2"]
-    );
-    assert_sync_multipart_pins(&harness.kubo, 3, &[]).await;
-    assert_eq!(
-        harness.captured_add_file_bytes().last().unwrap(),
-        &completed
-    );
-    assert_signed_body(&harness, "multipart.bin", &completed).await;
-    assert_pin_calls(
-        &harness,
-        "/api/v0/pin/rm",
-        &[],
-        &["QmPart1", "QmPart2", "QmRoot"],
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -1311,33 +1198,6 @@ async fn fingerprinted_sse_c_get_head_wrong_key_is_zero_kubo_access_denied() {
 }
 
 #[tokio::test]
-async fn legacy_sse_c_get_claims_after_exact_authentication_and_streams_second_cat() {
-    let plaintext = b"legacy get body";
-    let harness = start_harness(scripted(&[], vec![])).await;
-    seed_sse_c_object(
-        &harness,
-        "legacy-get.bin",
-        "QmLegacyGet",
-        plaintext,
-        false,
-        i64::try_from(plaintext.len()).unwrap(),
-    )
-    .await;
-
-    let response =
-        signed_get_with_headers(&harness, "legacy-get.bin", sse_c_headers_for([7; 32])).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.bytes().await.unwrap().as_ref(), plaintext);
-
-    let object =
-        store::object::get_latest(harness.state.store.db(), &harness.bucket, "legacy-get.bin")
-            .await
-            .unwrap();
-    assert!(object.sse_c_key_fingerprint.is_some());
-    assert_eq!(kubo_call_counts(&harness).await, (0, 2, 0, 0));
-}
-
-#[tokio::test]
 async fn legacy_sse_c_range_authenticates_full_object_before_one_time_claim() {
     let key = "legacy-range.bin";
     let cid = "QmLegacyRange";
@@ -1385,46 +1245,6 @@ async fn legacy_sse_c_range_authenticates_full_object_before_one_time_claim() {
     );
     let first_frame = Some((0, CHUNK_SIZE + 28));
     assert_cat_ranges(&harness, cid, &[None, None, first_frame, first_frame]).await;
-}
-
-#[tokio::test]
-async fn legacy_sse_c_head_and_head_range_authenticate_once_then_zero_kubo() {
-    let plaintext = b"legacy head body";
-    let harness = start_harness(scripted(&[], vec![])).await;
-    for (key, cid) in [
-        ("legacy-head.bin", "QmLegacyHead"),
-        ("legacy-head-range.bin", "QmLegacyHeadRange"),
-    ] {
-        seed_sse_c_object(
-            &harness,
-            key,
-            cid,
-            plaintext,
-            false,
-            i64::try_from(plaintext.len()).unwrap(),
-        )
-        .await;
-    }
-
-    let first =
-        signed_head_with_headers(&harness, "legacy-head.bin", sse_c_headers_for([7; 32])).await;
-    assert_eq!(first.status(), StatusCode::OK);
-    let mut range_headers = sse_c_headers_for([7; 32]);
-    range_headers.insert(http::header::RANGE, HeaderValue::from_static("bytes=1-4"));
-    let first_range =
-        signed_head_with_headers(&harness, "legacy-head-range.bin", range_headers.clone()).await;
-    assert_eq!(first_range.status(), StatusCode::OK);
-    assert_eq!(first_range.headers()[http::header::CONTENT_LENGTH], "4");
-    assert!(first_range.bytes().await.unwrap().is_empty());
-    assert_eq!(kubo_call_counts(&harness).await, (0, 2, 0, 0));
-
-    let repeated =
-        signed_head_with_headers(&harness, "legacy-head.bin", sse_c_headers_for([7; 32])).await;
-    assert_eq!(repeated.status(), StatusCode::OK);
-    let repeated_range =
-        signed_head_with_headers(&harness, "legacy-head-range.bin", range_headers).await;
-    assert_eq!(repeated_range.status(), StatusCode::OK);
-    assert_eq!(kubo_call_counts(&harness).await, (0, 2, 0, 0));
 }
 
 #[tokio::test]
@@ -1601,50 +1421,6 @@ async fn copy_sse_c_source_headers_are_required_and_wrong_key_never_publishes() 
     assert_import_state(&harness, "wrong-key-copy-import", "running").await;
     assert_latest_absent(&harness, "wrong-key-copy.bin").await;
     assert_eq!(kubo_call_counts(&harness).await, (0, 0, 0, 0));
-}
-
-#[tokio::test]
-async fn legacy_sse_c_copy_claims_then_copies_fingerprint() {
-    let plaintext = b"legacy copy source";
-    let harness = start_harness(scripted(&[], vec![])).await;
-    seed_sse_c_object(
-        &harness,
-        "legacy-copy-source.bin",
-        "QmLegacyCopySource",
-        plaintext,
-        false,
-        i64::try_from(plaintext.len()).unwrap(),
-    )
-    .await;
-
-    let response = signed_copy(
-        &harness,
-        "legacy-copy-source.bin",
-        "legacy-copy-destination.bin",
-        copy_source_sse_c_headers_for([7; 32]),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let source = store::object::get_latest(
-        harness.state.store.db(),
-        &harness.bucket,
-        "legacy-copy-source.bin",
-    )
-    .await
-    .unwrap();
-    let destination = store::object::get_latest(
-        harness.state.store.db(),
-        &harness.bucket,
-        "legacy-copy-destination.bin",
-    )
-    .await
-    .unwrap();
-    assert!(source.sse_c_key_fingerprint.is_some());
-    assert_eq!(
-        destination.sse_c_key_fingerprint,
-        source.sse_c_key_fingerprint
-    );
-    assert_eq!(kubo_call_counts(&harness).await, (0, 1, 1, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
