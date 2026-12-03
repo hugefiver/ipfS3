@@ -12,7 +12,17 @@ use crate::{
 pub fn validate_and_canonicalize(
     input: CORSConfiguration,
 ) -> AppResult<CanonicalCorsConfiguration> {
-    let config = CanonicalCorsConfiguration {
+    let config = model_from_s3_configuration(input);
+    validate_model(&config)?;
+    Ok(config)
+}
+
+pub(crate) fn canonical_json_from_s3_configuration(input: CORSConfiguration) -> AppResult<String> {
+    canonical_json(&model_from_s3_configuration(input))
+}
+
+fn model_from_s3_configuration(input: CORSConfiguration) -> CanonicalCorsConfiguration {
+    CanonicalCorsConfiguration {
         rules: input
             .cors_rules
             .into_iter()
@@ -25,9 +35,7 @@ pub fn validate_and_canonicalize(
                 max_age_seconds: rule.max_age_seconds,
             })
             .collect(),
-    };
-    validate_model(&config)?;
-    Ok(config)
+    }
 }
 
 pub fn canonical_json(config: &CanonicalCorsConfiguration) -> AppResult<String> {

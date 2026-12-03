@@ -98,8 +98,7 @@ pub async fn put_bucket_cors(
         }
     }
 
-    let configuration = crate::cors::config::validate_and_canonicalize(input.cors_configuration)?;
-    let json = crate::cors::config::canonical_json(&configuration)?;
+    let json = crate::cors::config::canonical_json_from_s3_configuration(input.cors_configuration)?;
     crate::store::cors_config::put_configuration_for_owner(
         state.store.db(),
         &input.bucket,
