@@ -8,10 +8,10 @@ bind = "0.0.0.0:9000"
 
 # Optional per-caller limits on each gateway instance. Omitted limits are unlimited.
 # Set trusted_proxies to the addresses or CIDRs of your reverse proxies.
-# IPFS_S3_TRUST_PROXY_HEADERS=true is for proxy-only deployments: it trusts
-# client IP headers from any immediate peer. Block direct access and have the
-# proxy sanitize X-Forwarded-For and X-Real-IP, or clients can spoof their IP
-# and evade per-IP limits.
+# A nonempty trusted_proxies list always limits which immediate peers are trusted.
+# With no list, IPFS_S3_TRUST_PROXY_HEADERS=true accepts client IP headers from
+# any peer. Use this only behind a proxy that sanitizes these headers and blocks
+# direct access to the gateway.
 # [rate_limits]
 # trusted_proxies = ["127.0.0.1", "::1"]
 # At 8192 tracked anonymous IPs, new IPs receive SlowDown until idle entries are reclaimed.

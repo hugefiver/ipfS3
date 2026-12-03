@@ -148,8 +148,10 @@ Kubo, remote pinning providers, workers, S3 credentials, or an individual S3
 operation.
 
 The gateway binary accepts `--ready-probe` as its sole operational probe mode.
-It performs a bounded HTTP GET to `http://127.0.0.1:9000/ready`, with a
-two-second total request deadline, and exits zero only for status `200` and body
+It sends an HTTP GET directly to `/ready` on the effective S3 bind address, using
+the same address family's loopback address for wildcard binds (default
+`127.0.0.1:9000`). It uses no proxy and follows no redirects. The probe has a
+two-second total request deadline and exits zero only for status `200` and body
 `READY`; it exits nonzero for connection failure, timeout, any other status, or
 any other body. It starts no listener, workers, migrations, or normal gateway
 process in this mode. The production gateway healthcheck invokes that binary

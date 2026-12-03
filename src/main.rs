@@ -32,7 +32,6 @@ mod shutdown;
 mod telemetry;
 
 const READY_DEADLINE: Duration = Duration::from_secs(2);
-const READY_PROBE_URL: &str = "http://127.0.0.1:9000/ready";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunMode {
@@ -91,25 +90,40 @@ async fn ready_handler(State(state): State<Arc<AppState>>) -> Response {
 
 async fn ready_probe_url(url: &str, deadline: Duration) -> bool {
     let started = Instant::now();
-    let client = match reqwest::Client::builder().build() {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
         Ok(client) => client,
         Err(_) => return false,
     };
     matches!(
         tokio::time::timeout(deadline.saturating_sub(started.elapsed()), async {
-            let response = client.get(url).send().await.ok()?;
+            let mut response = client.get(url).send().await.ok()?;
             if response.status().as_u16() != 200 {
                 return Some(false);
             }
-            Some(response.text().await.ok()? == "READY")
+            let mut expected = b"READY".as_slice();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                expected = expected.strip_prefix(chunk.as_ref())?;
+            }
+            Some(expected.is_empty())
         })
         .await,
         Ok(Some(true))
     )
 }
 
-async fn ready_probe() -> bool {
-    ready_probe_url(READY_PROBE_URL, READY_DEADLINE).await
+fn probe_url(mut bind: SocketAddr) -> String {
+    if bind.ip().is_unspecified() {
+        bind.set_ip(if bind.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    format!("http://{bind}/ready")
 }
 
 async fn handle_s3_error(_err: HttpError) -> HttpResponse<S3Body> {
@@ -155,27 +169,25 @@ fn gateway_app_with_root_default(
     } else {
         app
     };
-    let app = app
-        .route("/health", get(health_check))
-        .route("/ready", get(ready_handler))
-        .with_state(state.clone());
     let app = s3::http::with_download_redirect(app, download_redirect)
         .layer(axum::middleware::from_fn(
             s3::http::bridge_chunked_content_length,
         ))
-        .layer(axum::middleware::from_fn(telemetry::record_request_status))
         .layer(axum::middleware::from_fn_with_state(
-            state,
+            state.clone(),
             ipfs_s3_gateway::cors::http::bucket_cors,
         ));
-    if let Some(metrics) = metrics {
+    let app = if let Some(metrics) = metrics {
         app.layer(axum::middleware::from_fn_with_state(
             metrics,
             telemetry::measure_s3,
         ))
     } else {
         app
-    }
+    };
+    app.route("/health", get(health_check))
+        .route("/ready", get(ready_handler).with_state(state))
+        .layer(axum::middleware::from_fn(telemetry::record_request_status))
 }
 
 async fn run_gateway() -> anyhow::Result<()> {
@@ -274,14 +286,15 @@ async fn run_gateway() -> anyhow::Result<()> {
         Ok(())
     };
     let workers = async move {
-        tokio::join!(
+        let (.., maintenance_result) = tokio::join!(
             pinning_worker.shutdown(shutdown::WORKER_GRACE),
             import_worker.shutdown(shutdown::WORKER_GRACE),
             lifecycle_worker.shutdown(shutdown::WORKER_GRACE),
             residency_backfill_worker.shutdown(shutdown::WORKER_GRACE),
-            zip_root_worker.shutdown(shutdown::WORKER_GRACE)
+            zip_root_worker.shutdown(shutdown::WORKER_GRACE),
+            maintenance,
         );
-        if let Err(error) = maintenance.await {
+        if let Err(error) = maintenance_result {
             let failure_class = if error.is_panic() {
                 "panic"
             } else {
@@ -298,6 +311,7 @@ async fn run_gateway() -> anyhow::Result<()> {
         signal.wait(),
         shutdown,
         workers,
+        async { participant.leave().await.map_err(std::io::Error::other) },
         shutdown::EXIT_BUDGET,
     )
     .await;
@@ -313,10 +327,7 @@ async fn run_gateway() -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
-    result?;
-    participant.leave().await?;
-
-    Ok(())
+    Ok(result?)
 }
 
 #[tokio::main]
@@ -343,13 +354,10 @@ async fn main() -> anyhow::Result<()> {
             println!("Database schema is current.");
             Ok(())
         }
-        RunMode::ReadyProbe => {
-            if ready_probe().await {
-                Ok(())
-            } else {
-                std::process::exit(1);
-            }
-        }
+        RunMode::ReadyProbe => match Config::load() {
+            Ok(cfg) if ready_probe_url(&probe_url(cfg.server.bind), READY_DEADLINE).await => Ok(()),
+            _ => std::process::exit(1),
+        },
     }
 }
 
@@ -439,13 +447,18 @@ mod tests {
         body: &'static str,
         delay: Duration,
     ) -> (String, JoinHandle<()>) {
-        let app = Router::new().route(
-            "/ready",
-            get(move || async move {
-                tokio::time::sleep(delay).await;
-                (status, body)
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/ready",
+                get(move || async move {
+                    tokio::time::sleep(delay).await;
+                    (status, body)
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { axum::response::Redirect::temporary("/ready") }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -547,10 +560,26 @@ mod tests {
         assert!(parse_run_mode(&["--ready-probe".to_owned(), "extra".to_owned()]).is_err());
     }
 
+    #[test]
+    fn probe_uses_the_bind_address_and_loopback_for_wildcards() {
+        for (bind, target) in [
+            ("0.0.0.0:9000", "127.0.0.1:9000"),
+            ("[::]:9010", "[::1]:9010"),
+            ("192.0.2.1:9001", "192.0.2.1:9001"),
+            ("[2001:db8::1]:9002", "[2001:db8::1]:9002"),
+        ] {
+            assert_eq!(
+                probe_url(bind.parse().unwrap()),
+                format!("http://{target}/ready")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ready_probe_requires_an_exact_ready_response_within_deadline() {
         let (url, server) = start_probe_server(StatusCode::OK, "READY", Duration::ZERO).await;
         assert!(ready_probe_url(&format!("{url}/ready"), Duration::from_millis(100)).await);
+        assert!(!ready_probe_url(&format!("{url}/redirect"), Duration::from_millis(100)).await);
         server.abort();
 
         let (url, server) =

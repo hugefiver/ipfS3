@@ -19,9 +19,15 @@ impl RateLimiter {
                 .iter()
                 .any(|net| net.contains(&ip) || (ip != canonical && net.contains(&canonical)))
         };
-        if !self.config.anonymous.applies_to(get_object)
-            || !(self.config.trust_proxy_headers || is_trusted(peer))
-        {
+        if !self.config.anonymous.applies_to(get_object) {
+            return peer;
+        }
+        let trust_peer = if self.config.trusted_proxies.is_empty() {
+            self.config.trust_proxy_headers
+        } else {
+            is_trusted(peer)
+        };
+        if !trust_peer {
             return peer;
         }
 

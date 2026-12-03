@@ -33,6 +33,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+Compose mounts the bundled [`config.docker.toml`](config.docker.toml). To use your own file, set `IPFS_S3_CONFIG_FILE` to its host path. To enable Cloudflare Tunnel, set `CLOUDFLARE_TUNNEL_TOKEN` and run `docker compose --profile tunnel up -d`.
+
 For production deployments, use [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (single gateway + PostgreSQL 18 + Kubo) or [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (two gateways behind Nginx sharing PostgreSQL + Kubo).
 
 An empty database is initialized on startup. Before starting this version against an older database, follow the [offline upgrade procedure](docs/database-storage.md#upgrade-an-existing-database).
@@ -80,7 +82,7 @@ Health endpoints on the S3 port:
 - `GET /health` — process liveness (`200 OK`)
 - `GET /ready` — database readiness (`200 READY` / `503 NOT READY`)
 
-CLI helpers: `--config-explain` prints the effective non-secret config; `--ready-probe` checks a running gateway's readiness.
+`--ready-probe` checks `/ready` at the configured S3 bind address, using loopback for a wildcard bind (default `127.0.0.1:9000`). It bypasses proxies and redirects and succeeds only on `200` with the exact body `READY` within two seconds. `--config-explain` prints the effective non-secret config.
 
 ## Key Design Trade-offs
 

@@ -64,9 +64,6 @@ pub(crate) async fn measure_s3(
     request: Request,
     next: Next,
 ) -> Response {
-    if matches!(request.uri().path(), "/health" | "/ready") {
-        return next.run(request).await;
-    }
     let method = request.method().clone();
     let started = Instant::now();
     let response = next.run(request).await;

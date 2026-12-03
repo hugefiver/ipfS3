@@ -31,6 +31,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+Compose 默认挂载仓库自带的 [`config.docker.toml`](config.docker.toml)。要使用自定义配置，请将 `IPFS_S3_CONFIG_FILE` 指向宿主机上的文件。要启用 Cloudflare Tunnel，请设置 `CLOUDFLARE_TUNNEL_TOKEN` 并运行 `docker compose --profile tunnel up -d`。
+
 生产环境可使用 [`docker-compose.postgres.yml`](docker-compose.postgres.yml)（单网关 + PostgreSQL 18 + Kubo）或 [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml)（Nginx 后双网关共享 PostgreSQL 与 Kubo）。
 
 空库在网关启动时自动初始化。已有旧版数据库时，请先按[离线升级步骤](docs/database-storage.md#upgrade-an-existing-database)处理，再启动此版本。
@@ -78,7 +80,7 @@ S3 端口自带健康检查接口：
 - `GET /health` — 进程存活检查（`200 OK`）
 - `GET /ready` — 数据库就绪检查（`200 READY` / `503 NOT READY`）
 
-命令行辅助参数：`--config-explain` 输出脱敏后的生效配置；`--ready-probe` 检查运行中网关的就绪状态。
+`--ready-probe` 向配置的 S3 监听地址请求 `/ready`；监听通配地址时使用相应的回环地址（默认 `127.0.0.1:9000`）。探针不使用代理或跟随重定向，仅在两秒内收到 `200` 且响应体恰为 `READY` 时成功。`--config-explain` 输出脱敏后的生效配置。
 
 ## 设计取舍
 

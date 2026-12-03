@@ -3,7 +3,7 @@ use std::{future::Future, io, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
-/// One deadline for HTTP drain AND workers, not successive per-phase budgets.
+/// One deadline for HTTP drain, workers and repository deregistration.
 /// Compose allows 40s so the application can enforce its own 30s deadline first.
 pub const EXIT_BUDGET: Duration = Duration::from_secs(30);
 pub const WORKER_GRACE: Duration = Duration::from_secs(25);
@@ -51,6 +51,7 @@ pub async fn drain(
     signal: impl Future<Output = io::Result<()>>,
     cancellation: CancellationToken,
     workers: impl Future<Output = ()>,
+    leave: impl Future<Output = io::Result<()>>,
     budget: Duration,
 ) -> io::Result<()> {
     tokio::pin!(server);
@@ -82,6 +83,7 @@ pub async fn drain(
         if let Some(error) = signal_error {
             return Err(error);
         }
+        leave.await?;
         tracing::info!("shutdown drain complete");
         Ok(())
     })

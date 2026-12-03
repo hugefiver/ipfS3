@@ -29,7 +29,12 @@ services:
       - "9000:9000"
     volumes:
       - gateway_data:/data
-      - ./config.docker.toml:/data/config.toml:ro
+      - type: bind
+        source: ${IPFS_S3_CONFIG_FILE:-./config.docker.toml}
+        target: /data/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       - IPFS_S3_CONFIG=/data/config.toml
       - IPFS_S3_TRUST_PROXY_HEADERS=${IPFS_S3_TRUST_PROXY_HEADERS:-false}
@@ -41,7 +46,7 @@ services:
       kubo:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "while read -r _ local _; do if [ \"$$local\" = \"00000000:2328\" ]; then exit 0; fi; done < /proc/net/tcp; exit 1"]
+      test: ["CMD", "/app/ipfs-s3-gateway", "--ready-probe"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -49,11 +54,12 @@ services:
     restart: unless-stopped
 
   cloudflared:
+    profiles: ["tunnel"]
     image: cloudflare/cloudflared:latest
     container_name: ipfs-s3-cloudflared
     command: tunnel --no-autoupdate run
     environment:
-      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
     depends_on:
       gateway:
         condition: service_healthy

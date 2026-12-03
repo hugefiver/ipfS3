@@ -247,6 +247,7 @@ impl Default for DecompressZipConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 pub struct LifecycleWorkerConfig {
     pub poll_interval_ms: u64,
     pub scan_page_size: u64,
@@ -714,6 +715,14 @@ mod tests {
             let limiter = crate::rate_limit::RateLimiter::new(cfg.rate_limits.clone()).unwrap();
             assert_eq!(limiter.anonymous_client_ip(peer, &headers, false), expected);
         }
+        cfg.rate_limits.trusted_proxies = vec!["192.0.2.0/24".parse().unwrap()];
+        let direct = "198.51.100.42".parse().unwrap();
+        for enabled in [false, true] {
+            cfg.rate_limits.trust_proxy_headers = enabled;
+            let limiter = crate::rate_limit::RateLimiter::new(cfg.rate_limits.clone()).unwrap();
+            assert_eq!(limiter.anonymous_client_ip(peer, &headers, false), client);
+            assert_eq!(limiter.anonymous_client_ip(direct, &headers, false), direct);
+        }
         assert!(
             cfg.apply_env_overrides(
                 |name| (name == "IPFS_S3_TRUST_PROXY_HEADERS").then(|| "bad".into())
@@ -924,7 +933,10 @@ mod tests {
 
     #[test]
     fn lifecycle_worker_environment_overrides_all_settings() {
-        let mut config = Config::build_default();
+        let mut config: Config = toml::from_str("[lifecycle]\nscan_page_size = 42").unwrap();
+        assert_eq!(config.lifecycle.scan_page_size, 42);
+        assert_eq!(config.lifecycle.worker_concurrency, 4);
+        config.lifecycle.validate().unwrap();
         config
             .apply_env_overrides(|name| {
                 let value = match name {

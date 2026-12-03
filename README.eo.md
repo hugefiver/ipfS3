@@ -31,6 +31,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+Compose muntas la inkluzivitan dosieron [`config.docker.toml`](config.docker.toml). Por uzi propran dosieron, agordu `IPFS_S3_CONFIG_FILE` al ĝia vojo en la gastiga sistemo. Por ebligi Cloudflare Tunnel, agordu `CLOUDFLARE_TUNNEL_TOKEN` kaj rulu `docker compose --profile tunnel up -d`.
+
 Por produkta uzo, vidu [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (unu kluzo + PostgreSQL 18 + Kubo) aŭ [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (du kluzoj malantaŭ Nginx kun komuna PostgreSQL kaj Kubo).
 
 La kluzo pravalorizas malplenan datumbazon ĉe starto. Antaŭ ol startigi ĉi tiun version kun pli malnova datumbazo, sekvu la [eksterretan ĝisdatigan proceduron](docs/database-storage.md#upgrade-an-existing-database).
@@ -78,7 +80,7 @@ Sano-kontrolaj finpunktoj sur la S3-pordo:
 - `GET /health` — proceza viveco (`200 OK`)
 - `GET /ready` — datumbaza preteco (`200 READY` / `503 NOT READY`)
 
-Komandliniaj helpiloj: `--config-explain` montras la efektivan sensekretan agordon; `--ready-probe` kontrolas pretecon de ruliĝanta kluzo.
+`--ready-probe` kontrolas `/ready` ĉe la agordita S3-aŭskulta adreso. Se la kluzo aŭskultas ĉe ĉiuj interfacoj, la kontrolo uzas la lokan bukloadreson (defaŭlte `127.0.0.1:9000`). Ĝi ne uzas prokurilon nek sekvas alidirektojn, kaj sukcesas nur se ĝi ricevas `200` kun la preciza korpo `READY` ene de du sekundoj. `--config-explain` montras la efektivan sensekretan agordon.
 
 ## Ĉefaj Dezajnaj Kompromisoj
 

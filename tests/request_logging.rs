@@ -35,6 +35,8 @@ fn request_diagnostics_are_safe_under_all_supported_filter_levels() {
         "info",
         "debug",
         "trace",
+        "warn",
+        "off",
         "s3s=trace,s3s::service=trace,hyper=trace,reqwest=trace",
         "ipfs_s3_gateway=trace,s3s=trace,s3s::service=trace,hyper=trace,reqwest=trace",
     ] {
@@ -79,14 +81,18 @@ fn assert_safe_gateway_logs(rust_log: &str) {
     process.stop();
     let logs = read_logs(&stdout_path, &stderr_path);
 
-    assert!(
-        logs.matches("request completed").count() >= 2,
-        "safe request completion diagnostics missing for RUST_LOG={rust_log}"
-    );
-    assert!(
-        logs.contains("request_id") && logs.contains("status"),
-        "request id/status fields missing for RUST_LOG={rust_log}"
-    );
+    if matches!(rust_log, "warn" | "off") {
+        assert!(!logs.contains("request completed"), "RUST_LOG={rust_log}");
+    } else {
+        assert!(
+            logs.matches("request completed").count() >= 2,
+            "safe request completion diagnostics missing for RUST_LOG={rust_log}"
+        );
+        assert!(
+            logs.contains("request_id") && logs.contains("status"),
+            "request id/status fields missing for RUST_LOG={rust_log}"
+        );
+    }
     for sentinel in SENTINELS {
         assert!(
             !logs.contains(sentinel),
@@ -186,19 +192,35 @@ async fn prometheus_listener_counts_s3_through_cors_and_leaves_bucket_routable()
     let stderr = temp.path().join("stderr.log");
     let client = reqwest::Client::new();
     for enabled in [false, true] {
+        let address = reserve_loopback_address();
         let scrape = reserve_loopback_address();
         if enabled {
             fs::write(
                 temp.path().join("config.toml"),
-                format!("[metrics]\nbind = '{scrape}'\n"),
+                format!(
+                    "[server]\nbind = '0.0.0.0:{}'\n[metrics]\nbind = '{scrape}'\n",
+                    address.port()
+                ),
             )
             .unwrap();
         }
-        let address = reserve_loopback_address();
         let mut process =
             spawn_gateway(address, &temp, "warn", "sqlite::memory:", &stdout, &stderr);
         wait_until_listening(address, &mut process.0, &stdout, &stderr);
         let base = format!("http://{address}");
+        let mut probe = Command::new(env!("CARGO_BIN_EXE_ipfs-s3-gateway"));
+        probe
+            .arg("--ready-probe")
+            .env("IPFS_S3_CONFIG", temp.path().join("config.toml"))
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "");
+        if enabled {
+            probe.env_remove("IPFS_S3_BIND");
+        } else {
+            probe.env("IPFS_S3_BIND", address.to_string());
+        }
+        assert!(probe.status().unwrap().success());
         for method in [http::Method::PUT, http::Method::GET] {
             let list = method == http::Method::GET;
             let response = sigv4::send_sigv4(
@@ -220,16 +242,19 @@ async fn prometheus_listener_counts_s3_through_cors_and_leaves_bucket_routable()
         if !enabled {
             continue;
         }
-        for probe in ["health", "ready"] {
-            assert_eq!(
-                client
-                    .get(format!("{base}/{probe}"))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::OK
-            );
+        for (path, body) in [("health", "OK"), ("ready", "READY")] {
+            let url = format!("{base}/{path}");
+            let response = client.get(&url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), body);
+            // The S3 bridge rejects form uploads; probe routes reject the method itself.
+            let response = client
+                .post(&url)
+                .header("content-type", "multipart/form-data")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         }
         let cors = client
             .request(http::Method::OPTIONS, format!("{base}/metrics/private-key"))
