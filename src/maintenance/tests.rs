@@ -278,6 +278,51 @@ async fn partial_unpin_reopens_writes_and_defers_gc_until_reconciled() {
 }
 
 #[tokio::test]
+async fn unpin_and_gc_reuse_the_maintenance_connection_across_kubo_clones() {
+    use axum::{Router, extract::ConnectInfo, http::Uri};
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = peers.clone();
+    let app = Router::new().fallback(
+        move |ConnectInfo(peer): ConnectInfo<SocketAddr>, uri: Uri| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(peer);
+                match uri.path() {
+                    "/api/v0/pin/rm" => r#"{"Pins":[]}"#,
+                    "/api/v0/repo/gc" => "",
+                    path => panic!("unexpected RPC: {path}"),
+                }
+            }
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kubo = KuboClient::new(format!("http://{}", listener.local_addr().unwrap()));
+    let gc_kubo = kubo.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".to_owned();
+    crate::kubo::unpin_batch::remove(&kubo, &[cid])
+        .await
+        .unwrap();
+    cold::collect(&gc_kubo).await.unwrap();
+    server.abort();
+
+    let peers = peers.lock().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0], peers[1]);
+}
+
+#[tokio::test]
 #[ignore = "requires IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_shared_repo_window_and_gc() {
     postgres::with_schema(|db| scenario(db.clone(), db)).await;

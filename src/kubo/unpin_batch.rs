@@ -24,13 +24,11 @@ pub(crate) async fn remove(kubo: &KuboClient, cids: &[String]) -> AppResult<Hash
         .extend_pairs(cids.iter().map(|cid| ("arg", cid)))
         .append_pair("recursive", "true")
         .append_pair("timeout", "5s");
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(8))
-        .build()?;
-    let response = match client
+    let response = match kubo
+        .maintenance_http()
+        .await?
         .post(url)
+        .timeout(Duration::from_secs(8))
         .header(reqwest::header::TE, "trailers")
         .send()
         .await

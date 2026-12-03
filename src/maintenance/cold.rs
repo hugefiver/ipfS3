@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use http_body_util::BodyExt as _;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 use serde::Deserialize;
@@ -158,15 +156,10 @@ pub(super) async fn collect(kubo: &KuboClient) -> AppResult<()> {
         cid: String,
     }
 
-    // A redirect or retry can dispatch a second destructive POST in one window.
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(30))
-        // A large mark phase can run quietly for minutes before the first removal.
-        .build()?;
     let failed = || AppError::kubo_rpc_detail("Kubo repo GC did not complete successfully");
-    let response = client
+    let response = kubo
+        .maintenance_http()
+        .await?
         .post(format!(
             "{}/api/v0/repo/gc?stream-errors=true",
             kubo.base_url()

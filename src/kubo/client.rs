@@ -11,6 +11,7 @@ pub struct KuboClient {
     http: reqwest::Client,
     upload_http: reqwest::Client,
     download_http: reqwest::Client,
+    maintenance_http: std::sync::Arc<tokio::sync::OnceCell<reqwest::Client>>,
     stream_idle_timeout: std::time::Duration,
     local_reads_only: bool,
 }
@@ -57,6 +58,7 @@ impl KuboClient {
                 .read_timeout(download_idle_timeout)
                 .build()
                 .expect("failed to build reqwest download client"),
+            maintenance_http: std::sync::Arc::default(),
             stream_idle_timeout: download_idle_timeout,
             local_reads_only: false,
         }
@@ -104,6 +106,20 @@ impl KuboClient {
     /// arriving reqwest resets the deadline on every received frame.
     pub fn download_http(&self) -> &reqwest::Client {
         &self.download_http
+    }
+
+    /// A redirect or retry could dispatch a second destructive POST in one window.
+    /// GC can run quietly for minutes; batch unpin sets its own whole-request deadline.
+    pub(crate) async fn maintenance_http(&self) -> reqwest::Result<&reqwest::Client> {
+        self.maintenance_http
+            .get_or_try_init(|| async {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+            })
+            .await
     }
 
     /// Inter-frame liveness bound for Kubo RPC response streams.
