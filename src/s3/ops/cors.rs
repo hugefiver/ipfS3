@@ -26,8 +26,7 @@ pub async fn get_bucket_cors(
     )
     .await?
     .ok_or(AppError::NoSuchCorsConfiguration)?;
-    let configuration = crate::cors::config::from_canonical_json(&json)?;
-    let configuration = crate::cors::config::to_s3_configuration(&configuration);
+    let configuration = crate::cors::config::s3_configuration_from_canonical_json(&json)?;
 
     Ok(S3Response::new(GetBucketCorsOutput {
         cors_rules: Some(configuration.cors_rules),

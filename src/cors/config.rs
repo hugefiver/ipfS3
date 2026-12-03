@@ -55,11 +55,20 @@ pub fn from_canonical_json(raw: &str) -> AppResult<CanonicalCorsConfiguration> {
         .ok_or(AppError::CorruptCorsConfiguration)
 }
 
+pub(crate) fn s3_configuration_from_canonical_json(raw: &str) -> AppResult<CORSConfiguration> {
+    let config = from_canonical_json(raw)?;
+    Ok(project_s3_configuration(&config))
+}
+
 pub fn to_s3_configuration(config: &CanonicalCorsConfiguration) -> CORSConfiguration {
     if canonical_json(config).is_err() {
         return CORSConfiguration { cors_rules: vec![] };
     }
 
+    project_s3_configuration(config)
+}
+
+fn project_s3_configuration(config: &CanonicalCorsConfiguration) -> CORSConfiguration {
     CORSConfiguration {
         cors_rules: config
             .rules
@@ -132,7 +141,8 @@ mod tests {
     use s3s::dto::{CORSConfiguration, CORSRule};
 
     use super::{
-        canonical_json, from_canonical_json, to_s3_configuration, validate_and_canonicalize,
+        canonical_json, from_canonical_json, s3_configuration_from_canonical_json,
+        to_s3_configuration, validate_and_canonicalize,
     };
     use crate::{
         cors::{
@@ -266,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_json_enforces_the_exact_size_boundary() {
+    fn canonical_json_enforces_the_exact_size_boundary_on_reads_and_writes() {
         for (size, accepted) in [
             (MAX_CORS_CONFIGURATION_BYTES, true),
             (MAX_CORS_CONFIGURATION_BYTES + 1, false),
@@ -288,6 +298,21 @@ mod tests {
             assert_eq!(result.is_ok(), accepted);
             if let Ok(json) = result {
                 assert_eq!(json.len(), size);
+                let noncompact = format!("\n{json}");
+                let decoded = s3_configuration_from_canonical_json(&noncompact).unwrap();
+                assert_eq!(
+                    decoded.cors_rules[0].allowed_origins,
+                    config.rules[0].allowed_origins
+                );
+            } else {
+                let mut document = serde_json::to_value(&config).unwrap();
+                document["rules"][0].as_object_mut().unwrap().remove("id");
+                let stored = document.to_string();
+                assert!(stored.len() <= MAX_CORS_CONFIGURATION_BYTES);
+                assert!(matches!(
+                    s3_configuration_from_canonical_json(&stored),
+                    Err(AppError::CorruptCorsConfiguration)
+                ));
             }
         }
     }
