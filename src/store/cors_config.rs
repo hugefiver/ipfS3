@@ -75,13 +75,10 @@ pub async fn put_configuration_for_owner(
         Box::pin(async move {
             lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
             let now = database_now(txn).await?;
-            let previous = bucket_cors_config::Entity::find_by_id(bucket_name.clone())
-                .one(txn)
-                .await?;
             let model = bucket_cors_config::ActiveModel {
                 bucket: Set(bucket_name),
                 canonical_json: Set(canonical_json),
-                created_at: Set(previous.map_or(now, |configuration| configuration.created_at)),
+                created_at: Set(now),
                 updated_at: Set(now),
             };
             bucket_cors_config::Entity::insert(model)
@@ -118,7 +115,6 @@ pub async fn delete_configuration_for_owner(
     db.transaction(move |txn| {
         Box::pin(async move {
             lock_bucket_and_verify_owner(txn, &bucket_name, expected_owner.as_deref()).await?;
-            database_now(txn).await?;
             bucket_cors_config::Entity::delete_by_id(bucket_name)
                 .exec(txn)
                 .await?;
