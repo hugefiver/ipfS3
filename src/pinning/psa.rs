@@ -73,7 +73,7 @@ impl PsaClient {
             .bearer_auth(self.token.expose())
             .send()
             .await
-            .map_err(|error| self.transport_error(operation, &error))
+            .map_err(|error| self.transport_error(operation, &error, true))
     }
 
     async fn require_success(
@@ -134,7 +134,7 @@ impl PsaClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| self.transport_error(operation, &error))?
+            .map_err(|error| self.transport_error(operation, &error, false))?
         {
             let body_length = body
                 .len()
@@ -195,15 +195,27 @@ impl PsaClient {
         Some("provider reported pin failure".to_owned())
     }
 
-    fn transport_error(&self, operation: Operation, error: &reqwest::Error) -> ProviderError {
-        let class = if error.is_builder() {
-            ProviderErrorClass::Protocol
+    fn transport_error(
+        &self,
+        operation: Operation,
+        error: &reqwest::Error,
+        sending: bool,
+    ) -> ProviderError {
+        let builder = sending && error.is_builder();
+        let class = if builder {
+            match operation {
+                Operation::Submit => ProviderErrorClass::InvalidInput,
+                Operation::Unpin => ProviderErrorClass::Protocol,
+            }
+        } else if operation == Operation::Submit && sending && error.is_connect() {
+            // Without redirects or retries, a connect failure precedes the only send.
+            ProviderErrorClass::NotSubmitted
         } else if operation == Operation::Submit && error.is_timeout() {
             ProviderErrorClass::Ambiguous
         } else {
             ProviderErrorClass::Transient
         };
-        let message = if class == ProviderErrorClass::Protocol {
+        let message = if builder {
             "provider request could not be built"
         } else {
             "provider transport request failed"
@@ -548,6 +560,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.class, ProviderErrorClass::Protocol);
+            assert!(!error.definitely_not_submitted());
             assert!(!format!("{error:?}").contains("not-json"));
             assert!(!format!("{error:?}").contains(TOKEN));
         }
@@ -647,7 +660,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_timeout_is_ambiguous_and_other_transport_errors_are_transient() {
+    async fn submit_only_retries_transport_errors_that_prove_no_send() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/pins"))
@@ -662,29 +675,34 @@ mod tests {
             .timeout(Duration::from_millis(10))
             .build()
             .unwrap();
+        let request = SubmitPin {
+            cid: "bafy-target".to_owned(),
+            name: "bucket/key".to_owned(),
+            metadata: BTreeMap::new(),
+        };
         let error = PsaClient::with_http(
             "test".to_owned(),
             server.uri(),
             super::test_token(TOKEN),
             fast_http,
         )
-        .submit(SubmitPin {
-            cid: "bafy-target".to_owned(),
-            name: "bucket/key".to_owned(),
-            metadata: BTreeMap::new(),
-        })
+        .submit(request.clone())
         .await
         .unwrap_err();
         assert_eq!(error.class, ProviderErrorClass::Ambiguous);
+        assert!(!error.definitely_not_submitted());
 
-        let error = PsaClient::new(
+        let unreachable = PsaClient::new(
             "test".to_owned(),
             "http://127.0.0.1:1".to_owned(),
             super::test_token(TOKEN),
-        )
-        .unpin("request-7")
-        .await
-        .unwrap_err();
+        );
+        let error = unreachable.submit(request).await.unwrap_err();
+        assert_eq!(error.class, ProviderErrorClass::NotSubmitted);
+        assert!(error.definitely_not_submitted());
+        assert!(!format!("{error:?}").contains(TOKEN));
+
+        let error = unreachable.unpin("request-7").await.unwrap_err();
         assert_eq!(error.class, ProviderErrorClass::Transient);
         assert!(!format!("{error:?}").contains(TOKEN));
     }
@@ -816,7 +834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_endpoints_and_bearer_builder_errors_are_protocol_without_requests() {
+    async fn invalid_endpoints_and_bearer_builder_errors_make_no_requests() {
         for endpoint_suffix in ["?unexpected=query", "#unexpected-fragment"] {
             let server = MockServer::start().await;
             let provider = PsaClient::new(
@@ -845,18 +863,30 @@ mod tests {
 
         let server = MockServer::start().await;
         let invalid_token = "provider-token\r\nforged-header";
-        let error = PsaClient::new(
+        let provider = PsaClient::new(
             "test".to_owned(),
             server.uri(),
             super::test_token(invalid_token),
-        )
-        .unpin("request-7")
-        .await
-        .unwrap_err();
-        assert_eq!(error.class, ProviderErrorClass::Protocol);
-        for rendered in [format!("{error:?}"), error.to_string(), error.message] {
-            assert!(!rendered.contains("provider-token"));
-            assert!(!rendered.contains("forged-header"));
+        );
+        let submit = provider
+            .submit(SubmitPin {
+                cid: "bafy-target".to_owned(),
+                name: "bucket/key".to_owned(),
+                metadata: BTreeMap::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(submit.definitely_not_submitted());
+        let unpin = provider.unpin("request-7").await.unwrap_err();
+        for (error, class) in [
+            (submit, ProviderErrorClass::InvalidInput),
+            (unpin, ProviderErrorClass::Protocol),
+        ] {
+            assert_eq!(error.class, class);
+            for rendered in [format!("{error:?}"), error.to_string(), error.message] {
+                assert!(!rendered.contains("provider-token"));
+                assert!(!rendered.contains("forged-header"));
+            }
         }
         assert!(requests(&server).await.is_empty());
     }
