@@ -224,25 +224,7 @@ async fn admit_manifest(
 ) -> S3Result<Option<StandardMutationGuard>> {
     let tx = state.store.db().begin().await.map_err(AppError::from)?;
     store::import::ownership::lock_bucket_for_ownership(&tx, &intake.bucket).await?;
-    let items = manifest
-        .successful
-        .iter()
-        .map(|file| execution::ManifestItem::Success {
-            path: file.relative_path.clone(),
-            object_key: file.object_key.clone(),
-            cid: file.cid.clone(),
-            size: file.size,
-        })
-        .chain(
-            manifest
-                .failed
-                .iter()
-                .map(|failure| execution::ManifestItem::Failure {
-                    path: failure.path.clone(),
-                    code: failure.code.into(),
-                }),
-        )
-        .collect::<Vec<_>>();
+    let items = manifest.manifest_items();
     let ids = manifest
         .successful
         .iter()
@@ -264,7 +246,7 @@ async fn admit_manifest(
     } else {
         None
     };
-    execution::admit_manifest_in_transaction(&tx, claim, &items, &ids)
+    execution::admit_mirror_items_in_transaction(&tx, claim, &items, &ids)
         .await
         .map_err(store_error)?;
     zip::BatchAdmission::admit_in_transaction(
@@ -283,13 +265,9 @@ async fn admit_manifest(
     )
     .await
     .map_err(store_error)?;
-    zip::ManifestItem::prepare_manifest_in_transaction(
-        &tx,
-        &claim.batch_id,
-        &manifest.manifest_items(),
-    )
-    .await
-    .map_err(store_error)?;
+    zip::ManifestItem::prepare_manifest_in_transaction(&tx, &claim.batch_id, &items)
+        .await
+        .map_err(store_error)?;
     if let Some(guard) = &source_guard {
         store::import::ownership::capture_zip_v2_source_guard_in_transaction(&tx, claim, guard)
             .await

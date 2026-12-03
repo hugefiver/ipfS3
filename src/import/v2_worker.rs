@@ -412,26 +412,6 @@ async fn execute_inner(
         };
         let manifest = final_zip_manifest(&entries, &failures, &prefix);
         let items = manifest.manifest_items();
-        let v2_items = items
-            .iter()
-            .map(|item| match item {
-                zip::ManifestItem::Success {
-                    path,
-                    object_key,
-                    cid,
-                    size,
-                } => execution::ManifestItem::Success {
-                    path: path.clone(),
-                    object_key: object_key.clone(),
-                    cid: cid.clone(),
-                    size: *size,
-                },
-                zip::ManifestItem::Failure { path, code } => execution::ManifestItem::Failure {
-                    path: path.clone(),
-                    code: code.clone(),
-                },
-            })
-            .collect::<Vec<_>>();
         let mutation_ids = manifest
             .successful
             .iter()
@@ -490,7 +470,7 @@ async fn execute_inner(
         zip::BatchAdmission::admit_in_transaction(&tx, &mirror)
             .await
             .map_err(|_| RunError::Retry)?;
-        execution::admit_manifest_in_transaction(&tx, claim, &v2_items, &mutation_ids)
+        execution::admit_mirror_items_in_transaction(&tx, claim, &items, &mutation_ids)
             .await
             .map_err(|error| match error {
                 AppError::StaleContentMutation => RunError::Fenced,

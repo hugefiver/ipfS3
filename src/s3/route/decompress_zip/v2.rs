@@ -1138,25 +1138,7 @@ pub(super) async fn put(
         };
         let tx = state.store.db().begin().await.map_err(AppError::from)?;
         crate::store::import::ownership::lock_bucket_for_ownership(&tx, &parsed.bucket).await?;
-        let items = manifest
-            .successful
-            .iter()
-            .map(|file| execution::ManifestItem::Success {
-                path: file.relative_path.clone(),
-                object_key: file.object_key.clone(),
-                cid: file.cid.clone(),
-                size: file.size,
-            })
-            .chain(
-                manifest
-                    .failed
-                    .iter()
-                    .map(|file| execution::ManifestItem::Failure {
-                        path: file.path.clone(),
-                        code: file.code.into(),
-                    }),
-            )
-            .collect::<Vec<_>>();
+        let items = manifest.manifest_items();
         let ids = manifest
             .successful
             .iter()
@@ -1178,14 +1160,9 @@ pub(super) async fn put(
             } else {
                 None
             };
-            execution::admit_manifest_in_transaction(&tx, &claim, &items, &ids).await?;
+            execution::admit_mirror_items_in_transaction(&tx, &claim, &items, &ids).await?;
             zip::BatchAdmission::admit_in_transaction(&tx, &batch).await?;
-            zip::ManifestItem::prepare_manifest_in_transaction(
-                &tx,
-                &id,
-                &manifest.manifest_items(),
-            )
-            .await?;
+            zip::ManifestItem::prepare_manifest_in_transaction(&tx, &id, &items).await?;
             if let Some(guard) = &source_guard {
                 crate::store::import::ownership::capture_zip_v2_source_guard_in_transaction(
                     &tx, &claim, guard,

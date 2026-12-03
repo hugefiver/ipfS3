@@ -11,6 +11,7 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
+use super::ManifestItem as MirrorItem;
 use crate::{
     error::{AppError, AppResult},
     store::{
@@ -408,7 +409,7 @@ pub async fn verify_in_transaction(
 }
 
 fn valid_manifest(
-    items: &[ManifestItem],
+    items: &[MirrorItem],
     source_key: &str,
     mutation_ids: &BTreeMap<String, String>,
 ) -> AppResult<BTreeSet<String>> {
@@ -416,7 +417,7 @@ fn valid_manifest(
     let mut keys = BTreeSet::new();
     for item in items {
         let path = match item {
-            ManifestItem::Success { path, .. } | ManifestItem::Failure { path, .. } => path,
+            MirrorItem::Success { path, .. } | MirrorItem::Failure { path, .. } => path,
         };
         if !required(path)
             || path.starts_with('/')
@@ -429,7 +430,7 @@ fn valid_manifest(
             return Err(invalid());
         }
         match item {
-            ManifestItem::Success {
+            MirrorItem::Success {
                 object_key,
                 cid,
                 size,
@@ -444,7 +445,7 @@ fn valid_manifest(
                     return Err(invalid());
                 }
             }
-            ManifestItem::Failure { code, .. } if !required(code) || code.len() > 128 => {
+            MirrorItem::Failure { code, .. } if !required(code) || code.len() > 128 => {
                 return Err(invalid());
             }
             _ => {}
@@ -467,6 +468,35 @@ pub async fn admit_manifest_in_transaction(
     tx: &DatabaseTransaction,
     claim: &Claim,
     items: &[ManifestItem],
+    mutation_ids: &BTreeMap<String, String>,
+) -> AppResult<()> {
+    let items = items
+        .iter()
+        .map(|item| match item {
+            ManifestItem::Success {
+                path,
+                object_key,
+                cid,
+                size,
+            } => MirrorItem::Success {
+                path: path.clone(),
+                object_key: object_key.clone(),
+                cid: cid.clone(),
+                size: *size,
+            },
+            ManifestItem::Failure { path, code } => MirrorItem::Failure {
+                path: path.clone(),
+                code: code.clone(),
+            },
+        })
+        .collect::<Vec<_>>();
+    admit_mirror_items_in_transaction(tx, claim, &items, mutation_ids).await
+}
+
+pub(crate) async fn admit_mirror_items_in_transaction(
+    tx: &DatabaseTransaction,
+    claim: &Claim,
+    items: &[MirrorItem],
     mutation_ids: &BTreeMap<String, String>,
 ) -> AppResult<()> {
     let batch = live(tx, claim).await?;
@@ -501,7 +531,7 @@ pub async fn admit_manifest_in_transaction(
         );
         for item in chunk {
             let (path, key, cid, size, code) = match item {
-                ManifestItem::Success {
+                MirrorItem::Success {
                     path,
                     object_key,
                     cid,
@@ -513,9 +543,7 @@ pub async fn admit_manifest_in_transaction(
                     Some(*size),
                     None,
                 ),
-                ManifestItem::Failure { path, code } => {
-                    (path, None, None, None, Some(code.clone()))
-                }
+                MirrorItem::Failure { path, code } => (path, None, None, None, Some(code.clone())),
             };
             insert.values_panic([
                 claim.batch_id.clone().into(),
