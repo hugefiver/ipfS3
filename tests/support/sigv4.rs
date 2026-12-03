@@ -23,6 +23,34 @@ pub async fn send_sigv4(
     extra_headers: HeaderMap,
     secret_key: &str,
 ) -> reqwest::Response {
+    sigv4_request(
+        &reqwest::Client::new(),
+        method,
+        endpoint,
+        bucket,
+        key,
+        query,
+        body,
+        extra_headers,
+        secret_key,
+    )
+    .send()
+    .await
+    .expect("send SigV4 request")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sigv4_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    endpoint: &str,
+    bucket: &str,
+    key: &str,
+    query: &[(&str, &str)],
+    body: Vec<u8>,
+    extra_headers: HeaderMap,
+    secret_key: &str,
+) -> reqwest::RequestBuilder {
     let endpoint = normalize_endpoint(endpoint);
     let canonical_uri = canonical_uri(bucket, key);
     let canonical_query = canonical_query(
@@ -43,13 +71,7 @@ pub async fn send_sigv4(
     );
     let url = request_url(&endpoint, &canonical_uri, &canonical_query);
 
-    reqwest::Client::new()
-        .request(method, url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await
-        .expect("send SigV4 request")
+    client.request(method, url).headers(headers).body(body)
 }
 
 #[allow(clippy::too_many_arguments)]

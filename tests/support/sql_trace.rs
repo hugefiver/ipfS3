@@ -11,8 +11,12 @@ impl SqlTrace {
         });
     }
 
+    pub fn drain(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+
     pub fn take(&self, phase: &str, warm: bool) -> Vec<String> {
-        let statements = std::mem::take(&mut *self.0.lock().unwrap());
+        let statements = self.drain();
         let structural: Vec<_> = statements
             .iter()
             .filter(|sql| {

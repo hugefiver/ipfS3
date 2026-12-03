@@ -2,6 +2,8 @@ use super::*;
 #[path = "sql_trace.rs"]
 mod sql_trace;
 use sql_trace::SqlTrace;
+#[path = "single_bucket_put.rs"]
+mod single_bucket_put;
 
 #[tokio::test]
 async fn sqlite_s3_worker_warm_paths_do_not_revalidate_structure() {
@@ -14,6 +16,12 @@ async fn sqlite_s3_worker_warm_paths_do_not_revalidate_structure() {
 #[tokio::test]
 #[ignore = "requires an authorized isolated IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_s3_worker_warm_paths_do_not_revalidate_structure() {
+    with_postgres_schema(exercise).await;
+}
+
+async fn with_postgres_schema<F: Future<Output = ()>>(
+    run: impl FnOnce(sea_orm::DatabaseConnection, SqlTrace) -> F,
+) {
     use futures_util::FutureExt;
     use sea_orm::ConnectionTrait;
     let url = std::env::var("IPFS_S3_TEST_POSTGRES_URL").expect("explicit test PostgreSQL URL");
@@ -31,7 +39,7 @@ async fn postgres_s3_worker_warm_paths_do_not_revalidate_structure() {
     let trace = SqlTrace::default();
     trace.attach(&mut db);
     let pool = db.clone();
-    let outcome = std::panic::AssertUnwindSafe(exercise(db, trace))
+    let outcome = std::panic::AssertUnwindSafe(run(db, trace))
         .catch_unwind()
         .await;
     pool.close().await.unwrap();
