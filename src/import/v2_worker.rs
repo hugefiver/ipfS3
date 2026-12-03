@@ -399,8 +399,16 @@ async fn execute_inner(
             return Err(RunError::Lost);
         }
         let (entries, failures) = if options.publish_extracted {
-            let outcome =
-                extract_artifact(state, claim, &prefix, &cid, &digest, size, cancel).await?;
+            let outcome = extract_artifact(
+                state,
+                &snapshot.source_key,
+                &prefix,
+                &cid,
+                &digest,
+                size,
+                cancel,
+            )
+            .await?;
             (outcome.entries, outcome.failures)
         } else {
             // Source-only attests the complete input bytes, but never parses
@@ -746,13 +754,13 @@ fn classify_source(error: &V2SourceError) -> RunError {
     }
 }
 
-struct UniqueOutputs {
+struct UniqueOutputs<'a> {
     seen: BTreeSet<String>,
-    source_key: String,
+    source_key: &'a str,
 }
 
 #[async_trait::async_trait]
-impl ExtractionObserver for UniqueOutputs {
+impl ExtractionObserver for UniqueOutputs<'_> {
     type Error = std::io::Error;
 
     async fn entry_started(&mut self, key: &str) -> Result<(), Self::Error> {
@@ -774,7 +782,7 @@ impl ExtractionObserver for UniqueOutputs {
 
 async fn extract_artifact(
     state: &Arc<AppState>,
-    claim: &execution::Claim,
+    source_key: &str,
     prefix: &str,
     cid: &str,
     digest: &str,
@@ -787,11 +795,7 @@ async fn extract_artifact(
             .map_err(bound_error)?;
     let mut observer = UniqueOutputs {
         seen: BTreeSet::new(),
-        source_key: execution::read(state.store.db(), &claim.batch_id)
-            .await
-            .map_err(|_| RunError::Retry)?
-            .ok_or(RunError::Lost)?
-            .source_key,
+        source_key,
     };
     let result = extract_zip_stream_observed_with_limits(
         state,
