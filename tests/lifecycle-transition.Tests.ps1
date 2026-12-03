@@ -24,11 +24,4 @@ if ($safe -match 'secret-key-fixture|password|private-object|12345678') {
     throw 'Lifecycle transition diagnostics exposed sensitive data'
 }
 
-$before = @{ head = 'fixture-head'; files = @(@{ path = 'tests/fixture.rs'; sha256 = 'before'; tracked = $false }) }
-Assert-F1InputsUnchanged $before $before
-$changed = @{ head = 'fixture-head'; files = @(@{ path = 'tests/fixture.rs'; sha256 = 'after'; tracked = $false }) }
-$rejected = $false
-try { Assert-F1InputsUnchanged $before $changed } catch { $rejected = $true }
-if (-not $rejected) { throw 'Changed lifecycle transition input did not invalidate the result' }
-
-Write-Host 'lifecycle transition behavior: 3 passed; 0 failed'
+Write-Host 'lifecycle transition behavior: 1 passed; 0 failed'

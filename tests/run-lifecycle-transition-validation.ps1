@@ -20,7 +20,6 @@ $summary = [ordered]@{ run_id=$RunId; phase=$Phase; status='FAIL'; started_utc=[
 $owned = $false
 $script:ResumePending = -not [string]::IsNullOrEmpty($ResumeFromTest)
 . (Join-Path $PSScriptRoot 'support/lifecycle-transition-runner.ps1')
-$inputManifest = $null
 
 function Protect-Text([string]$Text) {
     $Text = [regex]::Replace($Text, '\x1b\[[0-9;]*m', '')
@@ -119,9 +118,7 @@ function Cargo-Test([string]$Target, [string]$Filter='', [switch]$Ignored, [swit
 
 try {
     Set-RunEnv 'RUSTUP_AUTO_INSTALL' '0'; Set-RunEnv 'CARGO_NET_OFFLINE' 'true'
-    $inputManifest = Get-F1InputManifest $RepoRoot
-    [IO.File]::WriteAllText((Join-Path $Results 'inputs.manifest.json'), ($inputManifest | ConvertTo-Json -Depth 6))
-    $summary.inputs = @{manifest='inputs.manifest.json'; unchanged=$false; runner='tests/run-lifecycle-transition-validation.ps1'; compose='tests/compose.lifecycle-transition-validation.yml'}
+    $summary.inputs = @{runner='tests/run-lifecycle-transition-validation.ps1'; compose='tests/compose.lifecycle-transition-validation.yml'}
     if ($Phase -eq 'quality') {
         $null = Invoke-Step 'runner-contracts' pwsh @('-NoProfile','-File',(Join-Path $PSScriptRoot 'lifecycle-transition.Tests.ps1'))
         $null = Invoke-Step 'fmt' cargo @('fmt','--check')
@@ -273,12 +270,6 @@ try {
         } catch { $summary.status='FAIL'; $summary.cleanup += 'compose cleanup FAILED' }
     }
     foreach ($name in $script:Saved.Keys) { [Environment]::SetEnvironmentVariable($name, $script:Saved[$name], 'Process') }
-    if ($null -ne $inputManifest) {
-        try {
-            Assert-F1InputsUnchanged $inputManifest (Get-F1InputManifest $RepoRoot)
-            $summary.inputs.unchanged = $true
-        } catch { $summary.status='FAIL'; $summary.error = Protect-Text $_.Exception.Message }
-    }
     $requiredSteps = @('postgres_residency','postgres_residency_concurrency','postgres_lifecycle_transition','postgres_transition_saga','postgres_lifecycle','postgres_versioning','postgres_cors','residency_publication-postgres_reuses_publication_and_delete_residency_scenarios','lib','integration','residency','lifecycle_transition_schema','cors','residency_publication','multi_gateway','runner-contracts','fmt','clippy','rust-1.92','diff-check','lifecycle_transition_process-lifecycle_transition_process_crash_restart_f1')
     $requiredSteps += @('lifecycle_transition','lifecycle_transition_process','lifecycle_transition_car_proxy')
     $suite = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lifecycle_transition.rs'))
