@@ -347,6 +347,13 @@ async fn claim_due_in_transaction<C: ConnectionTrait>(
     sea_orm::DbErr,
 > {
     let backend = db.get_database_backend();
+    if backend == DatabaseBackend::Sqlite {
+        // SQLite has one writer, not row locks. Acquire write intent before
+        // candidate discovery so deferred read snapshots do not hit an immediate
+        // SQLITE_BUSY upgrade deadlock that bypasses busy_timeout.
+        db.execute_unprepared("UPDATE import_jobs SET claim_epoch = claim_epoch WHERE 0")
+            .await?;
+    }
     let readable_candidate = if backend == DatabaseBackend::Sqlite {
         "length(CAST(id AS BLOB))<=1024 AND typeof(attempts)='integer'"
     } else {
@@ -1255,6 +1262,7 @@ mod tests {
         );
         let mut options = ConnectOptions::new(database_url);
         options.max_connections(4).min_connections(4);
+        crate::store::apply_sqlite_busy_timeout(&mut options);
         let db = Database::connect(options).await.unwrap();
         crate::store::run_migrations(&db).await.unwrap();
         db.execute_unprepared("INSERT INTO buckets (name) VALUES ('bucket')")
@@ -1265,7 +1273,19 @@ mod tests {
             .await
             .unwrap();
 
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let writer = db.begin().await.unwrap();
+        writer
+            .execute_unprepared("UPDATE import_jobs SET claim_epoch = claim_epoch WHERE 0")
+            .await
+            .unwrap();
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+        let writer_barrier = barrier.clone();
+        let releaser = tokio::spawn(async move {
+            writer_barrier.wait().await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            writer.commit().await.unwrap();
+        });
         let first_db = db.clone();
         let first_barrier = barrier.clone();
         let first = tokio::spawn(async move {
@@ -1278,7 +1298,8 @@ mod tests {
             claim_due(&second_db, "worker-2", now, time(30), 1).await
         });
 
-        let (first, second) = tokio::join!(first, second);
+        let (releaser, first, second) = tokio::join!(releaser, first, second);
+        releaser.unwrap();
         let claims = [first.unwrap().unwrap(), second.unwrap().unwrap()];
         assert_eq!(claims.iter().map(Vec::len).sum::<usize>(), 1);
         let returned_epochs = claims
