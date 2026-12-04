@@ -94,23 +94,29 @@ Health endpoints on the S3 port:
 
 ## Benchmarks
 
-### ipfS3 `34a1f3a`
+### ipfS3 `5122970`
 
-Warp 1.3.1 ran each workload once, sequentially, over signed plaintext HTTP on a single Docker bridge. The gateway used PostgreSQL 18.7, Kubo 0.43.2 and default synchronous primary pins. Warp analyzed 57 s of the 60 s small PUT run and 27 s of each completed 30 s run. MinIO and RustFS were not remeasured.
+Warp 1.3.1 ran each workload once, sequentially, over signed plaintext HTTP on a single-host Docker bridge. The gateway used PostgreSQL 18.7, Kubo 0.43.2 and default synchronous primary pins (0 errors on all completed workloads; gateway RSS ~49.6 MiB). Warp analyzed 57 s of the 60 s 64 KiB PUT run and 27 s of each 30 s run. MinIO and RustFS were not remeasured.
 
-| Workload | Concurrency | Operations/s | MiB/s | Request P50 |
-| --- | ---: | ---: | ---: | ---: |
-| PUT 64 KiB | 16 | 23.97 | 1.50 | 763.7 ms |
-| PUT 4 MiB | 8 | 39.81 | 159.22 | 182.6 ms |
-| GET 4 MiB (64 objects) | 8 | 101.60 | 406.41 | 70.2 ms |
-| STAT (1,000 configured objects, 1 KiB) | 16 | 2,480.58 | — | 5.2 ms |
-| Mixed 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE) | 16 | 341.29 | 51.19 | — |
+| Workload | Concurrency | Operations/s | MiB/s | Request P50 | vs `34a1f3a` |
+| --- | ---: | ---: | ---: | ---: | --- |
+| PUT 64 KiB | 16 | 60.14 | 3.76 | 260.3 ms | **2.51×** ops/s, **−65.9%** P50 (was 23.97 / 763.7 ms) |
+| GET 64 KiB (256 objects) | 16 | 644.01 | 40.25 | 16.1 ms | Completed cleanly (previously timed out) |
+| PUT 4 MiB | 8 | 49.36 | 197.43 | 156.2 ms | **1.24×** ops/s, **−14.5%** P50 (was 39.81 / 182.6 ms) |
+| GET 4 MiB (64 objects) | 8 | 87.94 | 351.77 | 82.4 ms | 0.87× ops/s, +17.4% P50 (was 101.60 / 70.2 ms) |
+| STAT (1,000 objects, 1 KiB) | 16 | 2,831.22 | — | 6.1 ms | **1.14×** ops/s (was 2,480.58 / 5.2 ms) |
+| Mixed 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE; 256 objects) | 16 | 222.23 | 33.33 | — | 0.65× ops/s (was 341.29; separate host session) |
 
-Three workloads produced no valid throughput figure:
+**What improved over `34a1f3a`:**
 
-- **GET 64 KiB, concurrency 16:** Warp was still waiting for a response body more than 20 minutes into a 60 s run and was stopped.
-- **LIST, 1,000 keys:** Warp reported 74,736 errors with `--noprefix --max-keys 1000`. A separate signed `ListObjectsV2` returned all 1,000 keys in one response; this was an object listing, not `ListMultipartUploads`.
-- **Multipart, 4 × 5 MiB:** Warp expected a 5 MiB part but received the full 20 MiB object. A separate `GetObject` with `partNumber=1` confirmed the response size. This run does not measure multipart upload throughput.
+- **Write hot path:** Ordinary PUTs now commit with per-key publication instead of reserving destination/lease tables, skip per-write bucket usage updates when no quota is configured, store hot placement directly on `object_versions`, and replace hot business DML triggers with explicit transactional GC events. This lifted real-Kubo 64 KiB PUT from 23.97 to **60.14 obj/s** (2.51×) and cut P50 from 763.7 ms to **260.3 ms**, while 4 MiB PUT rose from 159.22 to **197.43 MiB/s** (+24.0%) and STAT rose to **2,831.22 obj/s** (+14.1%).
+- **Metadata & SQL overhead (mock-Kubo paired check):** In a paired single-bucket signed 4 KiB PUT test (`8709a8c` → `d7b4437`, concurrency 8, 512 requests, local mock Kubo, Cargo `test` profile), observed SQL per PUT dropped **69.8%** on SQLite (`52.96 → 16.01`, `69.36 → 180.28 PUT/s`, 2.60×) and **68.5%** on PostgreSQL 18.7 (`53.98 → 17.01`, `24.77 → 211.62 PUT/s`, 8.54×). With real Kubo synchronous pinning, Kubo I/O remains the dominant bound on large objects and reads; GET 4 MiB and Mixed 256 KiB were lower than the earlier separate-session `34a1f3a` run.
+- **Small GET completion:** 64 KiB GET at concurrency 16 now completes cleanly at **644.01 obj/s** (40.25 MiB/s, P50 16.1 ms) instead of stalling on response bodies.
+
+Two Warp workloads still produced no valid throughput figure:
+
+- **LIST, 1,000 keys (`--noprefix --max-keys 1000`):** Warp reported 39,298 errors (0.00 obj/s).
+- **Multipart, 4 × 5 MiB:** Warp expected a 5 MiB part (`5,242,880` bytes) during download verification but received the full 20 MiB object (`20,971,520` bytes), reporting 499 errors. This run does not measure multipart upload throughput.
 
 ### Earlier cross-store comparison
 
@@ -128,8 +134,6 @@ Measured sequentially on a single-host Docker bridge network with `minio/warp 1.
 | Mixed 256 KiB (`45G/30S/15P/10D, C=16`) | 214.6 obj/s · 32.1 MiB/s | 2,183.2 obj/s · 327.5 MiB/s | 589.7 obj/s · 88.4 MiB/s | 0.10× / 0.36× |
 | STAT 1K objects (`C=16`) | 1,489.5 obj/s (P50 10.4 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.16× / 0.15× |
 | LIST 1K objects (`C=8`) | 42,797 obj/s (P50 23.0 ms) | 32,655 obj/s (P50 29.8 ms) | 52,871 obj/s (P50 18.8 ms) | **1.31×** / 0.81× |
-
-A 60-second Warp rerun of the 64 KiB PUT workload at concurrency 16 with the two-transaction write path and synchronous primary pinning measured **35.1 obj/s and 621.3 ms P50** (58 s analyzed; 2,100 objects stored). The original comparison above measured 51.3 obj/s and 325.2 ms P50. The shorter transaction chain did not improve end-to-end performance in this run; the runs were not a controlled A/B test.
 
 In the earlier comparison, gateway RSS was about 46.5 MiB. With SSE-S3 enabled, 4 MiB GET reached 414.8 MiB/s and PUT reached 93.2 MiB/s.
 

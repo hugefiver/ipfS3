@@ -92,23 +92,29 @@ Sano-kontrolaj finpunktoj sur la S3-pordo:
 
 ## Efikeco-Komparo
 
-### ipfS3 `34a1f3a`
+### ipfS3 `5122970`
 
-Warp 1.3.1 mezuris ĉiun laborkvanton unufoje, sinsekve, per HTTP kun SigV4 en unu Docker-ponta reto. La kluzo uzis PostgreSQL 18.7, Kubo 0.43.2 kaj la defaŭltan sinkronan pingladon. Warp analizis 57 s el la 60 s por PUT de 64 KiB kaj 27 s el ĉiu finita 30-sekunda testo. MinIO kaj RustFS ne estis remezuritaj.
+Warp 1.3.1 mezuris ĉiun laborkvanton unufoje, sinsekve, per HTTP kun SigV4 en unu-gastiga Docker-ponta reto. La kluzo uzis PostgreSQL 18.7, Kubo 0.43.2 kaj la defaŭltan sinkronan pingladon (0 eraroj en ĉiuj finitaj testoj; RSS de la kluzo ĉirkaŭ 49.6 MiB). Warp analizis 57 s el la 60 s por PUT de 64 KiB kaj 27 s el ĉiu 30-sekunda testo. MinIO kaj RustFS ne estis remezuritaj.
 
-| Laborkvanto | Samtempaj petoj | Operacioj/s | MiB/s | P50 de peto |
-| --- | ---: | ---: | ---: | ---: |
-| PUT 64 KiB | 16 | 23.97 | 1.50 | 763.7 ms |
-| PUT 4 MiB | 8 | 39.81 | 159.22 | 182.6 ms |
-| GET 4 MiB (64 objektoj) | 8 | 101.60 | 406.41 | 70.2 ms |
-| STAT (agordo: 1 000 objektoj de 1 KiB) | 16 | 2,480.58 | — | 5.2 ms |
-| Miksa 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE) | 16 | 341.29 | 51.19 | — |
+| Laborkvanto | Samtempaj petoj | Operacioj/s | MiB/s | P50 de peto | Kompare al `34a1f3a` |
+| --- | ---: | ---: | ---: | ---: | --- |
+| PUT 64 KiB | 16 | 60.14 | 3.76 | 260.3 ms | **2.51×** op/s, **−65.9%** P50 (antaŭe 23.97 / 763.7 ms) |
+| GET 64 KiB (256 objektoj) | 16 | 644.01 | 40.25 | 16.1 ms | Finiĝis pure (antaŭe blokita) |
+| PUT 4 MiB | 8 | 49.36 | 197.43 | 156.2 ms | **1.24×** op/s, **−14.5%** P50 (antaŭe 39.81 / 182.6 ms) |
+| GET 4 MiB (64 objektoj) | 8 | 87.94 | 351.77 | 82.4 ms | 0.87× op/s, +17.4% P50 (antaŭe 101.60 / 70.2 ms) |
+| STAT (1 000 objektoj de 1 KiB) | 16 | 2,831.22 | — | 6.1 ms | **1.14×** op/s (antaŭe 2,480.58 / 5.2 ms) |
+| Miksa 256 KiB (45% GET, 30% STAT, 15% PUT, 10% DELETE; 256 objektoj) | 16 | 222.23 | 33.33 | — | 0.65× op/s (antaŭe 341.29; aparta seanco) |
 
-Tri testoj ne donis validan trafluon:
+**Ĉefaj plibonigoj kompare al `34a1f3a`:**
 
-- **GET 64 KiB, 16 samtempaj petoj:** post pli ol 20 minutoj Warp ankoraŭ atendis la finon de respondkorpo en 60-sekunda testo kaj estis haltigita.
-- **LIST, 1 000 ŝlosiloj:** kun `--noprefix --max-keys 1000` Warp raportis 74 736 erarojn. Aparta subskribita peto `ListObjectsV2` redonis ĉiujn 1 000 ŝlosilojn en unu respondo. Tio listigas objektojn, ne nefinitajn alŝutojn (`ListMultipartUploads`).
-- **Plurparta objekto, 4 × 5 MiB:** Warp atendis parton de 5 MiB sed ricevis la tutan objekton de 20 MiB. Aparta peto `GetObject` kun `partNumber=1` konfirmis la grandecon. La testo ne mezuris la alŝutan trafluon.
+- **Skriba varmvojo:** ordinaraj PUT-oj ne plu rezervas `import_destinations` nek `standard_mutation_leases`, ellasas po-skriban kalkuladon por senkvotaj siteloj, konservas varman lokigon rekte en `object_versions` kaj anstataŭigas varmajn DML-ekigilojn per eksplicitaj transakciaj GC-eventoj. Kun reala Kubo, PUT 64 KiB kreskis de 23.97 al **60.14 obj/s** (2.51×) kun P50 de 763.7 ms al **260.3 ms**, PUT 4 MiB atingis **197.43 MiB/s** (+24.0%), kaj STAT atingis **2,831.22 obj/s** (+14.1%).
+- **Datumbaza ŝarĝo (para testo kun simulita Kubo):** en para 4 KiB PUT-testo (`8709a8c` → `d7b4437`, 8 samtempaj petoj, 512 petoj, testa profilo), SQL-ordonoj por PUT malpliiĝis je **69.8%** ĉe SQLite (`52.96 → 16.01`, `69.36 → 180.28 PUT/s`, 2.60×) kaj je **68.5%** ĉe PostgreSQL 18.7 (`53.98 → 17.01`, `24.77 → 211.62 PUT/s`, 8.54×). Kun reala sinkrona Kubo, eneligo de Kubo dominas grandajn objektojn kaj legadojn; GET 4 MiB kaj Miksa 256 KiB rezultis malpli alte ol la pli frua aparta seanco de `34a1f3a`.
+- **Malgranda GET:** GET 64 KiB je 16 samtempaj petoj nun finiĝas pure je **644.01 obj/s** (40.25 MiB/s, P50 16.1 ms) sen halti ĉe respondkorpoj.
+
+Du testoj de Warp 1.3.1 ankoraŭ ne donis validan trafluon:
+
+- **LIST, 1 000 ŝlosiloj (`--noprefix --max-keys 1000`):** Warp raportis 39 298 erarojn (0.00 obj/s).
+- **Plurparta objekto, 4 × 5 MiB:** Warp atendis parton de 5 MiB (`5 242 880` bajtoj) sed ricevis la tutan objekton de 20 MiB (`20 971 520` bajtoj) kun 499 eraroj; la testo ne mezuras alŝutan trafluon.
 
 ### Antaŭa komparo inter konservejoj
 
