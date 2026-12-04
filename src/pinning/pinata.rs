@@ -348,10 +348,7 @@ impl PinataClient {
         cid: &str,
         metadata: &BTreeMap<String, String>,
     ) -> Result<String, ProviderError> {
-        if !metadata
-            .get("gateway_job_id")
-            .is_some_and(|id| !id.is_empty())
-        {
+        if metadata.get("gateway_job_id").is_none_or(String::is_empty) {
             return Err(protocol_error(
                 "queue handle has no file correlation metadata",
             ));
