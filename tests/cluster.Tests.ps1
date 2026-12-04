@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 
 $entrypoint = Join-Path ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))) 'ipfs/private-swarm-entrypoint.sh'
 if (-not [IO.File]::Exists($entrypoint)) { throw 'Private swarm entry point is missing' }
-$sh = (Get-Command sh -CommandType Application -ErrorAction Stop).Source
+$sh = (@(Get-Command sh -CommandType Application -ErrorAction Stop))[0].Source
 $temporaryKey = [IO.Path]::GetTempFileName()
 try {
     $validKey = "/key/swarm/psk/1.0.0/`n/base16/`n" + ('a' * 64) + "`n"
