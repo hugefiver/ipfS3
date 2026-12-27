@@ -131,10 +131,12 @@ pub(super) async fn publish_captured_zip_with_limits(
     unreachable!("ZIP retry loop always returns")
 }
 
-fn objects(request: &CapturedZipPublication) -> Vec<&PublicationObject> {
-    let mut objects = request
-        .source
-        .iter()
+fn objects<'a>(
+    request: &'a CapturedZipPublication,
+    source: Option<&'a PublicationObject>,
+) -> Vec<&'a PublicationObject> {
+    let mut objects = source
+        .into_iter()
         .chain(&request.successes)
         .collect::<Vec<_>>();
     objects.sort_by(|a, b| (&a.bucket, &a.key).cmp(&(&b.bucket, &b.key)));
@@ -222,23 +224,25 @@ pub(super) async fn publish_in_transaction(
     crate::store::import::ownership::lock_bucket_for_ownership(tx, request.capture.bucket())
         .await?;
     // Admission readers below run only after the bucket write/fence, before any frontier locks.
-    let admission = match &request.authority {
+    let (admission, mpu_source) = match &request.authority {
         ZipPublicationAuthority::Legacy(authority) => {
             legacy::verify_ownership(tx, request, authority).await?;
             if let Some(parts) = parts {
                 crate::store::multipart::verify_selected_parts(tx, &request.batch_id, parts)
                     .await?;
             }
-            None
+            (None, None)
         }
         ZipPublicationAuthority::Execution {
             claim,
             source_guard,
             settlement,
-        } => Some(
-            execution::verify_ownership(tx, request, claim, source_guard.as_ref(), settlement)
-                .await?,
-        ),
+        } => {
+            let (snapshot, source) =
+                execution::verify_ownership(tx, request, claim, source_guard.as_ref(), settlement)
+                    .await?;
+            (Some(snapshot), source)
+        }
     };
     let maintained_guard = match &request.authority {
         ZipPublicationAuthority::Legacy(authority) if authority.upload_target.is_some() => {
@@ -261,8 +265,17 @@ pub(super) async fn publish_in_transaction(
     }
 
     let now = crate::store::database_clock::database_now(tx).await?;
-    let (results, bindings, leases) =
-        objects::publish_objects(tx, request, state, now, &mut maintenance, selection).await?;
+    let ordered = objects(request, mpu_source.as_ref().or(request.source.as_ref()));
+    let (results, bindings, leases) = objects::publish_objects(
+        tx,
+        request,
+        ordered,
+        state,
+        now,
+        &mut maintenance,
+        selection,
+    )
+    .await?;
     let references = leases
         .into_iter()
         .map(|lease| {

@@ -14,7 +14,8 @@ use super::common::{
     sse_c_headers_for, tagging_pairs, xml_element_text, xml_element_values,
 };
 use crate::support::decompress::{
-    AddReply, KuboScript, S3TestEndpoint, legal_single_entry_zip, start_harness,
+    AddReply, KuboScript, S3TestEndpoint, complete_multipart, create_multipart_with_headers,
+    legal_single_entry_zip, start_harness, upload_part,
 };
 use crate::support::import::{
     ImportHarnessConfig, TestHttpsReply, start_import_harness, wait_for_import_state,
@@ -262,12 +263,16 @@ async fn versioning_list_uses_first_unreturned_pair_and_hides_markers_from_ordin
 
 #[tokio::test]
 async fn versioning_read_and_copy_select_current_and_exact_versions() {
-    let old_body = b"historical body".to_vec();
+    let first = vec![b'A'; 5 * 1024 * 1024 + 7];
+    let tail = b"historical body";
+    let old_body = [first.as_slice(), tail].concat();
     let new_body = b"current body".to_vec();
     let harness = start_harness(scripted(
-        &[PIN_CID_ENTRY1, PIN_CID_ENTRY2],
+        &[PIN_CID_PART, PIN_CID_ENTRY1, PIN_CID_ROOT, PIN_CID_ENTRY2],
         vec![
-            (PIN_CID_ENTRY1, old_body.clone()),
+            (PIN_CID_PART, first.clone()),
+            (PIN_CID_ENTRY1, tail.to_vec()),
+            (PIN_CID_ROOT, old_body.clone()),
             (PIN_CID_ENTRY2, new_body.clone()),
         ],
     ))
@@ -279,12 +284,16 @@ async fn versioning_read_and_copy_select_current_and_exact_versions() {
         StatusCode::OK
     );
 
-    let old = signed_put(
+    let mut metadata = HeaderMap::new();
+    metadata.insert("x-amz-meta-owner", HeaderValue::from_static("archive"));
+    let upload = create_multipart_with_headers(&harness, "versioned.txt", &[], metadata).await;
+    let first_etag = upload_part(&harness, "versioned.txt", &upload, 1, first).await;
+    let tail_etag = upload_part(&harness, "versioned.txt", &upload, 3, tail.to_vec()).await;
+    let old = complete_multipart(
         &harness,
         "versioned.txt",
-        &[],
-        old_body.clone(),
-        HeaderMap::new(),
+        &upload,
+        &[(1, first_etag), (3, tail_etag)],
     )
     .await;
     assert_eq!(old.status(), StatusCode::OK);
@@ -367,6 +376,111 @@ async fn versioning_read_and_copy_select_current_and_exact_versions() {
         copied.bytes().await.expect("copied GET body").as_ref(),
         old_body
     );
+
+    let read = async |method, key: &str, version: Option<&str>, number: &str, headers| {
+        let mut query = vec![("partNumber", number)];
+        if let Some(version) = version {
+            query.push(("versionId", version));
+        }
+        send_sigv4(
+            method,
+            &harness.endpoint,
+            &harness.bucket,
+            key,
+            &query,
+            Vec::new(),
+            headers,
+            "test",
+        )
+        .await
+    };
+    let historical = Some(old_version.as_str());
+    let head = read(
+        reqwest::Method::HEAD,
+        "versioned.txt",
+        historical,
+        "3",
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()[http::header::CONTENT_LENGTH],
+        tail.len().to_string()
+    );
+    assert_eq!(head.headers()["x-amz-mp-parts-count"], "2");
+    assert!(!head.headers().contains_key(http::header::CONTENT_RANGE));
+    assert!(head.bytes().await.unwrap().is_empty());
+
+    for (key, version) in [
+        ("versioned.txt", historical),
+        ("copied-historical.txt", None),
+    ] {
+        let part = read(reqwest::Method::GET, key, version, "3", HeaderMap::new()).await;
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()["x-amz-mp-parts-count"], "2");
+        assert_eq!(part.headers()["x-amz-meta-owner"], "archive");
+        assert_eq!(
+            part.headers()[http::header::CONTENT_RANGE],
+            format!(
+                "bytes {}-{}/{}",
+                old_body.len() - tail.len(),
+                old_body.len() - 1,
+                old_body.len()
+            )
+        );
+        assert_eq!(part.bytes().await.unwrap().as_ref(), tail);
+    }
+    let single = read(
+        reqwest::Method::GET,
+        "versioned.txt",
+        None,
+        "1",
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(single.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(single.bytes().await.unwrap().as_ref(), new_body);
+
+    for (version, number) in [(historical, "2"), (None, "3")] {
+        let missing = read(
+            reqwest::Method::GET,
+            "versioned.txt",
+            version,
+            number,
+            HeaderMap::new(),
+        )
+        .await;
+        assert_s3_error(
+            missing,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "InvalidRange",
+            "",
+        )
+        .await;
+    }
+    for number in ["0", "10001"] {
+        let invalid = read(
+            reqwest::Method::GET,
+            "versioned.txt",
+            historical,
+            number,
+            HeaderMap::new(),
+        )
+        .await;
+        assert_s3_error(invalid, StatusCode::BAD_REQUEST, "InvalidArgument", "").await;
+    }
+    let mut range = HeaderMap::new();
+    range.insert(http::header::RANGE, HeaderValue::from_static("bytes=0-1"));
+    let conflict = read(
+        reqwest::Method::GET,
+        "versioned.txt",
+        historical,
+        "3",
+        range,
+    )
+    .await;
+    assert_s3_error(conflict, StatusCode::BAD_REQUEST, "InvalidRequest", "").await;
 }
 
 #[tokio::test]

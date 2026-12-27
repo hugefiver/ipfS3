@@ -14,6 +14,7 @@ use crate::pinning::decision::ExtensionDecision;
 use crate::pinning::tags::ObjectTag;
 
 mod cancel;
+pub(crate) mod layout;
 pub(crate) mod listing;
 pub(crate) use cancel::cancel_exact_incomplete_upload_in_transaction;
 pub mod v2_zip;

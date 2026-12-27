@@ -848,70 +848,63 @@ fn selected_parts_plaintext<'a>(
     }
 }
 
-fn plain_parts_concat_stream(
+fn zip_v2_parts_stream(
     kubo: crate::kubo::KuboClient,
     parts: Vec<(String, i64, Option<String>)>,
-    audit: Option<Arc<std::sync::Mutex<ZipV2StreamAudit>>>,
+    audit: Arc<std::sync::Mutex<ZipV2StreamAudit>>,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static {
     async_stream::stream! {
         for (cid, expected_size, expected_sha256) in parts {
             let part_stream = match crate::kubo::cat::stream_cat(&kubo, &cid, None).await {
                 Ok(stream) => stream,
                 Err(_) => {
-                    if let Some(audit) = &audit {
-                        audit.lock().unwrap().failure = Some(ZipAssemblyFailure::IncompleteBody);
-                    }
+                    audit.lock().unwrap().failure = Some(ZipAssemblyFailure::IncompleteBody);
                     yield Err(std::io::Error::other(crate::error::INTERNAL_STORAGE_BACKEND_ERROR));
                     return;
                 }
             };
             tokio::pin!(part_stream);
             let mut observed = 0_i64;
-            let mut part_hash = Sha256::new();
+            let mut part_hash = expected_sha256.map(|expected| (expected, Sha256::new()));
             while let Some(chunk) = part_stream.next().await {
                 match chunk {
                     Ok(chunk) => {
-                        if let Some(audit) = &audit {
-                            let checked = i64::try_from(chunk.len()).ok().and_then(|len| observed.checked_add(len));
-                            if checked.is_none_or(|size| size > expected_size) {
-                                audit.lock().unwrap().failure = Some(ZipAssemblyFailure::InvalidPart);
-                                yield Err(std::io::Error::other("ZIP multipart part size mismatch"));
-                                return;
-                            }
-                            observed = checked.expect("checked above");
-                            part_hash.update(&chunk);
-                            let result = audit.lock().unwrap().observe(&chunk);
-                            if let Err(failure) = result {
-                                audit.lock().unwrap().failure = Some(failure);
-                                yield Err(std::io::Error::other("ZIP multipart size overflow"));
-                                return;
-                            }
+                        let checked = i64::try_from(chunk.len()).ok().and_then(|len| observed.checked_add(len));
+                        let Some(size) = checked.filter(|size| *size <= expected_size) else {
+                            audit.lock().unwrap().failure = Some(ZipAssemblyFailure::InvalidPart);
+                            yield Err(std::io::Error::other("ZIP multipart part size mismatch"));
+                            return;
+                        };
+                        observed = size;
+                        if let Some((_, hash)) = &mut part_hash {
+                            hash.update(&chunk);
+                        }
+                        let result = audit.lock().unwrap().observe(&chunk);
+                        if let Err(failure) = result {
+                            audit.lock().unwrap().failure = Some(failure);
+                            yield Err(std::io::Error::other("ZIP multipart size overflow"));
+                            return;
                         }
                         yield Ok(chunk);
                     }
                     Err(error) => {
-                        if let Some(audit) = &audit {
-                            audit.lock().unwrap().failure = Some(ZipAssemblyFailure::IncompleteBody);
-                        }
+                        audit.lock().unwrap().failure = Some(ZipAssemblyFailure::IncompleteBody);
                         yield Err(error);
                         return;
                     }
                 }
             }
-            if let Some(audit) = &audit
-                && (observed != expected_size || expected_sha256.as_ref().is_some_and(|sha| {
+            if observed != expected_size || part_hash.is_some_and(|(sha, hash)| {
                     use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD.encode(part_hash.finalize()) != *sha
-                }))
+                    base64::engine::general_purpose::STANDARD.encode(hash.finalize()) != sha
+                })
             {
                 audit.lock().unwrap().failure = Some(ZipAssemblyFailure::InvalidPart);
                 yield Err(std::io::Error::other("ZIP multipart part size or checksum mismatch"));
                 return;
             }
         }
-        if let Some(audit) = &audit {
-            audit.lock().unwrap().eof = true;
-        }
+        audit.lock().unwrap().eof = true;
     }
 }
 
@@ -1118,6 +1111,7 @@ pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
         ));
     }
     let mut previous = 0;
+    let mut numbers = Vec::with_capacity(completed.len());
     for cp in completed {
         let pn = cp
             .part_number
@@ -1129,12 +1123,15 @@ pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
             ));
         }
         previous = pn;
+        numbers.push(pn);
     }
+    let mut selected = crate::store::multipart::get_selected_parts(db, id, &numbers).await?;
     let mut parts = Vec::with_capacity(completed.len());
     let mut total = 0_i64;
-    for (index, cp) in completed.iter().enumerate() {
-        let pn = cp.part_number.expect("validated above");
-        let part = crate::store::multipart::get_part(db, id, pn).await?;
+    for (index, (cp, pn)) in completed.iter().zip(numbers).enumerate() {
+        let part = selected
+            .remove(&pn)
+            .ok_or_else(|| crate::error::AppError::InvalidPart(format!("{id}/{pn}")))?;
         if cp
             .e_tag
             .as_ref()
@@ -1184,7 +1181,7 @@ pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
         parts.push((part.cid, part.size, cp.checksum_sha256.clone()));
     }
     let audit = Arc::new(std::sync::Mutex::new(ZipV2StreamAudit::new()));
-    let stream = plain_parts_concat_stream(state.kubo.clone(), parts, Some(audit.clone()));
+    let stream = zip_v2_parts_stream(state.kubo.clone(), parts, audit.clone());
     let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
         Box::pin(stream),
         state.pinning.zip_extraction_limits().max_archive_bytes(),
@@ -1398,8 +1395,17 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
 
 pub(crate) fn completed_publication_request(
     completed: &CompletedMultipartArchive,
-) -> PublicationRequest {
-    PublicationRequest {
+) -> S3Result<PublicationRequest> {
+    let mut metadata = completed.metadata.clone();
+    if let Some(parts) = completed.selected_parts() {
+        let mut layout = parts
+            .values()
+            .map(|part| (part.part_number, part.size))
+            .collect::<Vec<_>>();
+        layout.sort_unstable_by_key(|&(number, _)| number);
+        crate::store::multipart::layout::attach(&mut metadata, layout)?;
+    }
+    Ok(PublicationRequest {
         object: PublicationObject {
             id: completed.completion_attempt_id.clone(),
             bucket: completed.bucket.clone(),
@@ -1408,7 +1414,7 @@ pub(crate) fn completed_publication_request(
             logical_size: completed.total_size,
             content_type: completed.content_type.clone(),
             etag: completed.root_cid.clone(),
-            metadata: completed.metadata.clone(),
+            metadata,
             encrypted: completed.encrypted,
             key_wrap: completed.key_wrap.clone(),
             sse_c_key_fingerprint: completed.sse_c_key_fingerprint.clone(),
@@ -1421,7 +1427,7 @@ pub(crate) fn completed_publication_request(
             cid: completed.root_cid.clone(),
             logical_size: completed.total_size,
         },
-    }
+    })
 }
 
 impl CompletedMultipartArchive {
@@ -1639,7 +1645,7 @@ async fn finalize_completed_multipart_archive_with_store<
     limits: &ProviderLimitMap,
     store: &S,
 ) -> S3Result<PublicationResult> {
-    let request = completed_publication_request(completed);
+    let request = completed_publication_request(completed)?;
     let expected_archive = request.object.clone();
 
     let commit = if let Some(decision) = &completed.pin_decision {
@@ -2138,14 +2144,7 @@ pub async fn complete_multipart_upload_inner(
                     cid
                 }
                 EncryptionMode::None if !ordinary => {
-                    let concat_stream = plain_parts_concat_stream(
-                        kubo.clone(),
-                        parts_to_concat
-                            .into_iter()
-                            .map(|(cid, size)| (cid, size, None))
-                            .collect(),
-                        None,
-                    );
+                    let concat_stream = selected_parts_plaintext(&kubo, &parts_to_concat, None);
                     let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
                         Box::pin(concat_stream),
                         state.pinning.zip_extraction_limits().max_archive_bytes(),
@@ -3150,7 +3149,7 @@ mod tests {
 
     fn completed_zip_request(completed: &CompletedMultipartArchive) -> ZipPublicationRequest {
         ZipPublicationRequest {
-            archive: completed_publication_request(completed),
+            archive: completed_publication_request(completed).unwrap(),
             entries: vec![
                 PublicationObject::from_put(
                     "entry-a".to_owned(),

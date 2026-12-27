@@ -33,10 +33,15 @@ const REPLACEMENT_CID: &str = "bafkreicurzlpz23luge5ptivjqnav4j54rhyzp63ivfjr3u6
 #[tokio::test]
 async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receipt() {
     let archive = legal_single_entry_zip();
+    let mut input = vec![0; 5 * 1024 * 1024];
     let harness = start_harness_with_root_default(
         KuboScript {
             add_replies: vec![AddReply::Ok("QmArchive")],
-            cat_bodies: [("QmPart".to_owned(), archive.clone())].into(),
+            cat_bodies: [
+                ("QmPrefix".to_owned(), input.clone()),
+                ("QmPart".to_owned(), archive.clone()),
+            ]
+            .into(),
         },
         true,
     )
@@ -48,6 +53,7 @@ async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receip
         ("x-ipfs3-zip-publish-extracted", "false"),
         ("x-ipfs3-zip-targets", "source"),
         ("x-ipfs3-zip-token", "source-only"),
+        ("x-amz-meta-owner", "tester"),
     ] {
         headers.insert(name, HeaderValue::from_str(value).unwrap());
     }
@@ -76,13 +82,23 @@ async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receip
         harness.state.store.db(),
         id,
         1,
+        "QmPrefix",
+        input.len() as i64,
+        "QmPrefix",
+    )
+    .await
+    .unwrap();
+    store::multipart::upsert_part(
+        harness.state.store.db(),
+        id,
+        3,
         "QmPart",
         archive.len() as i64,
         "QmPart",
     )
     .await
     .unwrap();
-    let body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"QmPart\"</ETag></Part></CompleteMultipartUpload>".to_vec();
+    let body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"QmPrefix\"</ETag></Part><Part><PartNumber>3</PartNumber><ETag>\"QmPart\"</ETag></Part></CompleteMultipartUpload>".to_vec();
     let complete = || async {
         support::sigv4::send_sigv4(
             reqwest::Method::POST,
@@ -107,12 +123,16 @@ async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receip
     );
     assert!(xml.contains("<RootStatus>disabled</RootStatus>"), "{xml}");
     assert_eq!(response_headers[http::header::ETAG], "\"QmArchive\"");
-    assert_eq!(
+    let source =
         store::object::get_latest(harness.state.store.db(), &harness.bucket, "archive.zip")
             .await
-            .unwrap()
-            .cid,
-        "QmArchive"
+            .unwrap();
+    assert_eq!(source.cid, "QmArchive");
+    assert_eq!(
+        source.metadata,
+        Some(
+            serde_json::json!({"owner":"tester", "ipfs-s3:multipart-layout": [[1, input.len()], [3, archive.len()]]})
+        )
     );
     assert!(
         store::object::get_latest(harness.state.store.db(), &harness.bucket, "out/file.txt")
@@ -126,7 +146,8 @@ async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receip
         response_headers[http::header::ETAG]
     );
     assert_eq!(replay.text().await.unwrap(), xml);
-    assert_eq!(harness.captured_add_file_bytes(), vec![archive]);
+    input.extend_from_slice(&archive);
+    assert_eq!(harness.captured_add_file_bytes(), vec![input]);
 }
 
 fn source_and_entries_headers(token: &str) -> HeaderMap {
@@ -509,20 +530,21 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
     let version = headers["x-amz-version-id"].to_str().unwrap();
     uuid::Uuid::parse_str(version).unwrap();
     assert!(xml.contains(&format!("<VersionId>{version}</VersionId>")));
-    assert_eq!(
+    let source =
         store::object::get_latest(harness.state.store.db(), &harness.bucket, "archive.zip")
             .await
-            .unwrap()
-            .cid,
-        "QmArchive"
-    );
+            .unwrap();
+    assert_eq!(source.cid, "QmArchive");
     assert_eq!(
+        source.metadata.unwrap()["ipfs-s3:multipart-layout"],
+        serde_json::json!([[1, archive.len()]])
+    );
+    let entry =
         store::object::get_latest(harness.state.store.db(), &harness.bucket, "out/file.txt")
             .await
-            .unwrap()
-            .cid,
-        "QmOutput"
-    );
+            .unwrap();
+    assert_eq!(entry.cid, "QmOutput");
+    assert!(entry.metadata.is_none());
     assert_eq!(count(&harness, "multipart_uploads").await, 0);
     assert_eq!(count(&harness, "multipart_parts").await, 0);
     assert_eq!(versions(&harness, "archive.zip").await, 1);

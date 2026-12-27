@@ -1,4 +1,7 @@
-use super::{CapturedZipPublication, ZipPublicationAuthority, capture::read_capture, invalid};
+use super::{
+    CapturedZipPublication, PublicationObject, ZipPublicationAuthority, capture::read_capture,
+    invalid,
+};
 use crate::{
     error::AppResult,
     store::{
@@ -25,7 +28,7 @@ pub(super) async fn verify_ownership(
     claim: &execution::Claim,
     source_guard: Option<&StandardMutationGuard>,
     settlement: &ZipExecutionSettlement,
-) -> AppResult<execution::Snapshot> {
+) -> AppResult<(execution::Snapshot, Option<PublicationObject>)> {
     let snapshot = execution::live(tx, claim).await?;
     if snapshot.id != request.batch_id
         || snapshot.owner != request.capture.origin().principal_id
@@ -110,9 +113,18 @@ pub(super) async fn verify_ownership(
         {
             return Err(invalid());
         }
-        crate::store::multipart::v2_zip::verify_complete_parts(tx, &snapshot.id, contract).await?;
+        let layout =
+            crate::store::multipart::v2_zip::verify_complete_parts(tx, &snapshot.id, contract)
+                .await?;
+        if let Some(mut source) = request.source.clone() {
+            if layout.iter().map(|(_, size)| size).sum::<i64>() != source.logical_size {
+                return Err(invalid());
+            }
+            crate::store::multipart::layout::attach(&mut source.metadata, layout)?;
+            return Ok((snapshot, Some(source)));
+        }
     }
-    Ok(snapshot)
+    Ok((snapshot, None))
 }
 
 pub(super) fn verify_source_guard(

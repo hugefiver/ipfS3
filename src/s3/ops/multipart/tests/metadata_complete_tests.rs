@@ -65,6 +65,16 @@ async fn complete_batches_only_selected_parts_and_concatenates_in_client_order()
         .unwrap();
     assert_eq!(object.size, 5 * 1024 * 1024 + 4);
     assert_eq!(object.etag, "QmSelectedRoot");
+    let bounds = |number| {
+        crate::store::multipart::layout::bounds(
+            object.metadata.as_ref(),
+            object.size as u64,
+            number,
+        )
+        .unwrap()
+    };
+    assert_eq!(bounds(2), None);
+    assert_eq!(bounds(3), Some((5 * 1024 * 1024, object.size as u64, 2)));
     let requests = kubo.received_requests().await.unwrap();
     let add = requests
         .iter()
@@ -320,6 +330,13 @@ async fn async_primary_multipart_single_part_reuses_cid_without_cat_pin_or_secon
         .await
         .unwrap();
     assert_eq!(result.output.e_tag.unwrap().value(), PIN_ROOT_CID);
+    let object = crate::store::object::get_latest(db, "test-bucket", "archive.zip")
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::store::multipart::layout::bounds(object.metadata.as_ref(), 4, 1).unwrap(),
+        Some((0, 4, 1))
+    );
     assert_eq!(
         db.query_one(jobs)
             .await

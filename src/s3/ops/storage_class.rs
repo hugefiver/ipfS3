@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use s3s::S3Result;
 use sea_orm::{
-    AccessMode, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    AccessMode, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     DatabaseTransaction, EntityTrait, IsolationLevel, QueryFilter, TransactionTrait,
 };
 
@@ -12,7 +12,41 @@ use crate::{
     store::entities::{object, object_version, physical_residency, version_residency},
 };
 
-const LOOKUP_CHUNK_SIZE: usize = 250;
+// At most two binds per object, including both directions of the residency lookup.
+const LOOKUP_CHUNK_SIZE: usize = 1000;
+
+#[derive(sea_orm::DerivePartialModel)]
+#[sea_orm(entity = "object_version::Entity", from_query_result)]
+struct VersionOwner {
+    id: String,
+    object_id: Option<String>,
+    bucket: String,
+    key: String,
+    kind: String,
+    storage_tier: String,
+}
+
+#[derive(sea_orm::DerivePartialModel)]
+#[sea_orm(entity = "version_residency::Entity", from_query_result)]
+struct Residency {
+    version_row_id: String,
+    object_id: String,
+    primary_tier: String,
+    storage_class: String,
+    cid: String,
+    revision: i64,
+}
+
+#[derive(sea_orm::DerivePartialModel)]
+#[sea_orm(entity = "physical_residency::Entity", from_query_result)]
+struct Physical {
+    tier: String,
+    cid: String,
+    node_identity: Option<String>,
+    verification_state: String,
+    verification_receipt: Option<String>,
+    verified_at: Option<chrono::DateTime<chrono::Utc>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ObjectIdentity<'a> {
@@ -101,16 +135,16 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
     object_ids.sort();
 
     let mut versions_by_object = HashMap::with_capacity(object_ids.len());
-    let mut object_by_version = HashMap::with_capacity(object_ids.len());
+    let mut residencies_by_object = HashMap::with_capacity(object_ids.len());
     for chunk in object_ids.chunks(LOOKUP_CHUNK_SIZE) {
         let rows = object_version::Entity::find()
             .filter(object_version::Column::ObjectId.is_in(chunk.to_vec()))
+            .into_partial_model::<VersionOwner>()
             .all(db)
             .await?;
         for version in rows {
             let object_id = version
                 .object_id
-                .clone()
                 .ok_or_else(|| corrupt("content version has no immutable object"))?;
             let object = selected
                 .get(&object_id)
@@ -124,47 +158,45 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
                 ));
             }
             if versions_by_object
-                .insert(object_id.clone(), version.clone())
+                .insert(object_id, (version.id, version.storage_tier))
                 .is_some()
             {
                 return Err(corrupt("immutable object has multiple content versions"));
             }
-            object_by_version.insert(version.id.clone(), object_id);
         }
-    }
 
-    let mut residencies_by_version = HashMap::with_capacity(object_ids.len());
-    for chunk in object_ids.chunks(LOOKUP_CHUNK_SIZE) {
+        // Match either side to expose broken ownership even when the other ID
+        // points outside the page. A valid pair belongs to exactly one chunk.
+        let version_ids = chunk.iter().filter_map(|id| {
+            versions_by_object
+                .get(id)
+                .map(|(version, _)| version.clone())
+        });
         let rows = version_residency::Entity::find()
-            .filter(version_residency::Column::ObjectId.is_in(chunk.to_vec()))
+            .filter(
+                Condition::any()
+                    .add(version_residency::Column::ObjectId.is_in(chunk.to_vec()))
+                    .add(version_residency::Column::VersionRowId.is_in(version_ids)),
+            )
+            .into_partial_model::<Residency>()
             .all(db)
             .await?;
-        merge_residencies(&mut residencies_by_version, rows)?;
-    }
-    let mut version_ids = object_by_version.keys().cloned().collect::<Vec<_>>();
-    version_ids.sort();
-    for chunk in version_ids.chunks(LOOKUP_CHUNK_SIZE) {
-        let rows = version_residency::Entity::find()
-            .filter(version_residency::Column::VersionRowId.is_in(chunk.to_vec()))
-            .all(db)
-            .await?;
-        merge_residencies(&mut residencies_by_version, rows)?;
-    }
-
-    let mut residencies_by_object = HashMap::with_capacity(residencies_by_version.len());
-    for residency in residencies_by_version.into_values() {
-        let Some(version_object_id) = object_by_version.get(&residency.version_row_id) else {
-            return Err(corrupt("residency owner version is missing"));
-        };
-        if version_object_id != &residency.object_id || !selected.contains_key(&residency.object_id)
-        {
-            return Err(corrupt("residency owner is not the exact content version"));
-        }
-        if residencies_by_object
-            .insert(residency.object_id.clone(), residency)
-            .is_some()
-        {
-            return Err(corrupt("immutable object has multiple residencies"));
+        for residency in rows {
+            let Some((version_id, tier)) = versions_by_object.get(&residency.object_id) else {
+                return Err(corrupt("residency owner version is missing"));
+            };
+            if &residency.version_row_id != version_id
+                || &residency.primary_tier != tier
+                || residency.cid != selected[&residency.object_id].cid
+            {
+                return Err(corrupt("residency owner is not the exact content version"));
+            }
+            if residencies_by_object
+                .insert(residency.object_id.clone(), residency)
+                .is_some()
+            {
+                return Err(corrupt("immutable object has multiple residencies"));
+            }
         }
     }
 
@@ -178,6 +210,7 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
     for chunk in residency_cids.chunks(LOOKUP_CHUNK_SIZE) {
         let rows = physical_residency::Entity::find()
             .filter(physical_residency::Column::Cid.is_in(chunk.to_vec()))
+            .into_partial_model::<Physical>()
             .all(db)
             .await?;
         for physical in rows {
@@ -193,31 +226,18 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
 
     let mut classes = HashMap::with_capacity(selected.len());
     for object_id in object_ids {
-        let Some(version) = versions_by_object.get(&object_id) else {
+        let Some((_, storage_tier)) = versions_by_object.get(&object_id) else {
             // Pre-residency object rows have no version index at all.
             classes.insert(object_id, ResidencyStorageClass::Standard);
             continue;
         };
         let Some(residency) = residencies_by_object.get(&object_id) else {
-            if version.storage_tier != "hot" {
+            if storage_tier != "hot" {
                 return Err(corrupt("cold version has no published residency"));
             }
             classes.insert(object_id, ResidencyStorageClass::Standard);
             continue;
         };
-        let object = selected[&object_id];
-        if residency.primary_tier != version.storage_tier
-            || residency.version_row_id != version.id
-            || residency.object_id != object.id
-            || version.object_id.as_deref() != Some(object.id)
-            || residency.cid != object.cid
-            || version.bucket != object.bucket
-            || version.key != object.key
-        {
-            return Err(corrupt(
-                "residency identity does not match immutable object metadata",
-            ));
-        }
 
         let tier = KuboTier::from_db_str(&residency.primary_tier)?;
         let storage_class = ResidencyStorageClass::from_db_str(&residency.storage_class)?;
@@ -242,21 +262,7 @@ pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
     Ok(classes)
 }
 
-fn merge_residencies(
-    target: &mut HashMap<String, version_residency::Model>,
-    rows: Vec<version_residency::Model>,
-) -> AppResult<()> {
-    for residency in rows {
-        if let Some(existing) = target.insert(residency.version_row_id.clone(), residency.clone())
-            && existing != residency
-        {
-            return Err(corrupt("residency changed during immutable lookup"));
-        }
-    }
-    Ok(())
-}
-
-fn validate_physical(physical: &physical_residency::Model, tier: KuboTier) -> AppResult<()> {
+fn validate_physical(physical: &Physical, tier: KuboTier) -> AppResult<()> {
     if KuboTier::from_db_str(&physical.tier)? != tier {
         return Err(corrupt("physical residency tier mismatch"));
     }
@@ -489,6 +495,16 @@ mod tests {
         .unwrap();
         assert_internal(classes_for_objects(&db, &[&owner]).await);
 
+        let other = insert_object(&db, "other-object", "other-key", "cid-owner", true).await;
+        db.execute_unprepared(
+            "UPDATE object_versions SET key = 'owner' WHERE id = 'version-bad-owner';
+             UPDATE version_residencies SET object_id = 'other-object' WHERE object_id = 'bad-owner'",
+        )
+        .await
+        .unwrap();
+        assert_internal(classes_for_objects(&db, &[&owner]).await);
+        assert_internal(classes_for_objects(&db, &[&other]).await);
+
         let db = setup().await;
         let class = insert_object(&db, "bad-class", "class", "cid-class", true).await;
         insert_residency(&db, "bad-class", "hot", "STANDARD", "cid-class", "verified").await;
@@ -604,20 +620,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_batches_more_than_250_objects() {
+    async fn lookup_batches_full_pages_and_reads_each_residency_once() {
         let db = setup().await;
-        for index in 0..251 {
+        for index in 0..1001 {
             insert_object(
                 &db,
-                &format!("object-{index}"),
-                &format!("key-{index}"),
+                &format!("object-{index:04}"),
+                &format!("key-{index:04}"),
                 &format!("cid-{index}"),
                 true,
             )
             .await;
         }
+        insert_residency(&db, "object-0000", "hot", "STANDARD", "cid-0", "pending").await;
+        insert_residency(&db, "object-1000", "hot", "STANDARD", "cid-1000", "pending").await;
         let txn = begin_read_snapshot(&db).await.unwrap();
-        let objects = store::object::list(&txn, "bucket", None, None, 300)
+        let objects = store::object::list(&txn, "bucket", None, None, 1001)
             .await
             .unwrap();
         let identities = objects
@@ -631,12 +649,14 @@ mod tests {
             .collect::<Vec<_>>();
         let meter = store::object::query_meter::QueryMeter::new(&txn);
         let classes = classes_in_snapshot(&meter, &identities).await.unwrap();
-        assert_eq!(classes.len(), 251);
+        assert_eq!(classes.len(), 1001);
         assert!(
-            meter.counts().0 <= 6,
+            meter.counts().0 <= 5,
             "owner/residency reads must stay batched"
         );
-        assert_eq!(meter.counts().1, 251);
+        assert_eq!(meter.counts().1, 1001 + 2 + 2);
+        assert!(!meter.fields().contains("created_at"));
+        assert!(!meter.fields().contains("is_latest"));
         assert!(
             classes
                 .values()

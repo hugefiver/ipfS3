@@ -11,7 +11,7 @@ use crate::support::decompress::{
     create_multipart_with_headers, start_blocking_harness, start_harness, upload_part,
     upload_part_with_headers,
 };
-use crate::support::sigv4::presign_sigv4_query;
+use crate::support::sigv4::{presign_sigv4_query, send_sigv4};
 use base64::Engine as _;
 use chrono::Utc;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -924,9 +924,11 @@ async fn v03_sse_c_put_get_and_wrong_key_range_matrix() {
 #[tokio::test]
 async fn v03_sse_c_multipart_round_trip_matrix() {
     let part_cid = "QmV03SseCPart";
+    let tail_cid = "QmV03SseCTail";
     let root_cid = "QmV03SseCRoot";
-    let plaintext = b"SSE-C multipart plaintext".to_vec();
-    let harness = start_harness(scripted(&[part_cid, root_cid], vec![])).await;
+    let mut plaintext = vec![0x5a; 5 * 1024 * 1024 + 9];
+    let tail = b"SSE-C multipart plaintext";
+    let harness = start_harness(scripted(&[part_cid, tail_cid, root_cid], vec![])).await;
     let upload_id = create_multipart_with_headers(
         &harness,
         "sse-c-multipart.bin",
@@ -963,22 +965,31 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
         sse_c_headers_for([7; 32]),
     )
     .await;
-    let part_ciphertext = harness
-        .captured_add_file_bytes()
-        .into_iter()
-        .next()
-        .expect("captured encrypted multipart part");
+    let tail_etag = upload_part_with_headers(
+        &harness,
+        "sse-c-multipart.bin",
+        &upload_id,
+        2,
+        tail.to_vec(),
+        sse_c_headers_for([7; 32]),
+    )
+    .await;
+    let mut captured = harness.captured_add_file_bytes().into_iter();
+    let part_ciphertext = captured.next().expect("captured encrypted multipart part");
     assert_ne!(
         part_ciphertext, plaintext,
         "SSE-C multipart part Kubo add must receive ciphertext"
     );
     harness.set_cat_body(part_cid, part_ciphertext);
+    harness.set_cat_body(tail_cid, captured.next().expect("encrypted tail"));
+    let start = plaintext.len();
+    plaintext.extend_from_slice(tail);
 
     let completed = complete_multipart_with_headers(
         &harness,
         "sse-c-multipart.bin",
         &upload_id,
-        &[(1, part_etag)],
+        &[(1, part_etag), (2, tail_etag)],
         sse_c_headers_for([7; 32]),
     )
     .await;
@@ -993,7 +1004,7 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
     let root_ciphertext = harness
         .captured_add_file_bytes()
         .into_iter()
-        .nth(1)
+        .nth(2)
         .expect("captured encrypted multipart root");
     assert_ne!(
         root_ciphertext, plaintext,
@@ -1035,19 +1046,72 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
             .is_empty(),
         "completed multipart part rows must be removed"
     );
-    assert_sync_multipart_pins(&harness.kubo, 2, &[]).await;
+    assert_sync_multipart_pins(&harness.kubo, 3, &[]).await;
     assert_eq!(
         kubo_query_args(&harness, "/api/v0/cat").await,
         vec![
             part_cid.to_owned(),
+            tail_cid.to_owned(),
             part_cid.to_owned(),
+            tail_cid.to_owned(),
             root_cid.to_owned(),
         ],
-        "SSE-C multipart must cat its part twice and its root once"
+        "SSE-C multipart must cat each part twice and its root once"
     );
     assert!(
         kubo_query_args(&harness, "/api/v0/pin/rm").await.is_empty(),
         "SSE-C multipart success must not unpin"
+    );
+
+    let read_tail = async |key| {
+        send_sigv4(
+            reqwest::Method::GET,
+            &harness.endpoint,
+            &harness.bucket,
+            "sse-c-multipart.bin",
+            &[("partNumber", "2")],
+            Vec::new(),
+            sse_c_headers_for(key),
+            "test",
+        )
+        .await
+    };
+    let before = kubo_call_counts(&harness).await;
+    assert_s3_error(
+        read_tail([8; 32]).await,
+        StatusCode::FORBIDDEN,
+        "AccessDenied",
+        "",
+    )
+    .await;
+    assert_eq!(kubo_call_counts(&harness).await, before);
+
+    let part = read_tail([7; 32]).await;
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        part.headers()[http::header::CONTENT_LENGTH],
+        tail.len().to_string()
+    );
+    assert_eq!(
+        part.headers()[http::header::CONTENT_RANGE],
+        format!("bytes {start}-{}/{}", plaintext.len() - 1, plaintext.len())
+    );
+    assert_eq!(part.bytes().await.unwrap().as_ref(), tail);
+
+    let requests = harness.kubo.received_requests().await.unwrap();
+    let cat = requests
+        .iter()
+        .rfind(|r| r.url.path() == "/api/v0/cat")
+        .unwrap();
+    let query: HashMap<_, _> = cat.url.query_pairs().collect();
+    assert_eq!(query["arg"], root_cid);
+    assert_eq!(
+        query["offset"].parse::<usize>().unwrap(),
+        start / CHUNK_SIZE * (CHUNK_SIZE + 28)
+    );
+    assert_eq!(
+        query["length"].parse::<usize>().unwrap(),
+        start % CHUNK_SIZE + tail.len() + 28
     );
 }
 

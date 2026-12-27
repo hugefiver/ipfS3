@@ -124,7 +124,7 @@ pub(crate) async fn verify_complete_parts(
     tx: &DatabaseTransaction,
     upload_id: &str,
     contract: &str,
-) -> AppResult<()> {
+) -> AppResult<Vec<(i32, i64)>> {
     #[derive(serde::Deserialize)]
     struct FrozenPart {
         part_number: i32,
@@ -137,14 +137,16 @@ pub(crate) async fn verify_complete_parts(
         .map(|part| part.part_number)
         .collect::<Vec<_>>();
     let current = super::get_selected_parts(tx, upload_id, &numbers).await?;
+    let mut layout = Vec::with_capacity(parts.len());
     for part in parts {
         let (strength, value) = part.etag;
         let stored = current.get(&part.part_number).ok_or_else(conflict)?;
         if strength != "strong" || stored.etag != value {
             return Err(conflict());
         }
+        layout.push((part.part_number, stored.size));
     }
-    Ok(())
+    Ok(layout)
 }
 
 /// Freeze the parsed, ordered Complete body before any CAT/add. The legacy

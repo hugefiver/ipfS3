@@ -8,6 +8,14 @@
 - Compose-network path: `http://gateway:9000` (the only endpoint exercised by rclone).
 - ETag is the IPFS CID, not an MD5 digest. Options that require an MD5 ETag are unsupported.
 
+## Reading completed parts
+
+Use `GET /bucket/key?partNumber=3` or `HEAD` with the same query to select the part numbered 3 in the completed object. `versionId` selects the layout of that version. Numbers follow the upload, so completing parts 1 and 3 leaves part 2 unavailable. The ETag remains the object CID. A copy inherits the source layout.
+
+Nonempty GETs return `206` with the part's `Content-Range`; HEAD returns `200` with its length. Multipart responses include `x-amz-mp-parts-count`. An empty final part returns `200` and length zero. Part reads use the proxy, including for encrypted objects. `x-ipfs3-download-gateway: require` returns `406`.
+
+Use numbers 1–10,000 and omit `Range` when selecting a part. A single PUT has only part 1. Missing parts and multipart versions completed before layouts were recorded return `416`; use a byte range or read the whole object instead.
+
 ## Concurrent writes
 
 When an ordinary `PutObject` races another PUT, a copy, a delete, an import, a multipart completion or a ZIP publication on the same key, successful changes take effect in database commit order. For example, an import can finish after a successful PUT and become the current object. A failed or cancelled PUT does not displace another writer. Versioned buckets retain the usual exact versions and delete-marker behavior. Deleting and recreating a bucket rejects an upload authorized for the old bucket, even when the name and owner are unchanged.

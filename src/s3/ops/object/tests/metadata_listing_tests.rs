@@ -100,9 +100,9 @@ async fn delimiter_scan_keeps_bounded_batches_and_unicode_cursor_across_batches(
     assert_eq!(first.next_cursor.as_deref(), Some("目录/1000"));
     assert!(first.is_truncated);
     assert_eq!(meter.max_rows(), 1000);
-    assert_eq!(meter.counts().1, 1004);
+    assert_eq!(meter.counts().1, keys.len());
     assert!(
-        meter.counts().0 <= 5,
+        meter.counts().0 <= 4,
         "residency lookup must remain batched"
     );
     let second = build_listing_page(
@@ -142,8 +142,8 @@ async fn flat_small_page_reads_only_page_and_one_lookahead_object() {
     assert_eq!(first.object_keys(), vec!["a"]);
     assert!(first.is_truncated);
     assert_eq!(first.next_cursor.as_deref(), Some("a"));
-    // One bucket-existence row and two object rows, without a second scan.
-    assert_eq!(meter.counts(), (2, 3));
+    // The caller already selected the bucket in this snapshot.
+    assert_eq!(meter.counts(), (1, 2));
 
     let meter = crate::store::object::query_meter::QueryMeter::new(state.store.db());
     let last = build_listing_page(
@@ -161,5 +161,5 @@ async fn flat_small_page_reads_only_page_and_one_lookahead_object() {
     assert_eq!(last.object_keys(), vec!["d"]);
     assert!(!last.is_truncated);
     assert_eq!(last.next_cursor, None);
-    assert_eq!(meter.counts(), (2, 2));
+    assert_eq!(meter.counts(), (1, 1));
 }

@@ -1428,7 +1428,7 @@ impl DecompressZipRoute {
                     let request = CapturedZipPublication {
                         batch_id: batch_id.clone(),
                         source: Some(
-                            crate::s3::ops::multipart::completed_publication_request(&completed)
+                            crate::s3::ops::multipart::completed_publication_request(&completed)?
                                 .object,
                         ),
                         source_tags: completed.tags.clone(),

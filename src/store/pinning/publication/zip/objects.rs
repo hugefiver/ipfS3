@@ -31,6 +31,7 @@ pub(super) struct NewObject<'a> {
 pub(super) async fn publish_objects(
     tx: &DatabaseTransaction,
     request: &CapturedZipPublication,
+    ordered: Vec<&PublicationObject>,
     state: BucketVersioningState,
     now: DateTime<Utc>,
     maintenance: &mut PublicationLease<'_>,
@@ -43,7 +44,7 @@ pub(super) async fn publish_objects(
     let rows = write_set(
         tx,
         request.capture.bucket(),
-        super::objects(request),
+        ordered,
         &request.manifest,
         state,
         now,

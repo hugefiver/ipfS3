@@ -549,18 +549,60 @@ fn restore_metadata(json: &Option<serde_json::Value>) -> Option<Metadata> {
     if map.is_empty() { None } else { Some(map) }
 }
 
-/// Resolve a half-open byte range `[start, end)` from an optional `Range`.
-/// `total_size` is the full object size in bytes.
-fn resolve_range(range: Option<&Range>, total_size: u64) -> S3Result<(u64, u64)> {
-    match range {
-        None => Ok((0, total_size)),
-        Some(r) => {
-            let checked = r
-                .check(total_size)
-                .map_err(|_| s3s::s3_error!(InvalidRange, "range not satisfiable"))?;
-            Ok((checked.start, checked.end))
+struct ReadSelection {
+    total: u64,
+    start: u64,
+    end: u64,
+    parts_count: Option<i32>,
+}
+
+fn resolve_read_selection(
+    obj: &object::Model,
+    range: Option<&Range>,
+    part_number: Option<i32>,
+) -> S3Result<ReadSelection> {
+    let total = u64::try_from(obj.size)
+        .map_err(|_| s3s::s3_error!(InternalError, "negative stored object size"))?;
+    let mut selection = ReadSelection {
+        total,
+        start: 0,
+        end: total,
+        parts_count: None,
+    };
+    if let Some(number) = part_number {
+        if range.is_some() {
+            return Err(s3s::s3_error!(
+                InvalidRequest,
+                "Range and partNumber cannot be combined"
+            ));
         }
+        if !(1..=10000).contains(&number) {
+            return Err(s3s::s3_error!(
+                InvalidArgument,
+                "partNumber must be between 1 and 10000"
+            ));
+        }
+        if obj.multipart {
+            let (start, end, count) =
+                crate::store::multipart::layout::bounds(obj.metadata.as_ref(), total, number)?
+                    .ok_or_else(|| s3s::s3_error!(InvalidRange, "requested part is unavailable"))?;
+            selection.start = start;
+            selection.end = end;
+            selection.parts_count = Some(count);
+        } else if number != 1 {
+            return Err(s3s::s3_error!(
+                InvalidRange,
+                "requested part is unavailable"
+            ));
+        }
+    } else if let Some(range) = range {
+        let checked = range
+            .check(total)
+            .map_err(|_| s3s::s3_error!(InvalidRange, "range not satisfiable"))?;
+        selection.start = checked.start;
+        selection.end = checked.end;
     }
+    Ok(selection)
 }
 
 struct AuthenticatedSseCObject {
@@ -1005,7 +1047,7 @@ pub async fn get_object(
     let version_id = selected.public_version_id;
     let storage_class = StorageClass::from_static(selected.residency.storage_class.as_db_str());
 
-    let has_range = req.input.range.is_some();
+    let has_range = req.input.range.is_some() || req.input.part_number.is_some();
     let is_sse_c = obj.encrypted && obj.key_wrap.is_none();
     let (sse_c_key, sse_customer_key_md5) = if is_sse_c {
         let auth = authenticate_sse_c_object(
@@ -1020,10 +1062,12 @@ pub async fn get_object(
         (None, None)
     };
 
-    let range_ref = req.input.range.as_ref();
-    let total_size = u64::try_from(obj.size)
-        .map_err(|_| s3s::s3_error!(InternalError, "negative stored object size"))?;
-    let (start, end) = resolve_range(range_ref, total_size)?;
+    let ReadSelection {
+        total: total_size,
+        start,
+        end,
+        parts_count,
+    } = resolve_read_selection(&obj, req.input.range.as_ref(), req.input.part_number)?;
 
     const GATEWAY_HEADER: &str = "x-ipfs3-download-gateway";
     let preference = req
@@ -1050,6 +1094,7 @@ pub async fn get_object(
         .extensions
         .get::<Arc<crate::config::DownloadRedirectConfig>>()
         && preference != Some(b"proxy")
+        && req.input.part_number.is_none()
         && !obj.encrypted
         && selected.residency.storage_class == crate::residency::model::StorageClass::Standard
         && !customer_key
@@ -1081,7 +1126,9 @@ pub async fn get_object(
         return Err(error);
     }
 
-    let body: StreamingBlob = if obj.encrypted {
+    let body: StreamingBlob = if req.input.part_number.is_some() && start == end {
+        StreamingBlob::from(s3s::Body::empty())
+    } else if obj.encrypted {
         // Resolve the object key used for decryption.
         let (key, authentication_error) = if let Some(wrapped) = obj.key_wrap.as_ref() {
             let key = unwrap_stored_key(state, wrapped)?;
@@ -1110,7 +1157,7 @@ pub async fn get_object(
         None => body,
     };
     let content_length = end.saturating_sub(start) as i64;
-    let content_range = if has_range {
+    let content_range = if has_range && start < end {
         Some(format!(
             "bytes {}-{}/{}",
             start,
@@ -1134,6 +1181,7 @@ pub async fn get_object(
         e_tag: Some(ETag::Strong(obj.etag.clone())),
         last_modified: Some(Timestamp::from(SystemTime::from(obj.created_at))),
         content_range,
+        parts_count,
         server_side_encryption,
         sse_customer_algorithm: is_sse_c.then(|| "AES256".to_owned()),
         sse_customer_key_md5,
@@ -1185,10 +1233,8 @@ pub async fn head_object(
     } else {
         None
     };
-    let total_size = u64::try_from(obj.size)
-        .map_err(|_| s3s::s3_error!(InternalError, "negative stored object size"))?;
-    let (start, end) = resolve_range(req.input.range.as_ref(), total_size)?;
-    let selected_length = end.saturating_sub(start) as i64;
+    let selection = resolve_read_selection(&obj, req.input.range.as_ref(), req.input.part_number)?;
+    let selected_length = (selection.end - selection.start) as i64;
 
     let server_side_encryption = if obj.encrypted && obj.key_wrap.is_some() {
         Some(ServerSideEncryption::from_static("AES256"))
@@ -1198,6 +1244,7 @@ pub async fn head_object(
 
     Ok(S3Response::new(HeadObjectOutput {
         content_length: Some(selected_length),
+        parts_count: selection.parts_count,
         content_type: obj.content_type.clone(),
         e_tag: Some(ETag::Strong(obj.etag.clone())),
         last_modified: Some(Timestamp::from(SystemTime::from(obj.created_at))),
@@ -1671,14 +1718,6 @@ async fn build_listing_page<C: sea_orm::ConnectionTrait>(
     db: &C,
     request: ListingRequest<'_>,
 ) -> S3Result<ListingPage> {
-    if !crate::store::bucket::exists(db, request.bucket).await? {
-        return Err(s3s::s3_error!(
-            NoSuchBucket,
-            "bucket not found: {}",
-            request.bucket
-        ));
-    }
-
     let mut cursor = request
         .cursor
         .filter(|value| !value.is_empty())
@@ -1828,6 +1867,9 @@ pub async fn list_objects(
     let url_encode = url_encoding_requested(encoding_type.as_ref());
     let max_keys = normalized_max_keys(req.input.max_keys);
     let txn = super::storage_class::begin_read_snapshot(state.store.db()).await?;
+    if !crate::store::bucket::exists(&txn, &bucket).await? {
+        return Err(s3s::s3_error!(NoSuchBucket, "bucket not found: {}", bucket));
+    }
     let (page, contents, common_prefixes) = listing_page_in_snapshot(
         &txn,
         ListingRequest {
@@ -3344,6 +3386,42 @@ mod tests {
                 .iter()
                 .all(|request| request.url.path() != "/api/v0/cat")
         );
+    }
+
+    #[tokio::test]
+    async fn multipart_without_layout_and_empty_tail_never_return_the_whole_object() {
+        let hot = wiremock::MockServer::start().await;
+        let state = pinning_state(hot.uri(), "request", "one", "").await;
+        let db = state.store.db();
+        publish_versioned_read_object(&state, "mpu", "mpu", TEST_CID, false, None, None, vec![])
+            .await;
+        db.execute_unprepared("UPDATE objects SET multipart=TRUE WHERE id='mpu'")
+            .await
+            .unwrap();
+        let request = |number| {
+            let mut req = get_object_request("mpu", None, http::HeaderMap::new());
+            req.input.part_number = Some(number);
+            req
+        };
+        let missing = get_object(&state, request(1)).await.unwrap_err();
+        assert_eq!(missing.code().as_str(), "InvalidRange");
+        let mut metadata = None;
+        crate::store::multipart::layout::attach(&mut metadata, [(1, 4), (3, 0)]).unwrap();
+        object::Entity::update_many()
+            .col_expr(
+                object::Column::Metadata,
+                sea_orm::sea_query::Expr::value(metadata),
+            )
+            .filter(object::Column::Id.eq("mpu"))
+            .exec(db)
+            .await
+            .unwrap();
+        let tail = get_object(&state, request(3)).await.unwrap().output;
+        assert_eq!(tail.content_length, Some(0));
+        assert_eq!(tail.parts_count, Some(2));
+        assert!(tail.content_range.is_none());
+        assert!(tail.body.unwrap().next().await.is_none());
+        assert!(hot.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

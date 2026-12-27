@@ -85,14 +85,14 @@ async fn concat_consumer_pause_preserves_ordered_bytes_and_zip_audit() {
     })
     .collect();
     let audit = Arc::new(Mutex::new(ZipV2StreamAudit::new()));
-    let mut stream = Box::pin(plain_parts_concat_stream(
+    let mut stream = Box::pin(zip_v2_parts_stream(
         crate::kubo::KuboClient::new_with_timeouts(
             peer.endpoint.clone(),
             Duration::from_secs(300),
             idle,
         ),
         parts,
-        Some(audit.clone()),
+        audit.clone(),
     ));
     let mut first = peer.request_during_read(&mut stream, "first").await;
     first.write_all(FIRST_CHUNK).await.unwrap();
@@ -138,10 +138,10 @@ async fn concat_header_failure_preserves_prior_bytes_and_fails_audit() {
         .map(|cid| (cid.to_owned(), 1, None))
         .to_vec();
     let audit = Arc::new(Mutex::new(ZipV2StreamAudit::new()));
-    let mut stream = Box::pin(plain_parts_concat_stream(
+    let mut stream = Box::pin(zip_v2_parts_stream(
         crate::kubo::KuboClient::new(peer.endpoint.clone()),
         parts,
-        Some(audit.clone()),
+        audit.clone(),
     ));
     let mut first = peer.request_during_read(&mut stream, "first").await;
     first.write_all(FIRST_CHUNK).await.unwrap();
@@ -170,10 +170,10 @@ async fn concat_header_failure_preserves_prior_bytes_and_fails_audit() {
 async fn concat_late_trailer_error_preserves_provenance_and_fails_audit() {
     let mut peer = CatPeer::start().await;
     let audit = Arc::new(Mutex::new(ZipV2StreamAudit::new()));
-    let mut stream = Box::pin(plain_parts_concat_stream(
+    let mut stream = Box::pin(zip_v2_parts_stream(
         crate::kubo::KuboClient::new(peer.endpoint.clone()),
         vec![("first".to_owned(), 1, None)],
-        Some(audit.clone()),
+        audit.clone(),
     ));
     let mut first = peer.request_during_read(&mut stream, "first").await;
     first.write_all(FIRST_CHUNK).await.unwrap();
@@ -206,10 +206,10 @@ async fn concat_zip_audit_rejects_short_long_and_wrong_checksum_parts() {
         .await;
     for (size, checksum) in [(2, None), (4, None), (3, Some("wrong".to_owned()))] {
         let audit = Arc::new(Mutex::new(ZipV2StreamAudit::new()));
-        let stream = plain_parts_concat_stream(
+        let stream = zip_v2_parts_stream(
             crate::kubo::KuboClient::new(kubo.uri()),
             vec![("first".to_owned(), size, checksum)],
-            Some(audit.clone()),
+            audit.clone(),
         );
         tokio::pin!(stream);
         let mut failed = false;

@@ -470,6 +470,35 @@ async fn multipart_decompress_admits_prefix_before_kubo() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_zip_short_part_cannot_publish_even_a_valid_archive() {
+    let archive = legal_single_entry_zip();
+    let harness = start_harness(scripted(
+        &["QmPart", "QmArchive", "QmEntry"],
+        vec![("QmPart", archive.clone()), ("QmArchive", archive.clone())],
+    ))
+    .await;
+    let key = "short.zip";
+    let id = create_multipart(&harness, key, &[("decompress-zip", "outputs/")]).await;
+    let mut uploaded = archive;
+    uploaded.push(0);
+    let etag = upload_part(&harness, key, &id, 1, uploaded).await;
+    let response = complete_multipart(&harness, key, &id, &[(1, etag)]).await;
+    assert_s3_error(response, StatusCode::BAD_REQUEST, "IncompleteBody", "").await;
+    let db = harness.state.store.db();
+    assert_eq!(
+        store::multipart::get_part(db, &id, 1).await.unwrap().cid,
+        "QmPart"
+    );
+    assert_eq!(
+        store::entities::object_version::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_zip_replaced_during_assembly_publishes_neither_archive_nor_entries() {
     let archive = legal_single_entry_zip();
     let (harness, mut blocked) = start_blocking_harness(
