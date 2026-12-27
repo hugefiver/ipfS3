@@ -303,15 +303,20 @@ pub(crate) async fn lock_plain_publication_state(
     let select =
         |sql| Statement::from_sql_and_values(backend, sql, [name.into(), incarnation.into()]);
     let row = if backend == DatabaseBackend::Postgres {
-        let unmetered = db.query_one(select(
-            "SELECT versioning_status, false AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2 AND quota_bytes IS NULL FOR SHARE",
-        )).await?;
-        match unmetered {
+        // The outer projection takes the per-key lock only after the bucket row
+        // has been locked. Subsequent publication reads use a fresh snapshot.
+        let lock = |predicate: &str| Statement::from_sql_and_values(
+            backend,
+            format!("SELECT versioning_status, quota_active,
+                       pg_advisory_xact_lock(hashtextextended($3, hashtextextended($1, 0)))
+                     FROM (SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active
+                           FROM buckets WHERE name=$1 AND incarnation=$2 {predicate}) locked"),
+            [name.into(), incarnation.into(), key.into()],
+        );
+        match db.query_one(lock("AND quota_bytes IS NULL FOR SHARE")).await? {
             Some(row) => Some(row),
             // Recheck identity under the stronger lock even if quota changed while waiting.
-            None => db.query_one(select(
-                "SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2 FOR NO KEY UPDATE",
-            )).await?,
+            None => db.query_one(lock("FOR NO KEY UPDATE")).await?,
         }
     } else {
         // A zero-row UPDATE obtains SQLite's writer slot without firing any row trigger.
@@ -320,14 +325,6 @@ pub(crate) async fn lock_plain_publication_state(
             "SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2",
         )).await?
     }.ok_or_else(|| AppError::NoSuchBucket(name.to_owned()))?;
-    if backend == DatabaseBackend::Postgres {
-        db.query_one(Statement::from_sql_and_values(
-            backend,
-            "SELECT pg_advisory_xact_lock(hashtextextended($2, hashtextextended($1, 0)))",
-            [name.into(), key.into()],
-        ))
-        .await?;
-    }
     PublicationState::from_row(row)
 }
 

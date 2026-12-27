@@ -10,6 +10,7 @@ use axum::extract::State;
 use axum::http::{Response as HttpResponse, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::{Extension, Router};
 use ipfs_s3_gateway::auth::GatewayAuth;
 use ipfs_s3_gateway::config::{Config, DownloadRedirectConfig, RateLimits};
@@ -221,7 +222,14 @@ async fn run_gateway() -> anyhow::Result<()> {
     };
     let metrics = exporter.as_ref().map(|(_, metrics)| Arc::clone(metrics));
     let signal = shutdown::ShutdownSignal::install()?;
-    let listener = tokio::net::TcpListener::bind(cfg.server.bind).await?;
+    let listener = tokio::net::TcpListener::bind(cfg.server.bind)
+        .await?
+        .tap_io(|stream| {
+            // A short final frame released after Kubo EOF must not wait for a delayed ACK.
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::debug!(%error, "could not enable TCP_NODELAY");
+            }
+        });
     let participant = Arc::get_mut(&mut state)
         .expect("unshared gateway state")
         .store

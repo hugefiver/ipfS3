@@ -148,7 +148,12 @@ pub(crate) async fn request_bucket_scope<'a, T>(
     req: &S3Request<T>,
     name: &str,
 ) -> S3Result<Scope<'a>> {
-    let (scope, _) = load_request_bucket_scope(state, state.store.db(), req, name).await?;
+    let user = subject(state, req)?;
+    let db = state.store.db();
+    if user.is_none() {
+        return Ok(load_request_bucket_scope(state, db, req, name).await?.0);
+    }
+    let (scope, _) = put_bucket_scope(state, db, user, name).await?;
     Ok(scope)
 }
 
