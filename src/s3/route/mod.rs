@@ -3,6 +3,7 @@ mod direct_zip;
 mod directory_root;
 pub mod gateway;
 pub mod import_object;
+mod tag_search;
 
 use s3s::S3Result;
 

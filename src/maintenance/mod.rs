@@ -48,6 +48,7 @@ pub async fn admit_http(State(state): State<Arc<AppState>>, req: Request, next: 
     let writes = match *req.method() {
         Method::GET => query::query_key_is_present(req.uri(), "ipfs3-directory-cid"),
         Method::HEAD | Method::OPTIONS => false,
+        Method::POST if crate::s3::ops::select::is_select(req.uri()) => false,
         Method::POST if query::query_key_is_present(req.uri(), query::ZIP_REBUILD) => {
             !query::authenticated_business_query_pairs(req.uri()).is_ok_and(|pairs| {
                 matches!(pairs.as_slice(), [(selector, value)] if selector == query::ZIP_REBUILD && value.is_empty())

@@ -5,6 +5,7 @@ pub(super) mod list_uploads;
 pub mod multipart;
 pub mod object;
 mod object_body;
+pub(crate) mod select;
 pub(crate) mod storage_class;
 pub mod tagging;
 pub mod versioning;

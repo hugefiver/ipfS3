@@ -51,7 +51,7 @@ impl S3Access for GatewayAccess {
         };
         if let Some((limiter, peer)) = request_limiter(cx.extensions_mut()) {
             let user = verified_user(principal.as_ref(), cx.credentials());
-            let get_object = cx.s3_op().name() == "GetObject";
+            let get_object = matches!(cx.s3_op().name(), "GetObject" | "SelectObjectContent");
             let peer = if user.is_none() {
                 peer.map(|peer| limiter.anonymous_client_ip(peer, cx.headers(), get_object))
             } else {

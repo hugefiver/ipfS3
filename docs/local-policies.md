@@ -72,6 +72,7 @@ All conditions on a rule must match. Tag condition tables must contain at least 
 
 ## Operations spanning multiple resources
 
+- [SelectObjectContent](object-queries.md) requires a signed `GetObject` grant on the current object. Tag search requires `SearchObjectTags` and `ListObjectsV2` over the requested prefix. Only keys that also pass both `GetObjectTagging` and `GetObject` using the current object's actual tags appear in the results.
 - Copy checks `GetObject` on the source and `CopyObject` on the destination. Only replacement tags explicitly supplied with `REPLACE` count as `CopyObject` request tags; tags inherited from the source do not.
 - [Saving or releasing a directory root](directory-cid.md#save-or-release-a-directory-root) requires `ManageDirectoryRoot` and `ListObjectsV2` on the entire prefix. Saving also requires `GetObject` on each current object with its existing tags.
 - Multi-object delete evaluates `DeleteObject` independently for each key and version. An authorized mutation can supersede a pending import that owns the same destination. This finishes that import as a whole; it does not delete published objects at its other destinations.

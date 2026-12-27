@@ -72,7 +72,7 @@ pub(super) async fn classes_for_objects(
 /// Listing rows and all batched owner/residency/physical reads share this
 /// snapshot. SQLite BEGIN retains its first read; PostgreSQL needs explicit
 /// REPEATABLE READ instead of its default READ COMMITTED.
-pub(super) async fn begin_read_snapshot(db: &DatabaseConnection) -> AppResult<DatabaseTransaction> {
+pub(crate) async fn begin_read_snapshot(db: &DatabaseConnection) -> AppResult<DatabaseTransaction> {
     Ok(if db.get_database_backend() == DatabaseBackend::Sqlite {
         db.begin().await?
     } else {

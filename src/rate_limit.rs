@@ -182,8 +182,7 @@ impl DownloadBudget {
                     }
                 };
                 while !bytes.is_empty() {
-                    let len = bytes.len().min(budget.slice_len);
-                    budget.take(len).await;
+                    let len = budget.take_slice(bytes.len()).await;
                     yield Ok(Frame::data(bytes.split_to(len)));
                 }
             }
@@ -191,13 +190,14 @@ impl DownloadBudget {
         StreamingBlob::from(s3s::Body::http_body(StreamBody::new(stream)))
     }
 
-    async fn take(&self, len: usize) {
+    pub(crate) async fn take_slice(&self, remaining: usize) -> usize {
+        let len = remaining.min(self.slice_len);
         loop {
             let deadline = {
                 let mut bucket = self.bucket.lock().unwrap();
                 let now = Instant::now();
                 match bucket.try_take(len as u64, now) {
-                    Ok(()) => return,
+                    Ok(()) => return len,
                     Err(deficit) => {
                         now + Duration::from_nanos(deficit.div_ceil(bucket.rate) as u64)
                     }

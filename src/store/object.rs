@@ -9,6 +9,8 @@ use serde_json::Value as JsonValue;
 
 use super::entities::{object, object_version};
 
+pub(crate) mod tag_search;
+
 pub(super) fn legacy_current() -> sea_orm::Condition {
     sea_orm::Condition::all()
         .add(Expr::cust("objects.is_latest = TRUE"))

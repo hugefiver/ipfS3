@@ -29,6 +29,7 @@ pub enum Action {
     CopyObject,
     ListObjects,
     ListObjectsV2,
+    SearchObjectTags,
     ManageDirectoryRoot,
     ListObjectVersions,
     ListMultipartUploads,
@@ -65,7 +66,7 @@ impl Action {
             | PutBucketCors
             | DeleteBucketCors => matches!(resource, Resource::Bucket),
             ListObjects | ListObjectsV2 | ListObjectVersions | ListMultipartUploads
-            | ManageDirectoryRoot => {
+            | ManageDirectoryRoot | SearchObjectTags => {
                 matches!(resource, Resource::Prefix(_))
             }
             ImportObject

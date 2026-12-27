@@ -4,7 +4,6 @@
 
 ### S3 and client extensions
 
-- S3 Select and tag-based search. Search can be eventually consistent and is separate from authorization.
 - Static website hosting via IPFS Gateway and DNSLink.
 - Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source.
 
@@ -20,6 +19,7 @@
 - Object PUT, GET, HEAD, COPY, single and batch DELETE, ListObjects v1/v2 and per-version tags. The object ETag is its IPFS CID; standard PUT also returns the CID and its `ipfs://` URI in response headers.
 - Multipart upload initiation, part upload, `ListParts`, completion and abort. [ListMultipartUploads](docs/local-policies.md#operations-spanning-multiple-resources) lists incomplete uploads by bucket and prefix; `ListParts` lists the parts of one upload. Encrypted parts must use the same SSE-C key as the upload.
 - Bucket versioning (enable/suspend), `ListObjectVersions`, delete markers and exact-version operations.
+- [Object queries](docs/object-queries.md): streaming S3 Select for CSV and JSON Lines, and signed tag search over readable current objects.
 - Path-style bucket CORS. CORS and lifecycle configuration APIs honor `ExpectedBucketOwner` when supplied.
 
 ### Access control and limits

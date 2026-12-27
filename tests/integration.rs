@@ -52,8 +52,14 @@ mod lifecycle_multipart;
 #[path = "integration/pinning.rs"]
 mod pinning;
 
+#[path = "integration/select.rs"]
+mod select;
+
 #[path = "integration/sigv4.rs"]
 mod sigv4;
+
+#[path = "integration/tag_search.rs"]
+mod tag_search;
 
 #[path = "integration/tier_reads.rs"]
 mod tier_reads;

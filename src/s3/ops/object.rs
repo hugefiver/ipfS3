@@ -993,7 +993,16 @@ pub async fn get_object(
 ) -> S3Result<S3Response<GetObjectOutput>> {
     let bucket = &req.input.bucket;
     let key = &req.input.key;
-    let scope = access::request_bucket_scope(state, &req, bucket).await?;
+    let scope = if let Some(expected) = req.input.expected_bucket_owner.as_deref() {
+        let (scope, model) =
+            access::existing_bucket_scope(state, state.store.db(), &req, bucket).await?;
+        if model.owner.as_deref() != Some(expected) {
+            return Err(s3s::s3_error!(AccessDenied));
+        }
+        scope
+    } else {
+        access::request_bucket_scope(state, &req, bucket).await?
+    };
     let selected = select_s3_object(
         state,
         &scope,

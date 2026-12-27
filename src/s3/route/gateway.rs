@@ -12,6 +12,7 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum RouteKind {
+    TagSearch,
     DirectoryRoot,
     DirectZip,
     PinStatus,
@@ -49,7 +50,9 @@ impl GatewayRoute {
         headers: &HeaderMap,
         extensions: &mut http::Extensions,
     ) -> Option<RouteKind> {
-        if super::directory_root::matches(uri) {
+        if super::tag_search::matches(uri) {
+            Some(RouteKind::TagSearch)
+        } else if super::directory_root::matches(uri) {
             Some(RouteKind::DirectoryRoot)
         } else if super::direct_zip::matches(uri) {
             Some(RouteKind::DirectZip)
@@ -94,6 +97,7 @@ impl S3Route for GatewayRoute {
             .remove::<RouteKind>()
             .or_else(|| self.classify(&req.method, &req.uri, &req.headers, &mut req.extensions));
         match route {
+            Some(RouteKind::TagSearch) => super::tag_search::call(&self.state, req).await,
             Some(RouteKind::DirectoryRoot) => super::directory_root::call(&self.state, req).await,
             Some(RouteKind::DirectZip) => super::direct_zip::call(&self.state, req).await,
             Some(RouteKind::PinStatus) => {

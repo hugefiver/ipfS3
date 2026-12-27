@@ -214,6 +214,13 @@ impl S3 for S3Impl {
         super::ops::object::get_object(&self.state, req).await
     }
 
+    async fn select_object_content(
+        &self,
+        req: S3Request<SelectObjectContentInput>,
+    ) -> S3Result<S3Response<SelectObjectContentOutput>> {
+        super::ops::select::select_object_content(&self.state, req).await
+    }
+
     async fn head_object(
         &self,
         req: S3Request<HeadObjectInput>,
