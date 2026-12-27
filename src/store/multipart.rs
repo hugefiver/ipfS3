@@ -279,7 +279,7 @@ async fn lock_upload(
     Ok(query.one(tx).await?)
 }
 
-async fn delete_locked_upload(
+pub(crate) async fn delete_locked_upload(
     tx: &impl ConnectionTrait,
     upload: &multipart_upload::Model,
 ) -> AppResult<()> {
@@ -509,12 +509,47 @@ pub async fn get_part<C: ConnectionTrait>(
         .ok_or_else(|| AppError::InvalidPart(format!("{upload_id}/{part_number}")))
 }
 
-#[derive(Debug, sea_orm::FromQueryResult)]
+#[derive(Debug, PartialEq, Eq, sea_orm::FromQueryResult)]
 pub(crate) struct SelectedPart {
     pub part_number: i32,
     pub cid: String,
     pub size: i64,
     pub etag: String,
+}
+
+pub(crate) type SelectedParts = std::sync::Arc<std::collections::HashMap<i32, SelectedPart>>;
+
+/// UploadPart takes a shared bucket lock. Once Complete owns the bucket,
+/// the selected records cannot change again before this transaction commits.
+pub(crate) async fn verify_selected_parts(
+    tx: &DatabaseTransaction,
+    upload_id: &str,
+    expected: &SelectedParts,
+) -> AppResult<()> {
+    let numbers = expected.keys().copied().collect::<Vec<_>>();
+    if get_selected_parts(tx, upload_id, &numbers).await? != **expected {
+        return Err(AppError::InvalidPart(
+            "selected multipart part changed".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_completion(
+    tx: &DatabaseTransaction,
+    target: &MultipartUploadTargetIdentity,
+    parts: Option<&SelectedParts>,
+) -> AppResult<multipart_upload::Model> {
+    let upload = lock_upload(tx, &target.upload_id)
+        .await?
+        .filter(|u| {
+            u.bucket == target.bucket && u.key == target.key && u.created_at == target.initiated_at
+        })
+        .ok_or_else(|| AppError::NoSuchUpload(target.upload_id.clone()))?;
+    if let Some(parts) = parts {
+        verify_selected_parts(tx, &target.upload_id, parts).await?;
+    }
+    Ok(upload)
 }
 
 /// Loads only the parts selected by Complete, leaving request-order validation

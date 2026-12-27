@@ -470,6 +470,62 @@ async fn multipart_decompress_admits_prefix_before_kubo() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multipart_zip_replaced_during_assembly_publishes_neither_archive_nor_entries() {
+    let archive = legal_single_entry_zip();
+    let (harness, mut blocked) = start_blocking_harness(
+        scripted(
+            &["QmOldPart", "QmArchive", "QmEntry"],
+            vec![
+                ("QmOldPart", archive.clone()),
+                ("QmArchive", archive.clone()),
+            ],
+        ),
+        KuboBlockTarget::Cat,
+    )
+    .await;
+    let key = "race.zip";
+    let id = create_multipart(&harness, key, &[("decompress-zip", "outputs/")]).await;
+    let size = archive.len() as i64;
+    let old = upload_part(&harness, key, &id, 1, archive).await;
+    let parts = [(1, old)];
+    let db = harness.state.store.db();
+    let (response, ()) = tokio::join!(complete_multipart(&harness, key, &id, &parts), async {
+        blocked.wait_until_blocked().await;
+        // The mock server is blocked serving CAT. Commit the competing UploadPart
+        // directly at its database boundary before letting assembly continue.
+        store::multipart::upsert_part(db, &id, 1, "QmNewPart", size, "QmNewPart")
+            .await
+            .unwrap();
+        blocked.release();
+    });
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        xml_element_text(&response.text().await.unwrap(), "Code"),
+        "InvalidPart"
+    );
+    assert_eq!(
+        store::multipart::get_part(db, &id, 1).await.unwrap().etag,
+        "QmNewPart"
+    );
+    assert_eq!(
+        store::entities::object_version::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store::zip::snapshot(db, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .batch
+            .state,
+        "open"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn versioning_multipart_publication_loses_to_newer_import_atomically() {
     let archive_body = legal_single_entry_zip();
     let (harness, mut kubo_block) = start_blocking_harness(

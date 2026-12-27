@@ -2883,7 +2883,7 @@ async fn completed_publication_winner_removes_the_exact_upload() {
         publication.archive,
         publication.entries,
         Some(&batch),
-        Some(&upload_target),
+        Some(&UploadCommit::from(&upload_target)),
         Some(&guard),
         None,
         Vec::new(),

@@ -90,6 +90,45 @@ async fn complete_batches_only_selected_parts_and_concatenates_in_client_order()
 }
 
 #[tokio::test]
+async fn completion_checks_only_assembled_parts_even_without_client_etags() {
+    let kubo = multipart_kubo(&[]).await;
+    let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
+    let db = state.store.db();
+    seed_selected_parts(&state).await;
+    let mut req = selected_request(&[(3, "QmLast")]);
+    req.input
+        .multipart_upload
+        .as_mut()
+        .unwrap()
+        .parts
+        .as_mut()
+        .unwrap()[0]
+        .e_tag = None;
+    let stale = complete_multipart_upload_inner(&state, req).await.unwrap();
+    crate::store::multipart::upsert_part(db, "upload-selected", 3, "QmNew", 4, "QmNew")
+        .await
+        .unwrap();
+    let error = finalize_completed_multipart_archive(&state, &stale)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().as_str(), "InvalidPart");
+
+    let current = complete_multipart_upload_inner(&state, selected_request(&[(3, "QmNew")]))
+        .await
+        .unwrap();
+    crate::store::multipart::upsert_part(db, "upload-selected", 2, "QmOther", 5, "QmOther")
+        .await
+        .unwrap();
+    finalize_completed_multipart_archive(&state, &current)
+        .await
+        .unwrap();
+    let object = crate::store::object::get_latest(db, "test-bucket", "archive.zip")
+        .await
+        .unwrap();
+    assert_eq!(object.cid, "QmNew");
+}
+
+#[tokio::test]
 async fn sync_pin_failure_preserves_selected_parts_and_never_publishes() {
     let kubo = MockServer::start().await;
     Mock::given(method("POST"))

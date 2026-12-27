@@ -135,7 +135,7 @@ async fn publish(
         request.archive,
         request.entries,
         Some(batch),
-        Some(target),
+        Some((&target).into()),
         Some(guard),
         None,
         vec![],

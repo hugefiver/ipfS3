@@ -69,11 +69,22 @@ pub async fn publish_captured_zip(
     rules: &crate::pinning::zip_policy::ValidatedZipOutputRules,
     mode: crate::config::OptionalPinControlMode,
 ) -> AppResult<Vec<(String, PublicationResult)>> {
+    publish_selected_zip(db, request, config, rules, mode, None).await
+}
+
+pub(crate) async fn publish_selected_zip(
+    db: &DatabaseConnection,
+    request: CapturedZipPublication,
+    config: &crate::pinning::config::ValidatedPinningConfig,
+    rules: &crate::pinning::zip_policy::ValidatedZipOutputRules,
+    mode: crate::config::OptionalPinControlMode,
+    parts: Option<crate::store::multipart::SelectedParts>,
+) -> AppResult<Vec<(String, PublicationResult)>> {
     let selection = request
         .capture
         .resolve_current_with_rules(config, rules, mode)
         .map_err(|error| AppError::InvalidPinningRequest(error.to_string()))?;
-    publish_captured_zip_with_limits(db, request, &config.provider_limits, &selection).await
+    publish_captured_zip_with_limits(db, request, &config.provider_limits, &selection, parts).await
 }
 
 pub(super) async fn publish_captured_zip_with_limits(
@@ -81,6 +92,7 @@ pub(super) async fn publish_captured_zip_with_limits(
     request: CapturedZipPublication,
     current_limits: &crate::pinning::config::ProviderLimitMap,
     selection: &CapturedZipIntent,
+    parts: Option<crate::store::multipart::SelectedParts>,
 ) -> AppResult<Vec<(String, PublicationResult)>> {
     let selection = std::sync::Arc::new(selection.clone());
     let current_limits = std::sync::Arc::new(current_limits.clone());
@@ -89,10 +101,18 @@ pub(super) async fn publish_captured_zip_with_limits(
         let request = request.clone();
         let current_limits = current_limits.clone();
         let selection = selection.clone();
+        let parts = parts.clone();
         match db
             .transaction(|tx| {
                 Box::pin(async move {
-                    publish_in_transaction(tx, &request, &current_limits, &selection).await
+                    publish_in_transaction(
+                        tx,
+                        &request,
+                        &current_limits,
+                        &selection,
+                        parts.as_ref(),
+                    )
+                    .await
                 })
             })
             .await
@@ -196,6 +216,7 @@ pub(super) async fn publish_in_transaction(
     request: &CapturedZipPublication,
     current_limits: &crate::pinning::config::ProviderLimitMap,
     selection: &CapturedZipIntent,
+    parts: Option<&crate::store::multipart::SelectedParts>,
 ) -> AppResult<Vec<(String, PublicationResult)>> {
     validate(request)?;
     crate::store::import::ownership::lock_bucket_for_ownership(tx, request.capture.bucket())
@@ -204,6 +225,10 @@ pub(super) async fn publish_in_transaction(
     let admission = match &request.authority {
         ZipPublicationAuthority::Legacy(authority) => {
             legacy::verify_ownership(tx, request, authority).await?;
+            if let Some(parts) = parts {
+                crate::store::multipart::verify_selected_parts(tx, &request.batch_id, parts)
+                    .await?;
+            }
             None
         }
         ZipPublicationAuthority::Execution {

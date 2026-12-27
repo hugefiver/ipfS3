@@ -462,6 +462,9 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
         setup_source_and_entries(BucketVersioningState::Enabled, false).await;
     rollback_before_source_and_entries_publication(&harness, &id).await;
     let cat_calls = kubo_cat_calls(&harness).await;
+    store::multipart::upsert_part(harness.state.store.db(), &id, 2, "QmUnused", 1, "QmUnused")
+        .await
+        .unwrap();
     expire_admitted_lease(&harness).await;
     let conflicting = complete_at(
         &harness,
@@ -558,6 +561,51 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
     );
     assert_eq!(harness.captured_add_file_bytes().len(), 3);
     assert_eq!(kubo_cat_calls(&harness).await, cat_calls);
+}
+
+#[tokio::test]
+async fn retained_multipart_retry_rejects_a_replaced_selected_part() {
+    let (harness, id, archive) =
+        setup_source_and_entries(BucketVersioningState::Enabled, false).await;
+    rollback_before_source_and_entries_publication(&harness, &id).await;
+    let replacement = support::sigv4::send_sigv4(
+        reqwest::Method::PUT,
+        &harness.endpoint,
+        &harness.bucket,
+        "archive.zip",
+        &[("partNumber", "1"), ("uploadId", &id)],
+        vec![0; archive.len()],
+        HeaderMap::new(),
+        "test",
+    )
+    .await;
+    assert_eq!(replacement.status(), StatusCode::OK);
+    assert_eq!(
+        replacement.headers()[http::header::ETAG],
+        format!("\"{REPLACEMENT_CID}\"")
+    );
+    let calls = harness.kubo.received_requests().await.unwrap().len();
+    expire_admitted_lease(&harness).await;
+    let retry = complete(&harness, &id).await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    assert_eq!(count(&harness, "objects").await, 0);
+    assert_eq!(count(&harness, "object_versions").await, 0);
+    assert_eq!(
+        count(
+            &harness,
+            "zip_v2_mpu_intakes WHERE response_xml IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        store::multipart::get_part(harness.state.store.db(), &id, 1)
+            .await
+            .unwrap()
+            .etag,
+        REPLACEMENT_CID
+    );
+    assert_eq!(harness.kubo.received_requests().await.unwrap().len(), calls);
 }
 
 #[tokio::test]

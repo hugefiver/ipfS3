@@ -206,6 +206,7 @@ pub(in crate::store::pinning::publication) async fn publish_legacy_in_transactio
         },
         current_limits,
         &selection,
+        None,
     )
     .await?;
     results

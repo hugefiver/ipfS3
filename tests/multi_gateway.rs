@@ -440,7 +440,6 @@ async fn signed_complete_multipart_upload(
     key: &str,
     upload_id: &str,
     part_etag: &str,
-    dispatched: tokio::sync::oneshot::Sender<()>,
 ) -> reqwest::Response {
     let body = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"{}\"</ETag></Part></CompleteMultipartUpload>",
@@ -462,24 +461,7 @@ async fn signed_complete_multipart_upload(
         headers,
         "test",
     );
-    tokio::pin!(request);
-    let mut dispatched = Some(dispatched);
-    http_call(
-        "signed CompleteMultipartUpload",
-        std::future::poll_fn(|cx| {
-            // send_sigv4 has no await before reqwest's send().await. Polling it therefore
-            // starts the actual network operation, unlike constructing an async future.
-            let poll = request.as_mut().poll(cx);
-            if let Some(dispatched) = dispatched.take() {
-                assert!(poll.is_pending(), "Complete returned before bucket unlock");
-                dispatched
-                    .send(())
-                    .expect("race must observe Complete dispatch");
-            }
-            poll
-        }),
-    )
-    .await
+    http_call("signed CompleteMultipartUpload", request).await
 }
 
 async fn signed_abort_multipart_upload(
@@ -566,45 +548,119 @@ struct LifecycleMultipartActionRow {
     failure_class: Option<String>,
 }
 
-async fn lock_lifecycle_bucket(
-    bucket: &str,
-) -> (sea_orm::DatabaseConnection, sea_orm::DatabaseTransaction) {
+async fn lock_multipart_upload(
+    upload_id: &str,
+) -> (
+    sea_orm::DatabaseConnection,
+    sea_orm::DatabaseTransaction,
+    i32,
+) {
     let database_url = std::env::var("IPFS_S3_MULTI_GATEWAY_DATABASE_URL")
         .expect("multi-gateway database URL is required");
-    let database = http_call("connect for bucket lock", Database::connect(database_url))
+    let database = http_call("connect for upload lock", Database::connect(database_url))
         .await
-        .expect("connect to PostgreSQL for the bucket lock");
+        .expect("connect to PostgreSQL for the upload lock");
     let locked = tokio::time::timeout(HTTP_TIMEOUT, async {
         let transaction = database.begin().await?;
-        // Allow action persistence's FK KEY SHARE lock, while still conflicting
-        // with the production bucket FOR UPDATE lock used by the worker.
+        // Scan leases live on the bucket. Block only the final upload mutation
+        // so the scanner can enqueue the action and a worker can claim it.
         let rows = transaction
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT name FROM buckets WHERE name = $1 FOR NO KEY UPDATE",
-                [bucket.into()],
+                "SELECT pg_backend_pid() AS pid FROM multipart_uploads WHERE upload_id = $1 FOR NO KEY UPDATE",
+                [upload_id.into()],
             ))
             .await?;
         if rows.len() != 1 {
             return Err(sea_orm::DbErr::Custom(
-                "expected exactly one race bucket".to_owned(),
+                "expected exactly one race upload".to_owned(),
             ));
         }
-        Ok(transaction)
+        Ok((transaction, rows[0].try_get("", "pid")?))
     })
     .await;
     // On acquisition error/timeout the owned transaction drops (rollback) before
     // closing the pool. Never return a connection without its live row lock.
     match locked {
-        Ok(Ok(transaction)) => (database, transaction),
+        Ok(Ok((transaction, pid))) => (database, transaction, pid),
         _ => {
             database
                 .close()
                 .await
-                .expect("close failed bucket lock connection");
-            panic!("could not acquire the exact bucket row lock within the timeout");
+                .expect("close failed upload lock connection");
+            panic!("could not acquire the exact upload row lock within the timeout");
         }
     }
+}
+
+async fn wait_for_upload_waiter(tx: &sea_orm::DatabaseTransaction, blocker: i32) -> i32 {
+    http_call("wait for competing multipart transaction", async {
+        loop {
+            if let Some(row) = tx
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+                    [blocker.into()],
+                ))
+                .await
+                .unwrap()
+            {
+                return row.try_get("", "pid").unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires two gateways, PostgreSQL and Kubo"]
+async fn multi_gateway_replaced_part_cannot_be_completed_with_old_etag() {
+    let (a, b, _, _) = multi_gateway_endpoints();
+    let (bucket, client) = create_bucket_at(&a, "mpu-replace").await;
+    let key = "part.bin";
+    let create = signed_create_multipart_upload(&a, &bucket, key).await;
+    let id = required_xml_element(&create.text().await.unwrap(), "UploadId");
+    let old = signed_upload_multipart_part(&a, &bucket, key, &id, b"old".to_vec()).await;
+    let old_etag = old.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .trim_matches('"');
+
+    // Queue UploadPart on the upload row, then Complete behind UploadPart's
+    // bucket lock. The replacement commits before Complete can publish.
+    let (db, tx, holder) = lock_multipart_upload(&id).await;
+    let (replacement, stale) = tokio::join!(
+        signed_upload_multipart_part(&b, &bucket, key, &id, b"new".to_vec()),
+        async {
+            let writer = wait_for_upload_waiter(&tx, holder).await;
+            let (complete, ()) = tokio::join!(
+                signed_complete_multipart_upload(&a, &bucket, key, &id, old_etag),
+                async {
+                    wait_for_upload_waiter(&tx, writer).await;
+                    tx.rollback().await.unwrap();
+                }
+            );
+            complete
+        }
+    );
+    db.close().await.unwrap();
+    assert_eq!(replacement.status(), 200);
+    assert_s3_error_code(
+        stale.status().as_u16(),
+        &stale.text().await.unwrap(),
+        "InvalidPart",
+    );
+    assert_eq!(signed_get_object(&b, &bucket, key).await.status(), 404);
+    let current = replacement.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .trim_matches('"');
+    let complete = signed_complete_multipart_upload(&a, &bucket, key, &id, current).await;
+    assert_eq!(complete.status(), 200);
+    assert_get(&client, key, b"new").await;
+    delete_object(&client, key).await;
+    delete_bucket(&client).await;
 }
 
 async fn age_exact_multipart_upload_for_lifecycle(upload_id: &str) -> u64 {
@@ -713,13 +769,11 @@ async fn wait_for_claimed_lifecycle_multipart_action(
             "unexpected or duplicate lifecycle actions before the race; last observed safe row states: {last_observed_safe_row_states}"
         );
         if let Some(row) = matching.first() {
-            // The test owns the bucket row lock: scanning and claiming may progress,
-            // but the worker cannot finish aborting this upload until we release it.
             match row.state.as_str() {
                 "pending" => {}
                 "claimed" => return (*row).clone(),
                 state => panic!(
-                    "unexpected pre-race action state {state} while bucket locked; last observed safe row states: {last_observed_safe_row_states}"
+                    "unexpected pre-race action state {state} while upload locked; last observed safe row states: {last_observed_safe_row_states}"
                 ),
             }
         }
@@ -1483,12 +1537,12 @@ enum LifecycleAbortMultipartRaceStage {
     PartUploaded,
     UploadAged,
     LifecycleConfigured,
-    BucketLockAcquired,
+    UploadLockAcquired,
     ClaimedActionObserved,
     RaceStarted,
     CompleteRequestDispatched,
     ClaimedActionRechecked,
-    BucketLockReleased,
+    UploadLockReleased,
     CompleteResponse,
     TerminalWaitEntered,
     TerminalStateEvaluation,
@@ -1505,12 +1559,12 @@ impl LifecycleAbortMultipartRaceStage {
             Self::PartUploaded => "part-uploaded",
             Self::UploadAged => "upload-aged",
             Self::LifecycleConfigured => "lifecycle-configured",
-            Self::BucketLockAcquired => "bucket-lock-acquired",
+            Self::UploadLockAcquired => "upload-lock-acquired",
             Self::ClaimedActionObserved => "claimed-action-observed",
             Self::RaceStarted => "race-started",
             Self::CompleteRequestDispatched => "complete-request-dispatched",
             Self::ClaimedActionRechecked => "claimed-action-rechecked",
-            Self::BucketLockReleased => "bucket-lock-released",
+            Self::UploadLockReleased => "upload-lock-released",
             Self::CompleteResponse => "complete-response",
             Self::TerminalWaitEntered => "terminal-wait-entered",
             Self::TerminalStateEvaluation => "terminal-state-evaluation",
@@ -1589,39 +1643,39 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
     assert!(!part_etag.is_empty(), "part ETag must not be empty");
     record_lifecycle_abort_multipart_race_stage(LifecycleAbortMultipartRaceStage::PartUploaded);
 
-    let lifecycle_put = signed_put_lifecycle_configuration(
-        &endpoint_b,
-        &bucket_name,
-        lifecycle_abort_multipart_configuration_xml("abort-aged-upload"),
-    )
-    .await;
     assert_eq!(
-        lifecycle_put.status().as_u16(),
-        200,
-        "signed abort lifecycle configuration PUT through B"
+        http_call(
+            "age exact multipart upload",
+            age_exact_multipart_upload_for_lifecycle(&upload_id)
+        )
+        .await,
+        1,
+        "exactly one multipart upload must be aged"
     );
-    record_lifecycle_abort_multipart_race_stage(
-        LifecycleAbortMultipartRaceStage::LifecycleConfigured,
-    );
+    record_lifecycle_abort_multipart_race_stage(LifecycleAbortMultipartRaceStage::UploadAged);
 
-    let (database, transaction) = lock_lifecycle_bucket(&bucket_name).await;
-    let mut bucket_lock = Some(transaction);
+    let (database, transaction, holder) = lock_multipart_upload(&upload_id).await;
+    let mut upload_lock = Some(transaction);
     // Catch assertion/timeout panics so both the owned transaction and connection
     // are cleaned up before rethrowing. join! borrows both futures: no detached task.
     let race_result = AssertUnwindSafe(async {
         record_lifecycle_abort_multipart_race_stage(
-            LifecycleAbortMultipartRaceStage::BucketLockAcquired,
+            LifecycleAbortMultipartRaceStage::UploadLockAcquired,
         );
+        let lifecycle_put = signed_put_lifecycle_configuration(
+            &endpoint_b,
+            &bucket_name,
+            lifecycle_abort_multipart_configuration_xml("abort-aged-upload"),
+        )
+        .await;
         assert_eq!(
-            http_call(
-                "age exact multipart upload",
-                age_exact_multipart_upload_for_lifecycle(&upload_id)
-            )
-            .await,
-            1,
-            "exactly one multipart upload must be aged"
+            lifecycle_put.status().as_u16(),
+            200,
+            "signed abort lifecycle configuration PUT through B"
         );
-        record_lifecycle_abort_multipart_race_stage(LifecycleAbortMultipartRaceStage::UploadAged);
+        record_lifecycle_abort_multipart_race_stage(
+            LifecycleAbortMultipartRaceStage::LifecycleConfigured,
+        );
 
         let claimed = wait_for_claimed_lifecycle_multipart_action(&bucket_name, &upload_id).await;
         assert_eq!(claimed.state, "claimed");
@@ -1630,7 +1684,7 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
         );
 
         record_lifecycle_abort_multipart_race_stage(LifecycleAbortMultipartRaceStage::RaceStarted);
-        let (dispatched_tx, dispatched_rx) = tokio::sync::oneshot::channel();
+        let worker = wait_for_upload_waiter(upload_lock.as_ref().unwrap(), holder).await;
         let (complete, ()) = tokio::join!(
             signed_complete_multipart_upload(
                 &endpoint_a,
@@ -1638,12 +1692,9 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
                 key,
                 &upload_id,
                 &part_etag,
-                dispatched_tx,
             ),
             async {
-                http_call("wait for Complete dispatch", dispatched_rx)
-                    .await
-                    .expect("Complete must dispatch while the bucket is locked");
+                wait_for_upload_waiter(upload_lock.as_ref().unwrap(), worker).await;
                 record_lifecycle_abort_multipart_race_stage(
                     LifecycleAbortMultipartRaceStage::CompleteRequestDispatched,
                 );
@@ -1667,13 +1718,13 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
                     LifecycleAbortMultipartRaceStage::ClaimedActionRechecked,
                 );
                 http_call(
-                    "release bucket row lock",
-                    bucket_lock.take().expect("owned bucket lock").rollback(),
+                    "release upload row lock",
+                    upload_lock.take().expect("owned upload lock").rollback(),
                 )
                 .await
-                .expect("rollback releases the bucket row lock");
+                .expect("rollback releases the upload row lock");
                 record_lifecycle_abort_multipart_race_stage(
-                    LifecycleAbortMultipartRaceStage::BucketLockReleased,
+                    LifecycleAbortMultipartRaceStage::UploadLockReleased,
                 );
             }
         );
@@ -1681,7 +1732,7 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
     })
     .catch_unwind()
     .await;
-    let rollback = if let Some(transaction) = bucket_lock.take() {
+    let rollback = if let Some(transaction) = upload_lock.take() {
         transaction.rollback().await
     } else {
         Ok(())
@@ -1689,9 +1740,9 @@ async fn multi_gateway_lifecycle_abort_multipart_race_has_one_terminal_outcome()
     let closed = database.close().await;
     assert!(
         rollback.is_ok(),
-        "release bucket row lock after failed race"
+        "release upload row lock after failed race"
     );
-    assert!(closed.is_ok(), "close owned bucket lock connection");
+    assert!(closed.is_ok(), "close owned upload lock connection");
     let complete = race_result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     let complete_status = complete.status().as_u16();
     let complete_body = complete

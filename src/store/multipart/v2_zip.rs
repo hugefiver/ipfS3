@@ -118,6 +118,35 @@ pub fn complete_request_contract(parts: &[s3s::dto::CompletedPart]) -> AppResult
     serde_json::to_string(&contract).map_err(|_| conflict())
 }
 
+/// Retained manifests skip assembly, so compare the frozen selection under
+/// the publication bucket lock even when no parts were read on this attempt.
+pub(crate) async fn verify_complete_parts(
+    tx: &DatabaseTransaction,
+    upload_id: &str,
+    contract: &str,
+) -> AppResult<()> {
+    #[derive(serde::Deserialize)]
+    struct FrozenPart {
+        part_number: i32,
+        etag: (String, String),
+    }
+
+    let parts: Vec<FrozenPart> = serde_json::from_str(contract).map_err(|_| conflict())?;
+    let numbers = parts
+        .iter()
+        .map(|part| part.part_number)
+        .collect::<Vec<_>>();
+    let current = super::get_selected_parts(tx, upload_id, &numbers).await?;
+    for part in parts {
+        let (strength, value) = part.etag;
+        let stored = current.get(&part.part_number).ok_or_else(conflict)?;
+        if strength != "strong" || stored.etag != value {
+            return Err(conflict());
+        }
+    }
+    Ok(())
+}
+
 /// Freeze the parsed, ordered Complete body before any CAT/add. The legacy
 /// canonicalizer includes ETag absence/strength and every checksum field.
 /// The intake's original owner, token, and active upload must all still match.

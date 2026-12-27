@@ -197,6 +197,7 @@ pub(super) async fn recover_expired_mutations_in_transaction<C: ConnectionTrait>
 #[derive(Debug)]
 pub struct MutationLease {
     guard: StandardMutationGuard,
+    pub(crate) selected_parts: Option<crate::store::multipart::SelectedParts>,
     stop: CancellationToken,
     lost: CancellationToken,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -304,6 +305,7 @@ impl MutationLease {
         });
         Self {
             guard: guard.clone(),
+            selected_parts: None,
             stop,
             lost,
             task: Mutex::new(Some(task)),

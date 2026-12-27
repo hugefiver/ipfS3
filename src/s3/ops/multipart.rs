@@ -1280,6 +1280,19 @@ pub(crate) trait CompletedUploadFinalizerStore: Send + Sync {
 struct DatabaseCompletedUploadFinalizer<'a> {
     db: &'a sea_orm::DatabaseConnection,
     pinning: &'a crate::pinning::coordinator::PinningCoordinator,
+    parts: Option<crate::store::multipart::SelectedParts>,
+}
+
+impl DatabaseCompletedUploadFinalizer<'_> {
+    fn upload(
+        &self,
+        target: &MultipartUploadTargetIdentity,
+    ) -> crate::store::pinning::publication::UploadCommit {
+        crate::store::pinning::publication::UploadCommit {
+            target: target.clone(),
+            parts: self.parts.clone(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1292,9 +1305,9 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
         _limits: &ProviderLimitMap,
         decision: &ExtensionDecision,
     ) -> Result<PublicationResult, crate::store::multipart::CommitCompletedUploadError> {
-        crate::store::pinning::publication::publish_decided_completed_upload(
+        crate::store::pinning::publication::publish_selected_upload(
             self.db,
-            upload_target,
+            self.upload(upload_target),
             request,
             Some(guard),
             DecidedPublish {
@@ -1315,11 +1328,13 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
         _limits: &ProviderLimitMap,
         decision: &ExtensionDecision,
     ) -> Result<PublicationResult, crate::store::multipart::CommitCompletedUploadError> {
-        crate::store::pinning::publication::publish_decided_completed_zip(
+        crate::store::pinning::publication::publish_decided_completed_zip_with_batch(
             self.db,
-            upload_target,
+            self.upload(upload_target),
             request,
             Some(guard),
+            None,
+            None,
             DecidedPublish {
                 decision,
                 config: self.pinning.effective_config(),
@@ -1340,7 +1355,7 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
     ) -> Result<PublicationResult, crate::store::multipart::CommitCompletedUploadError> {
         crate::store::pinning::publication::publish_guarded_completed_upload(
             self.db,
-            upload_target,
+            self.upload(upload_target),
             request,
             guard,
             limits,
@@ -1356,11 +1371,12 @@ impl CompletedUploadFinalizerStore for DatabaseCompletedUploadFinalizer<'_> {
         guard: crate::store::import::ownership::StandardMutationGuard,
         limits: &ProviderLimitMap,
     ) -> Result<PublicationResult, crate::store::multipart::CommitCompletedUploadError> {
-        crate::store::pinning::publication::publish_standard_completed_zip(
+        crate::store::pinning::publication::run_completed_publication_with_retries(
             self.db,
-            upload_target,
-            request,
-            guard,
+            self.upload(upload_target),
+            request.archive,
+            request.entries,
+            Some(guard),
             limits,
         )
         .await
@@ -1408,6 +1424,12 @@ pub(crate) fn completed_publication_request(
     }
 }
 
+impl CompletedMultipartArchive {
+    fn selected_parts(&self) -> Option<crate::store::multipart::SelectedParts> {
+        self.mutation_lease.as_ref()?.selected_parts.clone()
+    }
+}
+
 pub async fn finalize_completed_multipart_zip(
     state: &Arc<AppState>,
     completed: &CompletedMultipartArchive,
@@ -1416,6 +1438,7 @@ pub async fn finalize_completed_multipart_zip(
     let store = DatabaseCompletedUploadFinalizer {
         db: state.store.db(),
         pinning: &state.pinning,
+        parts: completed.selected_parts(),
     };
     let work = finalize_completed_multipart_zip_with_store(
         completed,
@@ -1455,12 +1478,13 @@ pub async fn finalize_completed_multipart_zip_batch(
         .may_create_pin_refs(!request.successes.is_empty());
     let work = async {
         Ok::<_, s3s::S3Error>(
-            crate::store::pinning::publication::publish_captured_zip(
+            crate::store::pinning::publication::zip::publish_selected_zip(
                 state.store.db(),
                 request,
                 state.pinning.effective_config(),
                 state.pinning.zip_output_rules(),
                 state.pinning.control_mode(),
+                completed.selected_parts(),
             )
             .await,
         )
@@ -1588,6 +1612,7 @@ pub async fn finalize_completed_multipart_archive(
     let store = DatabaseCompletedUploadFinalizer {
         db: state.store.db(),
         pinning: &state.pinning,
+        parts: completed.selected_parts(),
     };
     let work = finalize_completed_multipart_archive_with_store(
         completed,
@@ -1967,13 +1992,16 @@ pub async fn complete_multipart_upload_inner(
         .iter()
         .map(|part| part.part_number.expect("part_number validated above"))
         .collect::<Vec<_>>();
-    let mut selected_parts =
+    let selected_parts =
         crate::store::multipart::get_selected_parts(db, upload_id, &part_numbers).await?;
     let mut parts_to_concat: Vec<(String, i64)> = Vec::with_capacity(completed.len());
     for (cp, pn) in completed.iter().zip(part_numbers) {
-        let part = selected_parts
-            .remove(&pn)
-            .ok_or_else(|| crate::error::AppError::InvalidPart(format!("{upload_id}/{pn}")))?;
+        let Some(part) = selected_parts.get(&pn) else {
+            // Abort or another Complete may have removed the upload and its parts
+            // between the two reads. Only an active upload can have a missing part.
+            crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await?;
+            return Err(crate::error::AppError::InvalidPart(format!("{upload_id}/{pn}")).into());
+        };
 
         if let Some(ref client_etag) = cp.e_tag
             && client_etag.value() != part.etag
@@ -1981,7 +2009,7 @@ pub async fn complete_multipart_upload_inner(
             return Err(s3s::s3_error!(InvalidPart, "etag mismatch for part {pn}"));
         }
 
-        parts_to_concat.push((part.cid, part.size));
+        parts_to_concat.push((part.cid.clone(), part.size));
     }
 
     if enc_mode == EncryptionMode::SseC {
@@ -2085,10 +2113,9 @@ pub async fn complete_multipart_upload_inner(
         }
     }
 
-    let lease = Arc::new(crate::store::import::ownership::MutationLease::start(
-        db,
-        &mutation_guard,
-    ));
+    let mut lease = crate::store::import::ownership::MutationLease::start(db, &mutation_guard);
+    lease.selected_parts = Some(Arc::new(selected_parts));
+    let lease = Arc::new(lease);
     let result = lease
         .run(async {
             let kubo = state.kubo.clone();

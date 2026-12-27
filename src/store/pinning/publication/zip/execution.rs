@@ -107,10 +107,10 @@ pub(super) async fn verify_ownership(
             || intake.archive_key != snapshot.source_key
             || intake.captured_options != snapshot.captured_options
             || intake.request_fingerprint != snapshot.request_fingerprint
-            || contract.is_empty()
         {
             return Err(invalid());
         }
+        crate::store::multipart::v2_zip::verify_complete_parts(tx, &snapshot.id, contract).await?;
     }
     Ok(snapshot)
 }

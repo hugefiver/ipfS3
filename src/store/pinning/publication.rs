@@ -25,9 +25,7 @@ use crate::{
             complete_publication_in_transaction, complete_standard_mutation_in_transaction,
             lock_bucket_for_ownership, verify_publication_guard, verify_standard_mutation_guard,
         },
-        multipart::{
-            AbortExactIncompleteUploadResult, CommitCompletedUploadError, ReconciledCommitOutcome,
-        },
+        multipart::{CommitCompletedUploadError, ReconciledCommitOutcome, SelectedParts},
         object::LatestObjectRow,
         object_version::{
             BucketVersioningState, DeleteVersionResult, NULL_VERSION_ID, PublicVersionId,
@@ -483,6 +481,21 @@ pub async fn publish_decided_standard_object_with_hot_receipt(
     .await
 }
 
+#[derive(Clone)]
+pub(crate) struct UploadCommit {
+    pub target: MultipartUploadTargetIdentity,
+    pub parts: Option<SelectedParts>,
+}
+
+impl From<&MultipartUploadTargetIdentity> for UploadCommit {
+    fn from(target: &MultipartUploadTargetIdentity) -> Self {
+        Self {
+            target: target.clone(),
+            parts: None,
+        }
+    }
+}
+
 pub async fn publish_decided_completed_upload(
     db: &DatabaseConnection,
     upload_target: &MultipartUploadTargetIdentity,
@@ -490,10 +503,20 @@ pub async fn publish_decided_completed_upload(
     guard: Option<StandardMutationGuard>,
     captured: DecidedPublish<'_>,
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
+    publish_selected_upload(db, upload_target.into(), request, guard, captured).await
+}
+
+pub(crate) async fn publish_selected_upload(
+    db: &DatabaseConnection,
+    upload: UploadCommit,
+    request: PublicationRequest,
+    guard: Option<StandardMutationGuard>,
+    captured: DecidedPublish<'_>,
+) -> Result<PublicationResult, CommitCompletedUploadError> {
     let completion_attempt_id = request.object.id.clone();
     captured
         .validate(&request)
-        .and_then(|()| require_decision_origin(captured.decision, &upload_target.upload_id))
+        .and_then(|()| require_decision_origin(captured.decision, &upload.target.upload_id))
         .map_err(|source| CommitCompletedUploadError::RolledBack {
             completion_attempt_id: completion_attempt_id.clone(),
             source,
@@ -506,7 +529,7 @@ pub async fn publish_decided_completed_upload(
     })?;
     run_completed_publication_with_retries_and_decision(
         db,
-        upload_target,
+        upload,
         request,
         Vec::new(),
         None,
@@ -619,7 +642,7 @@ pub async fn publish_decided_completed_zip(
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     publish_decided_completed_zip_with_batch(
         db,
-        upload_target,
+        upload_target.into(),
         request,
         guard,
         None,
@@ -645,7 +668,7 @@ pub async fn publish_decided_completed_zip_batch(
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     publish_decided_completed_zip_with_batch(
         db,
-        upload_target,
+        upload_target.into(),
         request,
         guard,
         Some(batch),
@@ -657,9 +680,9 @@ pub async fn publish_decided_completed_zip_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn publish_decided_completed_zip_with_batch(
+pub(crate) async fn publish_decided_completed_zip_with_batch(
     db: &DatabaseConnection,
-    upload_target: &MultipartUploadTargetIdentity,
+    upload: UploadCommit,
     request: ZipPublicationRequest,
     guard: Option<StandardMutationGuard>,
     batch: Option<ZipBatchPublication>,
@@ -672,7 +695,7 @@ async fn publish_decided_completed_zip_with_batch(
         .decision
         .validate_snapshot()
         .map_err(invalid_publication)
-        .and_then(|()| require_decision_origin(captured.decision, &upload_target.upload_id))
+        .and_then(|()| require_decision_origin(captured.decision, &upload.target.upload_id))
         .and_then(|()| {
             if let Some(batch) = &batch {
                 batch.validate(&request.archive.object, &request.entries)?;
@@ -691,7 +714,7 @@ async fn publish_decided_completed_zip_with_batch(
     })?;
     run_completed_publication_with_retries_and_decision(
         db,
-        upload_target,
+        upload,
         request.archive,
         request.entries,
         batch,
@@ -877,8 +900,15 @@ pub async fn publish_completed_upload(
     request: PublicationRequest,
     limits: &ProviderLimitMap,
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
-    run_completed_publication_with_retries(db, upload_target, request, Vec::new(), None, limits)
-        .await
+    run_completed_publication_with_retries(
+        db,
+        upload_target.into(),
+        request,
+        Vec::new(),
+        None,
+        limits,
+    )
+    .await
 }
 
 pub async fn publish_standard_completed_upload(
@@ -890,7 +920,7 @@ pub async fn publish_standard_completed_upload(
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     publish_guarded_completed_upload(
         db,
-        upload_target,
+        upload_target.into(),
         request,
         guard,
         limits,
@@ -901,7 +931,7 @@ pub async fn publish_standard_completed_upload(
 
 pub(crate) async fn publish_guarded_completed_upload(
     db: &DatabaseConnection,
-    upload_target: &MultipartUploadTargetIdentity,
+    upload_target: UploadCommit,
     request: PublicationRequest,
     guard: StandardMutationGuard,
     limits: &ProviderLimitMap,
@@ -1019,7 +1049,7 @@ pub async fn publish_completed_zip(
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     run_completed_publication_with_retries(
         db,
-        upload_target,
+        upload_target.into(),
         request.archive,
         request.entries,
         None,
@@ -1037,7 +1067,7 @@ pub async fn publish_standard_completed_zip(
 ) -> Result<PublicationResult, CommitCompletedUploadError> {
     run_completed_publication_with_retries(
         db,
-        upload_target,
+        upload_target.into(),
         request.archive,
         request.entries,
         Some(guard),
@@ -1487,7 +1517,7 @@ async fn run_publication_with_retries_and_hot_receipt(
             request.clone(),
             entries.clone(),
             batch.clone(),
-            upload_target.clone(),
+            upload_target.as_ref().map(UploadCommit::from),
             standard_guard.clone(),
             import_guard.clone(),
             result_rows.clone(),
@@ -1504,9 +1534,9 @@ async fn run_publication_with_retries_and_hot_receipt(
     result
 }
 
-async fn run_completed_publication_with_retries(
+pub(crate) async fn run_completed_publication_with_retries(
     db: &DatabaseConnection,
-    upload_target: &MultipartUploadTargetIdentity,
+    upload_target: UploadCommit,
     request: PublicationRequest,
     entries: Vec<PublicationObject>,
     standard_guard: Option<StandardMutationGuard>,
@@ -1530,7 +1560,7 @@ async fn run_completed_publication_with_retries(
 #[allow(clippy::too_many_arguments)]
 async fn run_completed_publication_with_retries_and_decision(
     db: &DatabaseConnection,
-    upload_target: &MultipartUploadTargetIdentity,
+    upload_target: UploadCommit,
     request: PublicationRequest,
     entries: Vec<PublicationObject>,
     batch: Option<ZipBatchPublication>,
@@ -1594,7 +1624,7 @@ async fn publication_attempt(
     request: PublicationRequest,
     entries: Vec<PublicationObject>,
     batch: Option<ZipBatchPublication>,
-    upload_target: Option<MultipartUploadTargetIdentity>,
+    upload_target: Option<UploadCommit>,
     standard_guard: Option<StandardMutationGuard>,
     import_guard: Option<ImportPublicationGuard>,
     result_rows: Vec<import_job_result::ActiveModel>,
@@ -1659,7 +1689,7 @@ async fn publish_in_transaction_with_batch(
     request: PublicationRequest,
     entries: Vec<PublicationObject>,
     batch: Option<&ZipBatchPublication>,
-    upload_target: Option<&MultipartUploadTargetIdentity>,
+    upload_commit: Option<&UploadCommit>,
     standard_guard: Option<&StandardMutationGuard>,
     import_guard: Option<&ImportPublicationGuard>,
     mut result_rows: Vec<import_job_result::ActiveModel>,
@@ -1670,6 +1700,7 @@ async fn publish_in_transaction_with_batch(
     replay: Option<&ZipCompletedReplay>,
 ) -> AppResult<PublicationResult> {
     validate_request(&request)?;
+    let upload_target = upload_commit.map(|upload| &upload.target);
     if let Some(batch) = batch {
         batch.validate(&request.object, &entries)?;
         return zip::publish_legacy_in_transaction(
@@ -1724,6 +1755,13 @@ async fn publish_in_transaction_with_batch(
     } else {
         acquire_sqlite_publication_write_intent(db, &request.object.bucket).await?;
     }
+    let upload = match upload_commit {
+        Some(upload) => Some(
+            crate::store::multipart::lock_completion(db, &upload.target, upload.parts.as_ref())
+                .await?,
+        ),
+        None => None,
+    };
     let state = crate::store::bucket::lock_publication_state(db, &request.object.bucket).await?;
     let (publication_result, publication_time) = publish_locked_object(
         db,
@@ -1734,19 +1772,8 @@ async fn publish_in_transaction_with_batch(
         pin_decision,
     )
     .await?;
-    if let Some(upload_target) = upload_target {
-        match crate::store::multipart::abort_exact_incomplete_upload_in_transaction(
-            db,
-            upload_target,
-        )
-        .await?
-        {
-            AbortExactIncompleteUploadResult::Applied => {}
-            AbortExactIncompleteUploadResult::AlreadySatisfied
-            | AbortExactIncompleteUploadResult::Stale => {
-                return Err(AppError::NoSuchUpload(upload_target.upload_id.clone()));
-            }
-        }
+    if let Some(upload) = upload {
+        crate::store::multipart::delete_locked_upload(db, &upload).await?;
     }
     if let Some(guard) = standard_guard {
         complete_standard_mutation_in_transaction(db, guard, publication_time).await?;
