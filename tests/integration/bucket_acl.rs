@@ -44,7 +44,12 @@ effect = 'allow'
 user = 'reader'
 bucket = 'media-bucket'
 prefix = 'shared/'
-actions = ['GetObject']
+actions = ['GetObject', 'ListMultipartUploads']
+[[auth.policy]]
+effect = 'deny'
+bucket = 'media-bucket'
+prefix = 'shared/private/'
+actions = ['ListMultipartUploads']
 [[auth.policy]]
 effect = 'deny'
 bucket = 'media-bucket'
@@ -81,6 +86,25 @@ existing_tags = {{ hidden = 'yes' }}
     assert_eq!(status(&plain).await, StatusCode::FORBIDDEN);
     assert_eq!(status(&reader).await, StatusCode::OK);
     category(endpoint, "public-read").await;
+    for (prefix, expected) in [
+        ("", StatusCode::FORBIDDEN),
+        ("shared/", StatusCode::FORBIDDEN),
+        ("shared/open/", StatusCode::OK),
+    ] {
+        let url = presign_sigv4_query(
+            &Method::GET,
+            endpoint,
+            BUCKET,
+            "",
+            &[("uploads", ""), ("prefix", prefix)],
+            "reader",
+            "reader-key",
+            None,
+            60,
+            chrono::Utc::now(),
+        );
+        assert_eq!(status(&url).await, expected);
+    }
     let response = client.get(&plain).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await.unwrap().as_ref(), payload);
@@ -182,6 +206,36 @@ async fn anonymous_multipart_uses_current_bucket_grant_at_each_stage() {
     let created = client.post(format!("{url}?uploads")).send().await.unwrap();
     assert_eq!(created.status(), StatusCode::OK);
     let id = xml_text(&created.text().await.unwrap(), "UploadId").unwrap();
+    let list = async |owner: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amz-expected-bucket-owner", owner.parse().unwrap());
+        send_sigv4(
+            Method::GET,
+            endpoint,
+            BUCKET,
+            "",
+            &[("uploads", "")],
+            vec![],
+            headers,
+            "test",
+        )
+        .await
+    };
+    assert_eq!(
+        client
+            .get(format!("{endpoint}/{BUCKET}?uploads"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(list("other").await.status(), StatusCode::FORBIDDEN);
+    let active = list("test").await.text().await.unwrap();
+    assert!(
+        active.contains(&signed_id) && active.contains(&id),
+        "{active}"
+    );
     let wrong_key = client
         .put(format!(
             "{endpoint}/{BUCKET}/other?partNumber=1&uploadId={id}"
@@ -220,6 +274,11 @@ async fn anonymous_multipart_uses_current_bucket_grant_at_each_stage() {
         StatusCode::OK,
         "{}",
         finished.text().await.unwrap()
+    );
+    let active = list("test").await.text().await.unwrap();
+    assert_eq!(
+        crate::common::xml_element_values(&active, "UploadId"),
+        [signed_id.as_str()]
     );
     assert_eq!(
         client

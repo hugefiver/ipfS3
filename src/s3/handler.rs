@@ -292,6 +292,13 @@ impl S3 for S3Impl {
         super::ops::object::list_objects_v2(&self.state, req).await
     }
 
+    async fn list_multipart_uploads(
+        &self,
+        req: S3Request<ListMultipartUploadsInput>,
+    ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
+        super::ops::list_uploads::list_multipart_uploads(&self.state, req).await
+    }
+
     async fn create_multipart_upload(
         &self,
         req: S3Request<CreateMultipartUploadInput>,

@@ -117,6 +117,109 @@ async fn test_create_and_put_and_get_plain_object() {
 }
 
 #[tokio::test]
+async fn list_multipart_uploads_pages_same_key_and_delimiter_groups() {
+    let harness = start_harness(scripted(&[], vec![])).await;
+    let list = async |options: &[(&str, &str)]| {
+        let mut query = vec![("uploads", ""), ("prefix", "a%_/")];
+        query.extend_from_slice(options);
+        send_sigv4(
+            reqwest::Method::GET,
+            &harness.endpoint,
+            &harness.bucket,
+            "",
+            &query,
+            vec![],
+            HeaderMap::new(),
+            "test",
+        )
+        .await
+    };
+    let page = async |options: &[(&str, &str)]| {
+        let response = list(options).await;
+        let status = response.status();
+        let xml = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        xml
+    };
+    assert!(xml_element_values(&page(&[]).await, "Upload").is_empty());
+    let mut uploads = Vec::new();
+    for key in [
+        "a%_/a", "a%_/a", "a%_/b/1", "a%_/b/2", "a%_/猫", "aXX/x", "A%_/a",
+    ] {
+        let created =
+            super::common::signed_create_multipart_upload_with_tagging(&harness, key, "").await;
+        assert_eq!(created.status(), StatusCode::OK);
+        uploads.push(xml_text(&created.text().await.unwrap(), "UploadId").unwrap());
+    }
+    harness
+        .state
+        .store
+        .db()
+        .execute_unprepared("UPDATE multipart_uploads SET created_at=CURRENT_TIMESTAMP")
+        .await
+        .unwrap();
+    uploads[..2].sort();
+    let first = page(&[("max-uploads", "1"), ("upload-id-marker", "ignored")]).await;
+    assert_eq!(xml_element_values(&first, "UploadId"), [&uploads[0]]);
+    assert_eq!(xml_text(&first, "NextKeyMarker").as_deref(), Some("a%_/a"));
+    assert_eq!(
+        xml_text(&first, "NextUploadIdMarker").as_ref(),
+        Some(&uploads[0])
+    );
+    let second = page(&[
+        ("max-uploads", "2"),
+        ("delimiter", "/"),
+        ("key-marker", "a%_/a"),
+        ("upload-id-marker", &uploads[0]),
+    ])
+    .await;
+    assert_eq!(xml_element_values(&second, "UploadId"), [&uploads[1]]);
+    let groups = xml_element_values(&second, "CommonPrefixes");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(xml_text(groups[0], "Prefix").as_deref(), Some("a%_/b/"));
+    assert_eq!(xml_text(&second, "IsTruncated").as_deref(), Some("true"));
+    let marker = xml_text(&second, "NextKeyMarker").unwrap();
+    assert_eq!(marker, "a%_/b/");
+    let last = page(&[
+        ("key-marker", &marker),
+        ("delimiter", "/"),
+        ("encoding-type", "url"),
+    ])
+    .await;
+    assert_eq!(xml_element_values(&last, "Key"), ["a%25_%2F%E7%8C%AB"]);
+    assert_eq!(xml_text(&last, "IsTruncated").as_deref(), Some("false"));
+    assert!(xml_text(&last, "NextKeyMarker").is_none());
+    assert_s3_error(
+        list(&[("max-uploads", "1001")]).await,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "",
+    )
+    .await;
+    let aborted = send_sigv4(
+        reqwest::Method::DELETE,
+        &harness.endpoint,
+        &harness.bucket,
+        "a%_/a",
+        &[("uploadId", &uploads[0])],
+        vec![],
+        HeaderMap::new(),
+        "test",
+    )
+    .await;
+    assert_eq!(aborted.status(), StatusCode::NO_CONTENT);
+    assert_s3_error(
+        list(&[("key-marker", "a%_/a"), ("upload-id-marker", &uploads[0])]).await,
+        StatusCode::BAD_REQUEST,
+        "InvalidArgument",
+        "",
+    )
+    .await;
+    assert_eq!(xml_element_values(&page(&[]).await, "UploadId").len(), 4);
+    assert_no_kubo_calls(&harness).await;
+}
+
+#[tokio::test]
 async fn bucket_quota_applies_to_signed_put_copy_and_selected_multipart_completion() {
     use super::common::{
         IMPORT_CID, signed_complete_multipart, signed_copy,

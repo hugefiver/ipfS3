@@ -1944,7 +1944,11 @@ pub async fn list_objects_v2(
 ///
 /// Returns `None` when there is no delimiter, when the key does not start with
 /// `prefix`, or when the remaining suffix contains no delimiter.
-fn common_prefix_for_key(key: &str, prefix: &str, delimiter: Option<&str>) -> Option<String> {
+pub(super) fn common_prefix_for_key(
+    key: &str,
+    prefix: &str,
+    delimiter: Option<&str>,
+) -> Option<String> {
     let delimiter = delimiter.filter(|value| !value.is_empty())?;
     let rest = key.strip_prefix(prefix)?;
     let index = rest.find(delimiter)?;

@@ -1,6 +1,7 @@
 pub mod bucket;
 pub mod cors;
 pub mod lifecycle;
+pub(super) mod list_uploads;
 pub mod multipart;
 pub mod object;
 mod object_body;
