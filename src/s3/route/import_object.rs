@@ -40,7 +40,7 @@ use crate::{
 
 pub struct ImportObjectRoute {
     state: Arc<AppState>,
-    coordinator: Arc<ImportCoordinator>,
+    pub(super) coordinator: Arc<ImportCoordinator>,
     root_default: bool,
 }
 

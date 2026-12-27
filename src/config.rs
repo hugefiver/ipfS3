@@ -1101,14 +1101,28 @@ mod tests {
             assert!(config.validate().is_err(), "accepted {origin}");
         }
 
-        let config = ImportConfig {
+        let mut config = ImportConfig {
             allowed_https_origins: vec![
                 "https://downloads.example.com".to_owned(),
                 "https://downloads.example.com:443".to_owned(),
             ],
+            network_cid_gateway: Some("https://downloads.example.com:443/".to_owned()),
             ..ImportConfig::default()
         };
         assert_eq!(config.validate().unwrap().allowed_origins.len(), 1);
+        for gateway in [
+            "https://elsewhere.example.com",
+            "https://downloads.example.com/ipfs",
+            "https://downloads.example.com/path/..",
+            "https://downloads.example.com?key=x",
+            "https:downloads.example.com?url=https://other.example.com",
+            "https://downloads.example.com#fragment",
+            "https://user@downloads.example.com",
+            "http://downloads.example.com",
+        ] {
+            config.network_cid_gateway = Some(gateway.to_owned());
+            assert!(config.validate().is_err(), "accepted {gateway}");
+        }
     }
 
     #[test]
@@ -1116,6 +1130,7 @@ mod tests {
         let validated = ImportConfig::default().validate().unwrap();
 
         assert!(validated.raw.enabled);
+        assert!(validated.network_cid_gateway.is_none());
         assert!(validated.allowed_origins.is_empty());
     }
 

@@ -87,6 +87,7 @@ const DEFAULT_ADD_CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjev
 
 pub struct ImportHarnessConfig {
     pub kubo_script: KuboScript,
+    pub network_policies: Option<ipfs_s3_gateway::iam::Policies>,
     pub max_download_bytes: u64,
     pub worker_concurrency: usize,
     pub poll_interval_ms: u64,
@@ -103,6 +104,7 @@ impl Default for ImportHarnessConfig {
                 add_replies: (0..32).map(|_| AddReply::Ok(DEFAULT_ADD_CID)).collect(),
                 cat_bodies: HashMap::new(),
             },
+            network_policies: None,
             max_download_bytes: 1024 * 1024,
             worker_concurrency: 4,
             poll_interval_ms: 10,
@@ -843,17 +845,25 @@ pub async fn start_import_harness(config: ImportHarnessConfig) -> ImportHarness 
     store::bucket::create(&db, &bucket, None)
         .await
         .expect("create test bucket");
+    let mut credentials = ipfs_s3_gateway::auth::GatewayCredentials::from(HashMap::from([(
+        "test".to_owned(),
+        s3s::auth::SecretKey::from("test"),
+    )]));
+    let network_cid_gateway = config.network_policies.map(|policies| {
+        credentials.policies = policies;
+        source.origin()
+    });
     let state = Arc::new(AppState {
         kubo: ipfs_s3_gateway::kubo::KuboClient::new(kubo_harness.endpoint.clone()),
         cold_kubo: None,
         store: store::Store::new(db),
-        credentials: HashMap::from([("test".to_owned(), s3s::auth::SecretKey::from("test"))])
-            .into(),
+        credentials,
         master_key: ipfs_s3_gateway::crypto::key::MasterKey::from_hex(&"0".repeat(64))
             .expect("zero test master key"),
         pinning: ipfs_s3_gateway::pinning::coordinator::PinningCoordinator::disabled_for_test(),
     });
     let raw_config = ImportConfig {
+        network_cid_gateway,
         allowed_https_origins: vec![source.origin()],
         worker_concurrency: config.worker_concurrency,
         poll_interval_ms: config.poll_interval_ms,

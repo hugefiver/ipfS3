@@ -31,6 +31,7 @@ pub(crate) struct Destination<'a> {
     pub bucket: &'a str,
     pub key: &'a str,
     pub zip_prefix: Option<&'a str>,
+    pub network_incarnation: Option<&'a str>,
     pub tags: &'a [ObjectTag],
 }
 
@@ -56,7 +57,11 @@ impl Destination<'_> {
                     && allows(Action::PutObject, Resource::Object(key))
             }
             (Some(prefix), None) => allows(Action::DecompressZip, Resource::Prefix(prefix)),
-            (None, _) => allows(Action::PutObject, Resource::Object(self.key)),
+            (None, _) => {
+                allows(Action::PutObject, Resource::Object(self.key))
+                    && (self.network_incarnation.is_none()
+                        || allows(Action::ReuseNetworkCid, Resource::Object(self.key)))
+            }
         };
         if allowed {
             Ok(())
@@ -132,7 +137,13 @@ async fn write(
     hits: &reuse::Reusable,
 ) -> AppResult<(Published, bool)> {
     crate::store::import::ownership::lock_bucket_for_ownership(tx, dest.bucket).await?;
-    let scope = access::bucket_scope(state, tx, Some(dest.user), dest.bucket).await?;
+    let (scope, incarnation) =
+        access::put_bucket_scope(state, tx, Some(dest.user), dest.bucket).await?;
+    if let Some(expected) = dest.network_incarnation
+        && incarnation.as_deref() != Some(expected)
+    {
+        return Err(AppError::StaleContentMutation);
+    }
     dest.authorize(&scope, None)?;
     for object in files {
         dest.authorize(&scope, Some(&object.key))?;

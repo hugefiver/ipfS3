@@ -11,6 +11,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::{
     access,
+    import::pipeline::ImportCoordinator,
     s3::{ops::object, query},
     state::AppState,
     store::pinning::publication::{
@@ -24,6 +25,7 @@ use crate::{
 };
 
 mod manifest;
+mod network;
 mod rebuild;
 use manifest::{File, Manifest};
 
@@ -31,6 +33,7 @@ pub(super) fn matches(uri: &Uri) -> bool {
     query::query_key_is_present(uri, query::ZIP_REBUILD)
         || query::query_key_is_present(uri, "ipfs3-zip-direct")
         || query::query_key_is_present(uri, "ipfs3-reuse-cid")
+        || query::query_key_is_present(uri, "ipfs3-reuse-source")
 }
 
 fn invalid() -> s3s::S3Error {
@@ -47,7 +50,11 @@ fn json(value: &impl serde::Serialize) -> S3Result<S3Response<Body>> {
     Ok(S3Response::with_headers(Body::from(body), headers))
 }
 
-pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3Response<Body>> {
+pub(super) async fn call(
+    state: &AppState,
+    imports: &ImportCoordinator,
+    req: S3Request<Body>,
+) -> S3Result<S3Response<Body>> {
     let rebuild = query::query_key_is_present(&req.uri, query::ZIP_REBUILD);
     if req.method != if rebuild { Method::POST } else { Method::PUT } {
         return Err(s3s::s3_error!(MethodNotAllowed));
@@ -93,6 +100,7 @@ pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3R
         return rebuild::call(state, req, &bucket, &user).await;
     }
     let (mut mode, mut prefix, mut reuse_cid) = (None, None, None);
+    let mut network = false;
     let mut seen = BTreeSet::new();
     for (name, value) in query::authenticated_business_query_pairs(&req.uri)? {
         if !seen.insert(name.clone()) {
@@ -113,17 +121,33 @@ pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3R
                 prefix = Some(normalized)
             }
             "ipfs3-reuse-cid" => reuse_cid = Some(manifest::parse_cid(&value)?),
+            "ipfs3-reuse-source" if value == "network" => network = true,
             "x-id" if value == "PutObject" => {}
             _ => return Err(invalid()),
         }
     }
-    let scope = access::scope(state, &req, Some(&bucket)).await?;
+    if network
+        && (reuse_cid.is_none()
+            || mode.is_some()
+            || prefix.is_some()
+            || req
+                .headers
+                .keys()
+                .any(|name| name.as_str().starts_with("if-") || name == header::RANGE))
+    {
+        return Err(invalid());
+    }
+    let (scope, incarnation) =
+        access::put_bucket_scope(state, state.store.db(), Some(&user), &bucket).await?;
+    let incarnation =
+        incarnation.ok_or_else(|| crate::error::AppError::NoSuchBucket(bucket.clone()))?;
     let tags = super::decompress_zip::parse_publication_tags(&req.headers)?;
     let dest = Destination {
         user: &user,
         bucket: &bucket,
         key: &key,
         zip_prefix: prefix.as_deref(),
+        network_incarnation: network.then_some(&incarnation),
         tags: &tags,
     };
     let mut reader = StreamReader::new(req.input.map_err(io::Error::other));
@@ -148,8 +172,16 @@ pub(super) async fn call(state: &AppState, req: S3Request<Body>) -> S3Result<S3R
                     "CID reuse requires an empty body"
                 ));
             }
-            let hits = reuse::probe(state, &bucket, &user, BTreeSet::from([cid.as_str()])).await?;
-            let size = hits.size(&cid).ok_or_else(reuse::miss)?;
+            let (size, hits) = if network {
+                (
+                    network::fetch(state, imports, &cid).await?,
+                    reuse::Reusable::default(),
+                )
+            } else {
+                let hits =
+                    reuse::probe(state, &bucket, &user, BTreeSet::from([cid.as_str()])).await?;
+                (hits.size(&cid).ok_or_else(reuse::miss)?, hits)
+            };
             let files = [File {
                 path: key.clone(),
                 cid: cid.clone(),

@@ -20,6 +20,47 @@ fn context(action: Action, resource: Resource<'_>) -> Context<'_> {
 }
 
 #[test]
+fn network_reuse_requires_an_explicit_matching_allow_even_for_owners() {
+    let policies = Policies::default();
+    let mut request = context(Action::ReuseNetworkCid, Resource::Object("public/file"));
+    for acl in [None, Some("private"), Some("public-read-write")] {
+        for user in [Some("owner"), Some("writer"), None] {
+            let scope = policies.bucket_scope(user, "photos", Some("owner"), acl);
+            assert!(!scope.allows(&request));
+        }
+    }
+    let policies = compile(
+        r#"
+        [[policy]]
+        bucket = "photos"
+        effect = "allow"
+        actions = ["ReuseNetworkCid"]
+        prefix = "public/"
+        request_tags = { source = "network" }
+
+        [[policy]]
+        bucket = "photos"
+        effect = "deny"
+        actions = ["ReuseNetworkCid"]
+        prefix = "public/private/"
+    "#,
+    )
+    .unwrap();
+    let owner = policies.bucket_scope(Some("owner"), "photos", Some("owner"), Some("private"));
+    assert!(!owner.allows(&request));
+    let tags = [ObjectTag::new("source", "network")];
+    request.request_tags = Some(&tags);
+    assert!(owner.allows(&request));
+    assert!(
+        !policies
+            .bucket_scope(None, "photos", None, Some("public-read-write"))
+            .allows(&request)
+    );
+    request.resource = Resource::Object("public/private/file");
+    assert!(!owner.allows(&request));
+}
+
+#[test]
 fn user_rules_restrict_all_buckets_bucket_rules_restrict_every_user_in_that_bucket() {
     let policies = compile(
         r#"

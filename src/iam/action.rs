@@ -20,6 +20,7 @@ pub enum Action {
     PutBucketCors,
     DeleteBucketCors,
     PutObject,
+    ReuseNetworkCid,
     GetObject,
     HeadObject,
     DeleteObject,
@@ -77,9 +78,9 @@ impl Action {
             | CompleteMultipartUpload => {
                 matches!(resource, Resource::Object(_) | Resource::Prefix(_))
             }
-            PutObject | GetObject | HeadObject | DeleteObject | GetObjectTagging
-            | PutObjectTagging | DeleteObjectTagging | CopyObject | UploadPart
-            | AbortMultipartUpload | ListParts | GetPinningStatus => {
+            PutObject | ReuseNetworkCid | GetObject | HeadObject | DeleteObject
+            | GetObjectTagging | PutObjectTagging | DeleteObjectTagging | CopyObject
+            | UploadPart | AbortMultipartUpload | ListParts | GetPinningStatus => {
                 matches!(resource, Resource::Object(_))
             }
         }
@@ -115,6 +116,7 @@ impl Action {
         matches!(
             self,
             Self::PutObject
+                | Self::ReuseNetworkCid
                 | Self::PutObjectTagging
                 | Self::CopyObject
                 | Self::CreateMultipartUpload

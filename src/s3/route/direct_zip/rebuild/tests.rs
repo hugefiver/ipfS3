@@ -184,7 +184,14 @@ async fn session_is_admitted_once_as_its_user_and_even_zip_framing_is_throttled(
             .as_str(),
         "SlowDown"
     );
-    let mut body = super::super::call(&state, signed).await.unwrap().output;
+    let imports = config.imports.validate().unwrap();
+    let downloader =
+        crate::import::downloader::SourceDownloader::production(Arc::new(imports.clone()));
+    let coordinator = crate::import::pipeline::ImportCoordinator::new(imports, downloader);
+    let mut body = super::super::call(&state, &coordinator, signed)
+        .await
+        .unwrap()
+        .output;
     tokio::time::pause();
     assert_eq!(body.next().await.unwrap().unwrap().len(), 1);
     assert!(body.next().now_or_never().is_none());

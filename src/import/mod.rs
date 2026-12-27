@@ -28,6 +28,7 @@ pub use model::*;
 pub struct ImportConfig {
     pub enabled: bool,
     pub allowed_https_origins: Vec<String>,
+    pub network_cid_gateway: Option<String>,
     pub worker_concurrency: usize,
     pub poll_interval_ms: u64,
     pub lease_duration_secs: u64,
@@ -46,6 +47,7 @@ impl Default for ImportConfig {
         Self {
             enabled: true,
             allowed_https_origins: Vec::new(),
+            network_cid_gateway: None,
             worker_concurrency: 4,
             poll_interval_ms: 500,
             lease_duration_secs: 60,
@@ -65,6 +67,7 @@ impl Default for ImportConfig {
 pub struct ValidatedImportConfig {
     pub raw: ImportConfig,
     pub allowed_origins: HashSet<Origin>,
+    pub network_cid_gateway: Option<Url>,
 }
 
 impl ImportConfig {
@@ -152,9 +155,29 @@ impl ImportConfig {
             allowed_origins.insert(url.origin());
         }
 
+        let network_cid_gateway = if let Some(gateway) = &self.network_cid_gateway {
+            let url = Url::parse(gateway).context("invalid imports.network_cid_gateway")?;
+            ensure!(
+                gateway
+                    .split_once("://")
+                    .is_some_and(|(scheme, authority)| {
+                        scheme.eq_ignore_ascii_case("https")
+                            && !authority
+                                .strip_suffix('/')
+                                .unwrap_or(authority)
+                                .contains(['/', '\\', '@', '?', '#'])
+                    })
+                    && allowed_origins.contains(&url.origin()),
+                "imports.network_cid_gateway must be an origin in imports.allowed_https_origins"
+            );
+            Some(url)
+        } else {
+            None
+        };
         Ok(ValidatedImportConfig {
             raw: self.clone(),
             allowed_origins,
+            network_cid_gateway,
         })
     }
 }

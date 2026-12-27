@@ -201,7 +201,8 @@ impl Scope<'_> {
         if management && !self.owner {
             return Decision::Deny;
         }
-        if self.is_unrestricted() {
+        let explicit_only = context.action == Action::ReuseNetworkCid;
+        if !explicit_only && self.is_unrestricted() {
             return Decision::Allow;
         }
         if !context.action.accepts_resource(context.resource) {
@@ -216,7 +217,7 @@ impl Scope<'_> {
 
         let mut allow = management
             || match self.grant {
-                BucketGrant::Owner => true,
+                BucketGrant::Owner => !explicit_only,
                 BucketGrant::Read | BucketGrant::ReadWrite => {
                     use Action::*;
                     match context.action {

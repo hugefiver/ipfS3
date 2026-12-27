@@ -220,7 +220,7 @@ impl ImportHttpTransport for ReqwestImportHttpTransport {
         if status.is_redirection() {
             return Err(DownloadError::Redirect);
         }
-        if !status.is_success() {
+        if !status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
             return Err(DownloadError::HttpStatus(status.as_u16()));
         }
 

@@ -53,6 +53,34 @@ A successful response is `200 application/zip`: entries appear in manifest order
 
 Send `PUT /<bucket>/<destination-key>?ipfs3-reuse-cid=<cid>` with an **empty** body. The same source rules apply. Success returns `200` with the quoted CID in `ETag`, `x-amz-meta-ipfs-cid`, `x-amz-meta-ipfs-url` (`ipfs://<cid>`), and `x-amz-version-id` when versioning applies. Standard destination tags, user metadata and `Content-Type` on this request describe the new object; source metadata is not copied. A missing or unauthorized source returns the same `404 NoSuchKey`. Upload normally without the selector on a miss. A denied destination write returns `403`.
 
+### Network CID reuse
+
+To fetch a public file instead of looking for a same-bucket source, sign an empty-body request including **both** selectors:
+
+```http
+PUT /photos/public/image.jpg?ipfs3-reuse-cid=<cid>&ipfs3-reuse-source=network
+```
+
+Network reuse is disabled by default. Configure a separate, public HTTPS IPFS gateway that can serve a file directly at `/ipfs/<canonical-CIDv1>` without redirection. Do not point it at your hot or cold repository or a proxy to either. The operator controls this origin; the request supplies only the CID. Add the origin to the existing import allowlist (which also permits HTTPS imports from that origin), and grant an authenticated user access to the destination:
+
+```toml
+[imports]
+enabled = true
+allowed_https_origins = ["https://ipfs.example.org"]
+network_cid_gateway = "https://ipfs.example.org"
+
+[[auth.policy]]
+effect = "allow"
+user = "publisher"
+bucket = "photos"
+prefix = "public/"
+actions = ["PutObject", "ReuseNetworkCid"]
+```
+
+`ReuseNetworkCid` needs an explicit allow even for the bucket owner. Destination tag conditions and explicit denies apply before download and again at publication. Omitting the source selector always selects local reuse; a local miss never triggers a network request.
+
+The request waits for the transfer. Public-address resolution, connection and idle limits, `max_download_bytes` and `job_timeout_secs` apply. The external bytes stream into an unpinned CIDv1 add on hot Kubo. Its complete file CID must match the requested CID before normal pinning and publication. Use files created with compatible UnixFS chunking, leaf encoding and layout. A directory, a different layout for identical bytes, a partial response or a different file cannot publish the destination. Success returns the same headers as local reuse.
+
 ### Publication and retries
 
 - Direct ZIP accepts Stored (without data descriptors) or Deflate entries. Use UTF-8 names, or matching Info-ZIP Unicode Path fields in the local and central headers for a legacy encoding. Both must identify the same file. An explicit ZIP directory may be the parent of a manifest file, but cannot coincide with or descend from a manifest file. The gateway validates local headers, file data, CRC, central directory, end record and HTTP end-of-body before publishing. Duplicate paths, file/directory conflicts, traversal, absolute paths, source-key collisions, unexpected files or inconsistent sizes/CIDs fail the entire request. ZIP limits apply during streaming. Use plain files; direct ZIP does not accept object tagging, server-side encryption, ZIP v2 controls or multipart/import selectors. Single-object reuse also requires plaintext and cannot be combined with these selectors.

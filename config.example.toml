@@ -78,6 +78,9 @@ master_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
 # CID imports are enabled by default. URL imports require exact HTTPS origins.
 enabled = true
 allowed_https_origins = []
+# To enable network CID reuse, add an independent public IPFS gateway origin
+# above, set it here and explicitly grant ReuseNetworkCid (docs/direct-zip.md).
+# network_cid_gateway = "https://ipfs.example.org"
 worker_concurrency = 4
 poll_interval_ms = 500
 lease_duration_secs = 60

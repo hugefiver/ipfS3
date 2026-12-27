@@ -2,10 +2,6 @@
 
 ## Planned
 
-### S3 and client extensions
-
-- Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source.
-
 ### Performance
 
 - Continue reducing the [small-object PUT latency gap](README.md#benchmarks). Synchronous multipart completion still reads the selected parts to preserve its whole-file CID; encrypted completion must authenticate part data and produce fresh ciphertext.
@@ -32,6 +28,7 @@
 - Durable, signed `ipfs3-import` from a CID or allowlisted HTTPS URL, with persisted progress, lease recovery, optional idempotency and ownership-fenced publication. `202 Accepted` acknowledges the job, before object publication or remote pin submission.
 - Streaming ZIP extraction for PUT, multipart completion and import, with durable batch results, optional source publication in v2, UnixFS directory roots and opt-in automatic pinning for published outputs.
 - [Stateless direct ZIP and CID reuse](docs/direct-zip.md): signed uploads can publish just the extracted files, or preflight a complete manifest and upload only missing files. A bodyless signed PUT can reuse a readable plaintext hot object from the same bucket.
+- [Network CID reuse](docs/direct-zip.md#network-cid-reuse) fetches a file from an independent HTTPS gateway only on explicit request with a matching policy grant. The hot Kubo add must reproduce the requested CID before publication.
 - [Manifest ZIP downloads](docs/direct-zip.md) stream a new archive of authorized current hot files without storing or pinning the archive.
 
 ### Lifecycle, pinning and retention

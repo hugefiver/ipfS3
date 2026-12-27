@@ -50,12 +50,12 @@ impl GatewayRoute {
         headers: &HeaderMap,
         extensions: &mut http::Extensions,
     ) -> Option<RouteKind> {
-        if super::tag_search::matches(uri) {
+        if super::direct_zip::matches(uri) {
+            Some(RouteKind::DirectZip)
+        } else if super::tag_search::matches(uri) {
             Some(RouteKind::TagSearch)
         } else if super::directory_root::matches(uri) {
             Some(RouteKind::DirectoryRoot)
-        } else if super::direct_zip::matches(uri) {
-            Some(RouteKind::DirectZip)
         } else if crate::s3::ops::tagging::status::matches(uri) {
             Some(RouteKind::PinStatus)
         } else if self.imports.is_match(method, uri, headers, extensions) {
@@ -99,7 +99,9 @@ impl S3Route for GatewayRoute {
         match route {
             Some(RouteKind::TagSearch) => super::tag_search::call(&self.state, req).await,
             Some(RouteKind::DirectoryRoot) => super::directory_root::call(&self.state, req).await,
-            Some(RouteKind::DirectZip) => super::direct_zip::call(&self.state, req).await,
+            Some(RouteKind::DirectZip) => {
+                super::direct_zip::call(&self.state, &self.imports.coordinator, req).await
+            }
             Some(RouteKind::PinStatus) => {
                 crate::s3::ops::tagging::status::get(&self.state, req).await
             }
@@ -269,6 +271,7 @@ mod tests {
             (Method::POST, "/bucket/key?ipfs3-import"),
             (Method::GET, "/bucket/key?ipfs3-import=job"),
             (Method::PUT, "/bucket/key?decompress-zip=prefix"),
+            (Method::PUT, "/bucket/key?ipfs3-reuse-source=network"),
             (
                 Method::POST,
                 "/bucket/key?uploadId=id&X-Amz-Signature=incomplete",
@@ -294,6 +297,25 @@ mod tests {
                 &HeaderMap::new(),
                 &mut extensions,
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn network_reuse_rejects_ambiguous_selectors_before_authorization() {
+        let gateway = gateway().await;
+        for extra in [
+            "ipfs3-reuse-source=network".to_owned(),
+            format!("ipfs3-reuse-cid={CID}"),
+            "ipfs3-zip-direct=full&decompress-zip=out".to_owned(),
+            "ipfs3-import".to_owned(),
+        ] {
+            let uri =
+                format!("/bucket/key?ipfs3-reuse-source=network&ipfs3-reuse-cid={CID}&{extra}");
+            let error = gateway
+                .call(request(Method::PUT, &uri, Body::empty()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code().as_str(), "InvalidRequest");
         }
     }
 

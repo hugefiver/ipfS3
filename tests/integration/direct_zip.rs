@@ -141,6 +141,132 @@ async fn direct_zip_publishes_only_files_and_reuses_readable_cids() {
 }
 
 #[tokio::test]
+async fn explicit_network_reuse_checks_the_external_file_and_destination_before_publication() {
+    use super::common::{signed_get_object_tagging, signed_put_bucket_versioning, tagging_pairs};
+    use crate::support::import::{ImportHarnessConfig, TestHttpsReply, start_import_harness};
+    use ipfs_s3_gateway::{
+        iam::{Policies, Rule},
+        store,
+    };
+    let rules: Vec<Rule> = serde_json::from_value(json!([
+        {"user":"test","effect":"allow","actions":["PutObject","GetObject","GetObjectTagging","PutBucketVersioning"]},
+        {"user":"test","effect":"allow","prefix":"net/","actions":["ReuseNetworkCid"],"request_tags":{"source":"public"}},
+        {"user":"test","effect":"deny","prefix":"net/private/","actions":["PutObject"]}
+    ])).unwrap();
+    let h = start_import_harness(ImportHarnessConfig {
+        network_policies: Some(Policies::new(&rules).unwrap()),
+        max_download_bytes: 64,
+        kubo_script: scripted(
+            &[
+                PIN_CID_ENTRY1,
+                PIN_CID_ENTRY1,
+                PIN_CID_ENTRY2,
+                PIN_CID_ENTRY1,
+            ],
+            vec![(PIN_CID_ENTRY1, FIRST_ENTRY_BYTES.to_vec())],
+        ),
+        ..Default::default()
+    })
+    .await;
+    let db = h.state.store.db();
+    let path = format!("/ipfs/{PIN_CID_ENTRY1}");
+    let params = [
+        ("ipfs3-reuse-source", "network"),
+        ("ipfs3-reuse-cid", PIN_CID_ENTRY1),
+    ];
+    let mut headers = HeaderMap::new();
+    headers.insert("x-amz-tagging", "source=public".parse().unwrap());
+    let reuse = async |key: &str| signed_put(&h, key, &params, vec![], headers.clone()).await;
+    for key in ["local", "net/private/file"] {
+        assert_eq!(reuse(key).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        signed_put(&h, "net/file", &params, vec![], HeaderMap::new())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (query, body) in [(&params[..1], vec![]), (&params[..], vec![1])] {
+        assert_eq!(
+            signed_put(&h, "net/file", query, body, headers.clone())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(h.source.requests().is_empty());
+    assert_eq!(h.kubo_total_call_count().await, 0);
+    let gate = h
+        .source
+        .set_blocked_chunked_reply(&path, FIRST_ENTRY_BYTES.to_vec());
+    let replace = async {
+        gate.wait_until_blocked().await;
+        store::bucket::delete(db, &h.bucket).await.unwrap();
+        store::bucket::create(db, &h.bucket, None).await.unwrap();
+        gate.release();
+    };
+    let (stale, ()) = tokio::join!(reuse("net/file"), replace);
+    assert!(stale.status().is_client_error());
+    assert!(
+        store::object::get_latest(db, &h.bucket, "net/file")
+            .await
+            .is_err()
+    );
+
+    assert_eq!(
+        signed_put_bucket_versioning(&h, "Enabled").await.status(),
+        StatusCode::OK
+    );
+    h.source
+        .set_reply(&path, TestHttpsReply::chunked(FIRST_ENTRY_BYTES.to_vec()));
+    let response = reuse("net/file").await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        response.text().await.unwrap()
+    );
+    assert_eq!(response.headers()["etag"], format!("\"{PIN_CID_ENTRY1}\""));
+    assert_ne!(response.headers()["x-amz-version-id"], "null");
+    assert_eq!(
+        h.captured_add_file_bytes().last().unwrap(),
+        FIRST_ENTRY_BYTES
+    );
+    assert_signed_body(&h, "net/file", FIRST_ENTRY_BYTES).await;
+    let tags = signed_get_object_tagging(&h, "net/file")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        tagging_pairs(&tags),
+        [("source".to_owned(), "public".to_owned())]
+    );
+
+    // A readable local hit must not satisfy an explicit network selection.
+    h.source
+        .set_reply(&path, TestHttpsReply::chunked(SECOND_ENTRY_BYTES.to_vec()));
+    assert_eq!(reuse("net/bad").await.status(), StatusCode::BAD_REQUEST);
+    let mut partial = TestHttpsReply::chunked(FIRST_ENTRY_BYTES.to_vec());
+    partial.status = 206;
+    for reply in [
+        partial,
+        TestHttpsReply::redirect(&h.source.url("/other")),
+        TestHttpsReply::chunked_chunks(vec![vec![0; 40], vec![1; 30]]),
+    ] {
+        h.source.set_reply(&path, reply);
+        assert!(!reuse("net/bad").await.status().is_success());
+    }
+    assert_eq!(h.source.requests(), vec![path; 6]);
+    assert!(
+        store::object::get_latest(db, &h.bucket, "net/bad")
+            .await
+            .is_err()
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn direct_zip_bad_archive_and_quota_failures_publish_nothing() {
     use sea_orm::ConnectionTrait;
     let harness = start_harness(scripted(

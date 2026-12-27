@@ -66,7 +66,7 @@ All conditions on a rule must match. Tag condition tables must contain at least 
 | --- | --- |
 | `version` | `GetObject`, `HeadObject`, `DeleteObject`, `GetObjectTagging`, `PutObjectTagging`, `DeleteObjectTagging`, `GetPinningStatus` |
 | `existing_tags` | `GetObject`, `HeadObject`, `DeleteObject`, `GetObjectTagging`, `PutObjectTagging`, `DeleteObjectTagging`, `GetPinningStatus` |
-| `request_tags` | `PutObject`, `PutObjectTagging`, `CopyObject`, `CreateMultipartUpload`, `CompleteMultipartUpload`, `ImportObject`, `DecompressZip` |
+| `request_tags` | `PutObject`, `ReuseNetworkCid`, `PutObjectTagging`, `CopyObject`, `CreateMultipartUpload`, `CompleteMultipartUpload`, `ImportObject`, `DecompressZip` |
 
 `version` matches the explicit `versionId` supplied for an object operation, either `"null"` or a canonical UUID. A request that omits `versionId` does not match this condition. A rule's conditions must be supported by every action it lists; unsupported conditions, actions, and fields cause a configuration error at startup.
 
@@ -74,6 +74,7 @@ All conditions on a rule must match. Tag condition tables must contain at least 
 
 - [SelectObjectContent](object-queries.md) requires a signed `GetObject` grant on the current object. Tag search requires `SearchObjectTags` and `ListObjectsV2` over the requested prefix. Only keys that also pass both `GetObjectTagging` and `GetObject` using the current object's actual tags appear in the results.
 - Copy checks `GetObject` on the source and `CopyObject` on the destination. Only replacement tags explicitly supplied with `REPLACE` count as `CopyObject` request tags; tags inherited from the source do not.
+- [Network CID reuse](direct-zip.md#network-cid-reuse) requires `PutObject` and an explicit `ReuseNetworkCid` allow on the destination. Ownership, legacy access and public ACLs do not grant `ReuseNetworkCid`.
 - [Saving or releasing a directory root](directory-cid.md#save-or-release-a-directory-root) requires `ManageDirectoryRoot` and `ListObjectsV2` on the entire prefix. Saving also requires `GetObject` on each current object with its existing tags.
 - Multi-object delete evaluates `DeleteObject` independently for each key and version. An authorized mutation can supersede a pending import that owns the same destination. This finishes that import as a whole; it does not delete published objects at its other destinations.
 - Multipart completion uses the tags captured at upload creation. A completion request cannot supply a replacement tag set.
