@@ -30,7 +30,7 @@ These checks cover native argument handling, process-tree termination, isolated 
 
 ## CI test harness distribution
 
-The [CI workflow](../.github/workflows/ci.yml) builds the library and binary test harnesses, `integration`, `http_admission`, `object_read_snapshot`, `bucket_config_owner_atomicity`, `database_initialization`, `schema_baseline_semantics`, and `request_logging`. It packages those executables with the gateway binary that Cargo exposes through `CARGO_BIN_EXE_ipfs-s3-gateway`. This CI build omits debug symbols; assertions and panic source locations remain enabled.
+The [CI workflow](../.github/workflows/ci.yml) builds the library and binary test harnesses, `integration`, `zip_v2_mpu_source`, `zip_v2_http`, `http_admission`, `object_read_snapshot`, `bucket_config_owner_atomicity`, `database_initialization`, `schema_baseline_semantics`, and `request_logging`. It packages those executables with the gateway binary that Cargo exposes through `CARGO_BIN_EXE_ipfs-s3-gateway`. This CI build omits debug symbols; assertions and panic source locations remain enabled.
 
 The consuming jobs extract the archive at the same absolute checkout path used for compilation and run it from the repository root. This preserves executable modes and the embedded gateway and manifest paths. The runner refuses a different checkout path.
 
@@ -71,7 +71,7 @@ The ZIP targets cover the signed HTTP contract, archive and entry identity, vers
 
 ```powershell
 cargo test --locked --test 'stage9_zip_*'
-cargo test --locked --test zip_stage4_http --test zip_stage4_restart --test zip_v2_http --test zip_v2_mpu_complete
+cargo test --locked --test zip_v2_http --test zip_v2_mpu_source
 cargo test --locked --test zip_v2_pinning_load signed_zip_batches_share_resources_and_provider_acks_leave_s3_unblocked -- --ignored --exact --nocapture --test-threads=1
 ```
 
@@ -121,6 +121,13 @@ cargo test --locked --test stage6_cluster_worker stage6_cluster_postgres_signed_
 Both real runners need PowerShell 7, Docker, cached `ipfs/kubo:v0.43.0`, and offline Cargo dependencies. The Cluster runner also needs its pinned `ipfs/ipfs-cluster:v1.1.6` image. Run from the repository root and pass `-OutputParent` pointing to an existing directory if the default `opencode` directory under the OS temp directory doesn't exist. Each runner creates fresh fixture resources on an internal Docker network, exposes only loopback endpoints, and retains its logs and summary while cleaning up only owned resources. They don't pull images or use external accounts.
 
 ## Deployment and lifecycle checks
+
+Release validation runs the PostgreSQL races against the disposable `IPFS_S3_TEST_POSTGRES_URL` database. Before failover, the multipart and lifecycle races use `IPFS_S3_MULTI_GATEWAY_DATABASE_URL` pointing to the same database as both live gateways. The transition crash test needs PostgreSQL 17 or 18 with permission to create schemas and two independent Kubo RPC origins (`IPFS_S3_TRANSITION_HOT_URL` and `IPFS_S3_TRANSITION_COLD_URL`). The Cluster job uses Kubo A and the isolated Kubo C after recovery, not the Cluster proxy.
+
+```powershell
+cargo test --locked --test postgres_lifecycle --test postgres_lifecycle_transition --test postgres_transition_saga --test postgres_residency_concurrency -- --ignored --nocapture --test-threads=1
+cargo test --locked --test lifecycle_transition_process lifecycle_transition_process_crash_restart_f1 -- --ignored --exact --nocapture --test-threads=1
+```
 
 Use a disposable authorized PostgreSQL database and the matching topology for the external tests:
 

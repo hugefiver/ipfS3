@@ -19,6 +19,8 @@ ARCHIVE_PATH = Path("target/ci-test-harnesses.tar.gz")
 
 TEST_TARGETS = (
     "integration",
+    "zip_v2_mpu_source",
+    "zip_v2_http",
     "http_admission",
     "object_read_snapshot",
     "bucket_config_owner_atomicity",

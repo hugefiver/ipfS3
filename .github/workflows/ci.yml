@@ -109,6 +109,8 @@ jobs:
           python3 scripts/ci_test_runner.py run-harnesses
           bin
           integration
+          zip_v2_mpu_source
+          zip_v2_http
           http_admission
           object_read_snapshot
           bucket_config_owner_atomicity
