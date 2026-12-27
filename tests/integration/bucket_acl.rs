@@ -12,7 +12,7 @@ const BUCKET: &str = "media-bucket";
 #[tokio::test]
 async fn bucket_defaults_compose_with_directory_grants_and_version_tags() {
     let payload = b"published before ACL changes";
-    let cid = "QmBucketAclPayload";
+    let cid = crate::common::PIN_CID_ROOT;
     let kubo = start_kubo_harness(KuboScript::repeated_add(
         cid,
         4,

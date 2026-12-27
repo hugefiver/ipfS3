@@ -1,5 +1,6 @@
 use super::common::{
-    OwnedTestEndpoint, PIN_CID_ROOT, assert_mpu_s3_error, assert_signed_body, scripted,
+    IMPORT_CID, OwnedTestEndpoint, PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, PIN_CID_ROOT,
+    assert_mpu_s3_error, assert_signed_body, scripted,
     signed_delete_bucket_lifecycle_configuration,
     signed_delete_bucket_lifecycle_configuration_with_headers, signed_delete_object,
     signed_delete_object_version, signed_get, signed_get_bucket_lifecycle_configuration,
@@ -280,12 +281,8 @@ async fn lifecycle_signed_configuration() {
 
 #[tokio::test]
 async fn lifecycle_expiration_current_unversioned() {
-    let mut unversioned = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleCurrentUnversioned",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut unversioned =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put(
             &unversioned,
@@ -351,12 +348,8 @@ async fn lifecycle_expiration_current_unversioned() {
 
 #[tokio::test]
 async fn lifecycle_expiration_current_enabled() {
-    let mut enabled = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleCurrentEnabled",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut enabled =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put_bucket_versioning(&enabled, "Enabled")
             .await
@@ -416,12 +409,8 @@ async fn lifecycle_expiration_current_enabled() {
 
 #[tokio::test]
 async fn lifecycle_expiration_current_suspended() {
-    let mut suspended = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleCurrentSuspended",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut suspended =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put_bucket_versioning(&suspended, "Suspended")
             .await
@@ -468,12 +457,8 @@ async fn lifecycle_expiration_current_suspended() {
 
 #[tokio::test]
 async fn lifecycle_expiration_current_marker_with_history() {
-    let marker_history = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleMarkerHistory",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let marker_history =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put_bucket_versioning(&marker_history, "Enabled")
             .await
@@ -620,12 +605,8 @@ async fn lifecycle_expiration_noncurrent_validation() {
 
 #[tokio::test]
 async fn lifecycle_expiration_noncurrent_marker() {
-    let mut marker = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleNoncurrentMarkerContent",
-        2,
-        HashMap::new(),
-    ))
-    .await;
+    let mut marker =
+        start_lifecycle_harness(scripted(&[PIN_CID_ENTRY1, PIN_CID_ENTRY2], vec![])).await;
     assert_eq!(
         signed_put_bucket_versioning(&marker, "Enabled")
             .await
@@ -722,10 +703,16 @@ async fn lifecycle_expiration_noncurrent_marker() {
 
 #[tokio::test]
 async fn lifecycle_expiration_noncurrent_age_and_newer_version_thresholds() {
-    let mut threshold = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleNoncurrentThreshold",
-        6,
-        HashMap::new(),
+    let mut threshold = start_lifecycle_harness(scripted(
+        &[
+            PIN_CID_ENTRY1,
+            PIN_CID_ENTRY2,
+            PIN_CID_PART,
+            PIN_CID_ROOT,
+            IMPORT_CID,
+            "bafkreia7q7afsgkz6piz7vg4jtn7dgnvhmlu4fbwfqcgicwnrsxdviutpm",
+        ],
+        vec![],
     ))
     .await;
     assert_eq!(
@@ -911,12 +898,8 @@ async fn lifecycle_expiration_noncurrent_age_and_newer_version_thresholds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_deleted_configuration() {
-    let mut deleted_config = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleDeletedConfig",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut deleted_config =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put(
             &deleted_config,
@@ -954,12 +937,8 @@ async fn lifecycle_expiration_invariants_deleted_configuration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_disabled_rule() {
-    let mut disabled_rule = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleDisabledRule",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut disabled_rule =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put(
             &disabled_rule,
@@ -1000,12 +979,8 @@ async fn lifecycle_expiration_invariants_disabled_rule() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_changed_tags() {
-    let mut changed_tags = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleChangedTags",
-        1,
-        HashMap::new(),
-    ))
-    .await;
+    let mut changed_tags =
+        start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new())).await;
     assert_eq!(
         signed_put_with_tagging(
             &changed_tags,
@@ -1040,12 +1015,8 @@ async fn lifecycle_expiration_invariants_changed_tags() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_replaced_current() {
-    let mut replaced_current = start_lifecycle_harness(KuboScript::repeated_add(
-        "QmLifecycleReplaceCurrent",
-        2,
-        HashMap::new(),
-    ))
-    .await;
+    let mut replaced_current =
+        start_lifecycle_harness(scripted(&[PIN_CID_ENTRY1, PIN_CID_ENTRY2], vec![])).await;
     assert_eq!(
         signed_put_with_tagging(
             &replaced_current,
@@ -1095,12 +1066,8 @@ async fn lifecycle_expiration_invariants_noncurrent_target_changes() {
         ("promoted-target", "promote"),
         ("exact-target", "exact-delete"),
     ] {
-        let mut noncurrent = start_lifecycle_harness(KuboScript::repeated_add(
-            "QmLifecycleNoncurrentInvariant",
-            2,
-            HashMap::new(),
-        ))
-        .await;
+        let mut noncurrent =
+            start_lifecycle_harness(scripted(&[PIN_CID_ENTRY1, PIN_CID_ENTRY2], vec![])).await;
         assert_eq!(
             signed_put_bucket_versioning(&noncurrent, "Enabled")
                 .await
@@ -1183,9 +1150,9 @@ async fn lifecycle_expiration_invariants_noncurrent_target_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lifecycle_expiration_invariants_publication_delete_race() {
-    let replacement_cid = "QmLifecyclePublicationDeleteRace";
+    let replacement_cid = PIN_CID_ENTRY2;
     let mut publication_delete_race = start_lifecycle_harness(scripted(
-        &["QmLifecyclePublicationDeleteOld", replacement_cid],
+        &[PIN_CID_ENTRY1],
         vec![(replacement_cid, b"replacement".to_vec())],
     ))
     .await;
@@ -1216,9 +1183,9 @@ async fn lifecycle_expiration_invariants_publication_delete_race() {
     // Force DELETE to commit before the in-flight PUT can publish.
     let mut block = support::decompress::block_next_kubo_request(
         &publication_delete_race.kubo,
-        KuboBlockTarget::PinAdd,
+        KuboBlockTarget::Add,
         wiremock::ResponseTemplate::new(200)
-            .set_body_json(serde_json::json!({"Pins": [replacement_cid]})),
+            .set_body_json(serde_json::json!({"Hash": replacement_cid})),
     )
     .await;
     let task = tokio::spawn(async move {
@@ -1411,12 +1378,9 @@ async fn lifecycle_expiration_invariants_encryption_matrix() {
         ),
         ("sse-c", sse_c_headers(), false),
     ] {
-        let mut encrypted = start_lifecycle_harness(KuboScript::repeated_add(
-            "QmLifecycleEncrypted",
-            1,
-            HashMap::new(),
-        ))
-        .await;
+        let mut encrypted =
+            start_lifecycle_harness(KuboScript::repeated_add(PIN_CID_ROOT, 1, HashMap::new()))
+                .await;
         assert_eq!(
             signed_put(&encrypted, key, &[], b"protected".to_vec(), headers)
                 .await

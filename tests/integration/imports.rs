@@ -48,7 +48,7 @@ async fn import_destination(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_guarded_content_mutations_supersede_import() {
     let (put, mut put_block) =
-        start_blocking_harness(scripted(&["QmTask5Put"], vec![]), KuboBlockTarget::Add).await;
+        start_blocking_harness(scripted(&[IMPORT_CID], vec![]), KuboBlockTarget::Add).await;
     seed_running_import(&put, "put-import", "put.txt", None).await;
     let put_endpoint = OwnedTestEndpoint::from(&put);
     let put_task = tokio::spawn(async move {

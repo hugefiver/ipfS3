@@ -1,5 +1,5 @@
 use super::common::{
-    FIRST_ENTRY_BYTES, SECOND_ENTRY_BYTES, assert_latest_absent, assert_s3_error,
+    FIRST_ENTRY_BYTES, PIN_CID_PART, SECOND_ENTRY_BYTES, assert_latest_absent, assert_s3_error,
     assert_signed_body, assert_sync_multipart_pins, kubo_log, kubo_query_args, listed_db_keys,
     scripted, signed_put, sse_c_headers,
 };
@@ -842,13 +842,13 @@ async fn test_multipart_shared_part_cid_survives_replace_abort_and_complete() {
     let shared = b"shared bytes".to_vec();
     let harness = start_harness(scripted(
         &[
-            "QmSharedPart",
-            "QmSharedPart",
+            PIN_CID_PART,
+            PIN_CID_PART,
             "QmReplacement",
-            "QmSharedPart",
-            "QmSharedPart",
+            PIN_CID_PART,
+            PIN_CID_PART,
         ],
-        vec![("QmSharedPart", shared.clone())],
+        vec![(PIN_CID_PART, shared.clone())],
     ))
     .await;
     let put = signed_put(
@@ -892,7 +892,7 @@ async fn test_multipart_shared_part_cid_survives_replace_abort_and_complete() {
         complete_multipart(&harness, "complete.bin", &complete_upload, &[(1, etag)]).await;
     assert_eq!(complete.status(), StatusCode::OK);
     assert_signed_body(&harness, "shared.bin", &shared).await;
-    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &["QmSharedPart"]).await;
+    assert_pin_calls(&harness, "/api/v0/pin/rm", &[], &[PIN_CID_PART]).await;
 }
 
 #[tokio::test]

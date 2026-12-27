@@ -1,11 +1,5 @@
 # Roadmap
 
-## Planned
-
-### Performance
-
-- Continue reducing the [small-object PUT latency gap](README.md#benchmarks). Synchronous multipart completion still reads the selected parts to preserve its whole-file CID; encrypted completion must authenticate part data and produce fresh ciphertext.
-
 ## Implemented
 
 ### S3 operations
@@ -42,8 +36,10 @@
 ### Object I/O
 
 - Streaming plaintext, SSE-S3 and SSE-C object I/O. Encrypted Range reads fetch and authenticate the covering ciphertext frames; legacy SSE-C key enrollment still verifies the full object once. Each [AES-GCM stream](src/crypto/chunker.rs) reuses its cipher; encryption generates a fresh nonce per chunk.
-- An uncontended ordinary `PUT` that finishes before lease renewal uses two explicit write transactions: admission before upload and publication after the primary Kubo add. Publication releases the lease in the same transaction.
-- GET/HEAD load version, metadata, residency and any required tags in one SQL snapshot. No-Origin requests can reuse a short-lived negative CORS lookup. Plaintext GET streams directly into length and EOF validation. Ordinary synchronous multipart combines add and pin in one Kubo RPC, keeping the whole-file ETag and authenticated encryption contracts.
+- Ordinary synchronous `PUT` streams the file and pins it in one Kubo add. A single publication transaction checks the bucket incarnation, applies the locked quota mode and inserts the pin decision with the object version. New keys with no version history skip replacement work.
+- Concurrent SQLite PUTs wait for the single writer before checking out a publication connection. Uploads remain concurrent. [Single-bucket PUT benchmarks](tests/support/single_bucket_put.rs) exercise the signed HTTP path against SQLite or PostgreSQL with a mock Kubo.
+- Synchronous multipart completion reads the selected parts to preserve the whole-file CID. Encrypted completion authenticates the parts and produces fresh ciphertext.
+- GET/HEAD load version, metadata, residency and any required tags in one SQL snapshot. No-Origin requests can reuse a short-lived negative CORS lookup. Plaintext GET streams directly into length and EOF validation.
 
 ### Deployment and monitoring
 

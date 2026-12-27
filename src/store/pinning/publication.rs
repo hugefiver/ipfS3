@@ -18,6 +18,7 @@ use crate::{
         tags::{ContentMode, ObjectTag},
     },
     store::{
+        bucket::PublicationState,
         entities::{bucket, import_job_result, multipart_upload, object, object_version},
         import::ownership::{
             ImportPublicationGuard, StandardMutationGuard, admit_content_mutation_in_transaction,
@@ -354,7 +355,7 @@ pub async fn publish_decided_object(
 }
 
 pub(crate) async fn publish_plain_put(
-    db: &DatabaseConnection,
+    store: &crate::store::Store,
     request: PublicationRequest,
     incarnation: String,
     captured: DecidedPublish<'_>,
@@ -362,35 +363,46 @@ pub(crate) async fn publish_plain_put(
     validate_request(&request)?;
     captured.validate(&request)?;
     let snapshot = captured.snapshot(&request.policy)?;
+    let pin_decision = super::decision::serialize(&snapshot.decision)?;
     let pin_mode = captured.config.primary_pin_mode;
-    retry_publication(|| {
+    retry_publication(|| async {
         let request = request.clone();
-        let snapshot = snapshot.clone();
+        let limits = snapshot.limits.clone();
+        let pin_decision = pin_decision.clone();
         let incarnation = incarnation.clone();
-        db.transaction(move |txn| {
-            Box::pin(async move {
-                let state = crate::store::bucket::lock_plain_publication(
-                    txn,
-                    &request.object.bucket,
-                    &incarnation,
-                    &request.object.key,
-                )
-                .await?;
-                let (result, _) = publish_locked_object(
-                    txn,
-                    &request,
-                    state,
-                    None,
-                    &snapshot.limits,
-                    Some(&snapshot.decision),
-                )
-                .await?;
-                if pin_mode == PrimaryPinMode::Async {
-                    crate::store::primary_pins::enqueue(txn, &[&request.object.cid]).await?;
-                }
-                Ok(result)
+        // Queue for SQLite's sole writer before checking out a connection. Waiting
+        // PUTs otherwise occupy the read pool while SQLite sleeps in busy_timeout.
+        let _writer = match &store.sqlite_put {
+            Some(writer) => Some(writer.lock().await),
+            None => None,
+        };
+        store
+            .db()
+            .transaction(move |txn| {
+                Box::pin(async move {
+                    let state = crate::store::bucket::lock_plain_publication_state(
+                        txn,
+                        &request.object.bucket,
+                        &incarnation,
+                        &request.object.key,
+                    )
+                    .await?;
+                    let (result, _) = publish_locked_object(
+                        txn,
+                        &request,
+                        state,
+                        None,
+                        &limits,
+                        Some(pin_decision),
+                    )
+                    .await?;
+                    if pin_mode == PrimaryPinMode::Async {
+                        crate::store::primary_pins::enqueue(txn, &[&request.object.cid]).await?;
+                    }
+                    Ok(result)
+                })
             })
-        })
+            .await
     })
     .await
 }
@@ -1680,11 +1692,14 @@ async fn publish_in_transaction_with_batch(
             "ZIP publication requires its durable captured admission; needs_attention",
         ));
     }
-    if let Some(decision) = decided.map(|snapshot| &snapshot.decision) {
+    let pin_decision = if let Some(decision) = decided.map(|snapshot| &snapshot.decision) {
         decision
             .replay_policy(request.policy.tags.clone())
             .map_err(invalid_publication)?;
-    }
+        Some(super::decision::serialize(decision)?)
+    } else {
+        None
+    };
     if standard_guard.is_some() && import_guard.is_some() {
         return Err(AppError::Internal(
             "publication cannot have both standard and import guards".to_owned(),
@@ -1709,15 +1724,14 @@ async fn publish_in_transaction_with_batch(
     } else {
         acquire_sqlite_publication_write_intent(db, &request.object.bucket).await?;
     }
-    let versioning_state =
-        crate::store::bucket::lock_versioning_state(db, &request.object.bucket).await?;
+    let state = crate::store::bucket::lock_publication_state(db, &request.object.bucket).await?;
     let (publication_result, publication_time) = publish_locked_object(
         db,
         &request,
-        versioning_state,
+        state,
         hot_receipt,
         decided.map_or(limits, |snapshot| &snapshot.limits),
-        decided.map(|snapshot| &snapshot.decision),
+        pin_decision,
     )
     .await?;
     if let Some(upload_target) = upload_target {
@@ -1761,10 +1775,10 @@ async fn publish_in_transaction_with_batch(
 async fn publish_locked_object(
     db: &DatabaseTransaction,
     request: &PublicationRequest,
-    versioning_state: BucketVersioningState,
+    state: PublicationState,
     hot_receipt: Option<&HotPublicationReceipt>,
     limits: &ProviderLimitMap,
-    decision: Option<&ExtensionDecision>,
+    pin_decision: Option<String>,
 ) -> AppResult<(PublicationResult, DateTime<Utc>)> {
     let object = &request.object;
     let current =
@@ -1778,15 +1792,18 @@ async fn publish_locked_object(
         .await?;
     }
     let now = crate::store::database_clock::database_now(db).await?;
-    let (result, delta) =
-        write_object_version_and_update_lifecycle(db, object, versioning_state, now, current)
-            .await?;
-    crate::store::bucket::settle_usage(db, &object.bucket, delta).await?;
+    let (result, delta) = write_object_version_and_update_lifecycle(
+        db,
+        object,
+        state.versioning,
+        now,
+        current,
+        pin_decision,
+    )
+    .await?;
+    state.settle_usage(db, &object.bucket, delta).await?;
     if !request.tags.is_empty() {
         tags::replace_object_tags(db, &object.id, &request.tags).await?;
-    }
-    if let Some(decision) = decision {
-        super::decision::write_for_object_in_transaction(db, &object.id, decision).await?;
     }
     for intent in &request.policy.leases {
         if intent.content_mode == ContentMode::Object {
@@ -1855,6 +1872,7 @@ async fn write_object_version_and_update_lifecycle(
     state: BucketVersioningState,
     now: DateTime<Utc>,
     current: Option<object_version::Model>,
+    pin_decision: Option<String>,
 ) -> AppResult<(PublicationResult, i64)> {
     if object.logical_size < 0 {
         return Err(invalid_publication(
@@ -1883,8 +1901,14 @@ async fn write_object_version_and_update_lifecycle(
         tags::replace_object_tags(db, &displaced_object_id, &[]).await?;
     }
     let (public_version_id, delta) =
-        crate::store::object_version::install_content_version_with_delta(db, state, &inserted, now)
-            .await?;
+        crate::store::object_version::install_content_version_with_delta(
+            db,
+            state,
+            &inserted,
+            now,
+            pin_decision,
+        )
+        .await?;
     let version_id = match state {
         BucketVersioningState::Unversioned => None,
         BucketVersioningState::Enabled | BucketVersioningState::Suspended => {

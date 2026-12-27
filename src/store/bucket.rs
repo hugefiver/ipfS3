@@ -227,9 +227,13 @@ pub(crate) async fn settle_usage<C: ConnectionTrait>(
     {
         return Ok(());
     }
+    settle_metered_usage(db, name, delta).await
+}
+
+async fn settle_metered_usage<C: ConnectionTrait>(db: &C, name: &str, delta: i64) -> AppResult<()> {
     let updated = db
         .execute(Statement::from_sql_and_values(
-            backend,
+            db.get_database_backend(),
             "UPDATE buckets SET used_bytes = used_bytes + $1 WHERE name = $2 \
          AND ($1 < 0 OR $1 <= quota_bytes - used_bytes)",
             [delta.into(), name.into()],
@@ -249,6 +253,33 @@ pub async fn get_versioning_state<C: ConnectionTrait>(
     BucketVersioningState::from_db_value(bucket.versioning_status.as_deref())
 }
 
+pub(crate) struct PublicationState {
+    pub versioning: BucketVersioningState,
+    quota_active: bool,
+}
+
+impl PublicationState {
+    fn from_row(row: sea_orm::QueryResult) -> AppResult<Self> {
+        let status: Option<String> = row.try_get("", "versioning_status")?;
+        Ok(Self {
+            versioning: BucketVersioningState::from_db_value(status.as_deref())?,
+            quota_active: row.try_get("", "quota_active")?,
+        })
+    }
+
+    pub async fn settle_usage<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        name: &str,
+        delta: i64,
+    ) -> AppResult<()> {
+        if self.quota_active && delta != 0 {
+            settle_metered_usage(db, name, delta).await?;
+        }
+        Ok(())
+    }
+}
+
 /// First database operation in a plain publication transaction. Fence the authorized
 /// bucket instance before taking the key lock or reading any version rows.
 pub async fn lock_plain_publication(
@@ -257,25 +288,36 @@ pub async fn lock_plain_publication(
     incarnation: &str,
     key: &str,
 ) -> AppResult<BucketVersioningState> {
+    Ok(lock_plain_publication_state(db, name, incarnation, key)
+        .await?
+        .versioning)
+}
+
+pub(crate) async fn lock_plain_publication_state(
+    db: &DatabaseTransaction,
+    name: &str,
+    incarnation: &str,
+    key: &str,
+) -> AppResult<PublicationState> {
     let backend = db.get_database_backend();
     let select =
         |sql| Statement::from_sql_and_values(backend, sql, [name.into(), incarnation.into()]);
     let row = if backend == DatabaseBackend::Postgres {
         let unmetered = db.query_one(select(
-            "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2 AND quota_bytes IS NULL FOR SHARE",
+            "SELECT versioning_status, false AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2 AND quota_bytes IS NULL FOR SHARE",
         )).await?;
         match unmetered {
             Some(row) => Some(row),
             // Recheck identity under the stronger lock even if quota changed while waiting.
             None => db.query_one(select(
-                "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2 FOR NO KEY UPDATE",
+                "SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2 FOR NO KEY UPDATE",
             )).await?,
         }
     } else {
         // A zero-row UPDATE obtains SQLite's writer slot without firing any row trigger.
         db.execute_unprepared("UPDATE buckets SET created_at=created_at WHERE 0").await?;
         db.query_one(select(
-            "SELECT versioning_status FROM buckets WHERE name=$1 AND incarnation=$2",
+            "SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active FROM buckets WHERE name=$1 AND incarnation=$2",
         )).await?
     }.ok_or_else(|| AppError::NoSuchBucket(name.to_owned()))?;
     if backend == DatabaseBackend::Postgres {
@@ -286,10 +328,7 @@ pub async fn lock_plain_publication(
         ))
         .await?;
     }
-    BucketVersioningState::from_db_value(
-        row.try_get::<Option<String>>("", "versioning_status")?
-            .as_deref(),
-    )
+    PublicationState::from_row(row)
 }
 
 /// Locks the bucket row before its versioning state is consumed by a caller-owned transaction.
@@ -299,8 +338,20 @@ pub async fn lock_versioning_state<C: ConnectionTrait>(
     db: &C,
     bucket_name: &str,
 ) -> AppResult<BucketVersioningState> {
+    Ok(lock_publication_state(db, bucket_name).await?.versioning)
+}
+
+pub(crate) async fn lock_publication_state<C: ConnectionTrait>(
+    db: &C,
+    bucket_name: &str,
+) -> AppResult<PublicationState> {
     super::import::ownership::lock_bucket_for_ownership(db, bucket_name).await?;
-    get_versioning_state(db, bucket_name).await
+    let row = db.query_one(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "SELECT versioning_status, quota_bytes IS NOT NULL AS quota_active FROM buckets WHERE name=$1",
+        [bucket_name.into()],
+    )).await?.ok_or_else(|| AppError::NoSuchBucket(bucket_name.to_owned()))?;
+    PublicationState::from_row(row)
 }
 
 pub async fn set_versioning_state(

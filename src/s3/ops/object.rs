@@ -892,48 +892,37 @@ pub async fn put_object(
 
     let (counter, count_handle) = ByteCounter::new();
     let stream = counter.wrap(body);
-
-    let (cid, encrypted, key_wrap, sse_c_key_fingerprint): (
-        String,
-        bool,
-        Option<String>,
-        Option<String>,
-    ) = match enc_mode {
-        EncryptionMode::None => {
-            let cid = crate::kubo::add::stream_add(&state.kubo, stream, 1).await?;
-            (cid, false, None, None)
-        }
+    let pin =
+        state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync;
+    let (object_key, key_wrap, sse_c_key_fingerprint) = match enc_mode {
+        EncryptionMode::None => (None, None, None),
         EncryptionMode::SseS3 => {
             let ok = state.master_key.generate_object_key();
             let wrapped = state.master_key.wrap(&ok)?;
-            // encrypt_chunk_stream requires an Unpin stream; Box::pin satisfies
-            // that because Pin<Box<T>> is always Unpin.
-            let pinned = Box::pin(stream);
-            let encrypted_stream =
-                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(ok));
-            let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
-            (cid, true, Some(wrapped), None)
+            (Some(ok), Some(wrapped), None)
         }
         EncryptionMode::SseC => {
             let validated = sse_c_headers.expect("SSE-C headers validated before admission");
             let fingerprint = state.master_key.sse_c_key_fingerprint(&validated.key);
-            let pinned = Box::pin(stream);
-            let encrypted_stream =
-                crate::crypto::chunker::encrypt_chunk_stream(pinned, Arc::new(validated.key));
-            let cid = crate::kubo::add::stream_add(&state.kubo, encrypted_stream, 1).await?;
-            (cid, true, None, Some(fingerprint))
+            (Some(validated.key), None, Some(fingerprint))
         }
     };
-
-    let size = count_handle.load(Ordering::Relaxed) as i64;
-
-    let primary_pin_mode = state.pinning.effective_config().primary_pin_mode;
-    let cid = if primary_pin_mode == crate::config::PrimaryPinMode::Sync {
-        crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
+    let encrypted = object_key.is_some();
+    let cid = if let Some(key) = object_key {
+        let ciphertext =
+            crate::crypto::chunker::encrypt_chunk_stream(Box::pin(stream), Arc::new(key));
+        crate::kubo::add::stream_add_with_pin(&state.kubo, ciphertext, 1, pin).await?
+    } else {
+        crate::kubo::add::stream_add_with_pin(&state.kubo, stream, 1, pin).await?
+    };
+    let cid = if pin {
+        crate::kubo::add::parse_added_cid(&cid)?;
         cid
     } else {
         crate::kubo::add::canonical_added_cid(&cid)?
     };
+    let mut headers = put_object_ipfs_headers(&cid)?;
+    let size = count_handle.load(Ordering::Relaxed) as i64;
 
     let object_created_at = chrono::Utc::now();
     let publication = PublicationRequest {
@@ -958,7 +947,7 @@ pub async fn put_object(
         },
     };
     let publication_result = crate::store::pinning::publication::publish_plain_put(
-        db,
+        &state.store,
         publication,
         incarnation,
         decided_publish(state, &decision),
@@ -974,7 +963,6 @@ pub async fn put_object(
         None
     };
 
-    let mut headers = put_object_ipfs_headers(&cid)?;
     headers.extend(pin_warning_headers(decision.warning));
     Ok(S3Response::with_headers(
         PutObjectOutput {
@@ -3736,25 +3724,13 @@ mod tests {
             );
         }
         let requests = kubo.received_requests().await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.url.path() == "/api/v0/add")
-                .count(),
-            1
-        );
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.url.path() == "/api/v0/pin/add")
-                .count(),
-            1
-        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/api/v0/add");
         assert!(
-            requests
-                .iter()
-                .all(|request| request.url.path().starts_with("/api/v0/")),
-            "the response path must not call a remote pinning provider"
+            requests[0]
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "pin" && v == "true")
         );
     }
 
@@ -3966,30 +3942,39 @@ mod tests {
                 .await
                 .unwrap()
                 .iter()
-                .all(|r| r.url.path() == "/api/v0/add")
+                .all(|r| r.url.path() == "/api/v0/add"
+                    && r.url.query_pairs().any(|(k, v)| k == "pin" && v == "false"))
         );
     }
 
     #[tokio::test]
-    async fn put_object_pin_add_failure_never_removes_the_uploaded_cid() {
+    async fn synchronous_put_rejects_a_malformed_root_before_publication() {
+        let kubo = kubo_server("not-a-cid").await;
+        let state = pinning_state(kubo.uri(), "request", "one", "").await;
+        let error = put_object(&state, put_request("invalid-root", None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().as_str(), "InternalError");
+        assert!(matches!(
+            crate::store::object::get_latest(state.store.db(), "bucket", "invalid-root").await,
+            Err(AppError::NoSuchKey(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn put_object_pinned_add_failure_never_removes_shared_content() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let kubo = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v0/add"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("{\"Hash\":\"bafy-shared-pin-failure\",\"Size\":\"4\"}\n"),
-            )
-            .mount(&kubo)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/api/v0/pin/add"))
+            .and(wiremock::matchers::query_param("pin", "true"))
             .respond_with(
                 ResponseTemplate::new(500)
                     .set_body_string("kubo-body-marker-do-not-leak http://127.0.0.1:5001"),
             )
+            .expect(1)
             .mount(&kubo)
             .await;
         Mock::given(method("POST"))
@@ -4001,7 +3986,7 @@ mod tests {
         let state = pinning_state(kubo.uri(), "request", "one", "").await;
         let error = put_object(&state, put_request("pin-add-failure", None))
             .await
-            .expect_err("a Kubo pin-add failure must fail PutObject");
+            .expect_err("a failed pinned add must fail PutObject");
 
         assert_eq!(error.code().as_str(), "InternalError");
         assert_eq!(error.message(), Some("internal storage backend error"));
@@ -4030,7 +4015,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|request| request.url.path() != "/api/v0/pin/rm"),
-            "standard PutObject must never unpin a CID after pin-add failure"
+            "standard PutObject must never unpin a CID after a failed pinned add"
         );
     }
 
@@ -4038,7 +4023,7 @@ mod tests {
     async fn put_object_publication_failure_never_removes_the_pinned_cid() {
         use sea_orm::ConnectionTrait;
 
-        let kubo = kubo_server("bafy-shared-publication-failure").await;
+        let kubo = kubo_server(PIN_CID).await;
         let state = pinning_state(kubo.uri(), "request", "one", "").await;
         state
             .store
@@ -4059,7 +4044,11 @@ mod tests {
         assert!(
             requests
                 .iter()
-                .any(|request| request.url.path() == "/api/v0/pin/add"),
+                .any(|request| request.url.path() == "/api/v0/add"
+                    && request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "pin" && v == "true")),
             "the fixture must reach the successful local pin before publication fails"
         );
         assert!(

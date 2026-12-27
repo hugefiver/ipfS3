@@ -34,13 +34,14 @@ async fn plain_put(
     key: &str,
     size: i64,
 ) -> AppResult<PublicationResult> {
-    let state = crate::store::bucket::lock_plain_publication(tx, "bucket", token, key).await?;
+    let state =
+        crate::store::bucket::lock_plain_publication_state(tx, "bucket", token, key).await?;
     write_locked(tx, state, key, size).await
 }
 
 async fn write_locked(
     tx: &DatabaseTransaction,
-    state: BucketVersioningState,
+    state: PublicationState,
     key: &str,
     size: i64,
 ) -> AppResult<PublicationResult> {
@@ -181,9 +182,10 @@ async fn sqlite_plain_fence_reserves_writer_without_updating_bucket() {
     first.execute_unprepared("CREATE TRIGGER reject_bucket_update BEFORE UPDATE ON buckets BEGIN SELECT RAISE(ABORT,'unexpected bucket update'); END").await.unwrap();
     let token = incarnation(&first).await;
     let publisher = first.begin().await.unwrap();
-    let state = crate::store::bucket::lock_plain_publication(&publisher, "bucket", &token, "a")
-        .await
-        .unwrap();
+    let state =
+        crate::store::bucket::lock_plain_publication_state(&publisher, "bucket", &token, "a")
+            .await
+            .unwrap();
     let admin = second.begin().await.unwrap();
     admin
         .execute_unprepared("PRAGMA busy_timeout=0")
@@ -242,10 +244,11 @@ async fn postgres_quota_enable_waits_for_committed_versions_and_fences_new_publi
         let token = incarnation(&db).await;
         set_versioning(&db, BucketVersioningState::Enabled).await;
         let publisher = db.begin().await.unwrap();
-        let state =
-            crate::store::bucket::lock_plain_publication(&publisher, "bucket", &token, "same-key")
-                .await
-                .unwrap();
+        let state = crate::store::bucket::lock_plain_publication_state(
+            &publisher, "bucket", &token, "same-key",
+        )
+        .await
+        .unwrap();
         let other_key = db.begin().await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),

@@ -39,6 +39,9 @@ const SOURCE: &str = "source.zip";
 const OUTPUT: &str = "out/file.txt";
 const QUERY: &[(&str, &str)] = &[("decompress-zip", "out/")];
 const SHARED_OUTPUT_CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const EXISTING_CID: &str = "bafkreidfnewozb7pqxynf5xoy4e53ie2meo572b4t4dtym2oah2z7dm6mq";
+const REPLACEMENT_CID: &str = "bafkreifwck2k7hykrwcwctng4yjp3wzsqcegr6mlraedyjckztjqqxccg4";
+const LAST_PUT_CID: &str = "bafkreibvi7frckwejcnpemimaytm3otpgcl2flk2hnbn3u5vtr3mpidzum";
 
 fn controls(token: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -75,7 +78,7 @@ fn source_controls(token: &str, extracted: bool, targets: &str) -> HeaderMap {
 async fn source_only_publishes_real_archive_without_extracting_and_replays_after_overwrite() {
     let harness = start_harness_with_root_default(
         KuboScript {
-            add_replies: vec![AddReply::Ok("QmStagedZip"), AddReply::Ok("QmReplacement")],
+            add_replies: vec![AddReply::Ok("QmStagedZip"), AddReply::Ok(REPLACEMENT_CID)],
             cat_bodies: HashMap::new(),
         },
         true,
@@ -137,7 +140,7 @@ async fn source_only_publishes_real_archive_without_extracting_and_replays_after
             .await
             .unwrap()
             .cid,
-        "QmReplacement"
+        REPLACEMENT_CID
     );
     assert_eq!(harness.captured_add_file_bytes().len(), 2);
     let changed = signed_zip(
@@ -296,15 +299,15 @@ async fn signed_zip(
 fn fixture() -> KuboScript {
     KuboScript {
         add_replies: vec![
-            AddReply::Ok("QmExisting"),
+            AddReply::Ok(EXISTING_CID),
             AddReply::Ok("QmStagedZip"),
             AddReply::Ok("QmExtracted"),
-            AddReply::Ok("QmReplacement"),
+            AddReply::Ok(REPLACEMENT_CID),
         ],
         cat_bodies: HashMap::from([
-            ("QmExisting".into(), b"old source bytes".to_vec()),
+            (EXISTING_CID.into(), b"old source bytes".to_vec()),
             ("QmStagedZip".into(), legal_single_entry_zip()),
-            ("QmReplacement".into(), b"new source bytes".to_vec()),
+            (REPLACEMENT_CID.into(), b"new source bytes".to_vec()),
         ]),
     }
 }
@@ -348,7 +351,10 @@ async fn seed_source(harness: &TestHarness) {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[http::header::ETAG], "\"QmExisting\"");
+    assert_eq!(
+        response.headers()[http::header::ETAG],
+        format!("\"{EXISTING_CID}\"")
+    );
     assert!(response.headers().get("x-amz-version-id").is_some());
 }
 
@@ -452,7 +458,10 @@ async fn signed_v2_extracted_only_preserves_existing_source_versions_tags_and_ow
     )
     .await;
     assert_eq!(source_get.status(), StatusCode::OK);
-    assert_eq!(source_get.headers()[http::header::ETAG], "\"QmExisting\"");
+    assert_eq!(
+        source_get.headers()[http::header::ETAG],
+        format!("\"{EXISTING_CID}\"")
+    );
     let downloaded = source_get.bytes().await.unwrap();
     assert_eq!(&downloaded[..], b"old source bytes");
     assert_eq!(
@@ -1384,8 +1393,8 @@ async fn admitted_zip_outlives_plain_put_but_not_a_guarded_delete() {
             add_replies: vec![
                 AddReply::Ok("QmStagedZip"),
                 AddReply::Ok(VALID_LEAF),
-                AddReply::Ok("QmReplacement"),
-                AddReply::Ok("QmLastPut"),
+                AddReply::Ok(REPLACEMENT_CID),
+                AddReply::Ok(LAST_PUT_CID),
             ],
             cat_bodies: HashMap::from([("QmStagedZip".into(), legal_single_entry_zip())]),
         };
@@ -1456,7 +1465,7 @@ async fn admitted_zip_outlives_plain_put_but_not_a_guarded_delete() {
                 .await
                 .unwrap()
                 .cid,
-            "QmReplacement"
+            REPLACEMENT_CID
         );
         if guarded_delete {
             let deleted = support::sigv4::send_sigv4(
@@ -1516,7 +1525,7 @@ async fn admitted_zip_outlives_plain_put_but_not_a_guarded_delete() {
                     .await
                     .unwrap()
                     .cid,
-                "QmLastPut"
+                LAST_PUT_CID
             );
         }
     }

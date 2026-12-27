@@ -403,13 +403,13 @@ pub(crate) async fn lock_indexed_version<C: ConnectionTrait>(
     Ok(Some((row, resolved)))
 }
 
-/// The caller must serialize publication for this key, including an empty
-/// key where there is no version row to lock.
+/// Return the next sequence and whether any version (including a marker) exists.
+/// The caller serializes publication even when there is no row to lock.
 pub(crate) async fn allocate_next_sequence<C: ConnectionTrait>(
     db: &C,
     bucket_name: &str,
     key: &str,
-) -> AppResult<i64> {
+) -> AppResult<(i64, bool)> {
     let current_max = object_version::Entity::find()
         .select_only()
         .column(object_version::Column::Sequence)
@@ -419,11 +419,12 @@ pub(crate) async fn allocate_next_sequence<C: ConnectionTrait>(
         .limit(1)
         .into_tuple::<i64>()
         .one(db)
-        .await?
-        .unwrap_or(0);
-    current_max
+        .await?;
+    let next = current_max
+        .unwrap_or(0)
         .checked_add(1)
-        .ok_or_else(|| AppError::Internal("object version sequence overflow".to_owned()))
+        .ok_or_else(|| AppError::Internal("object version sequence overflow".to_owned()))?;
+    Ok((next, current_max.is_some()))
 }
 
 async fn demote_current_version<C: ConnectionTrait>(
@@ -493,6 +494,7 @@ async fn insert_version_row<C: ConnectionTrait>(
     key: &str,
     version_id: PublicVersionId,
     object: Option<&object::Model>,
+    pin_decision: Option<String>,
     sequence: i64,
     now: DateTime<Utc>,
 ) -> AppResult<()> {
@@ -510,7 +512,7 @@ async fn insert_version_row<C: ConnectionTrait>(
         version_id: Set(version_id.as_db_value()),
         kind: Set(kind.to_owned()),
         object_id: Set(object.map(|o| o.id.clone())),
-        pin_decision: Set(None),
+        pin_decision: Set(pin_decision),
         sequence: Set(sequence),
         is_latest: Set(true),
         lifecycle_age_started_at: Set(now),
@@ -533,16 +535,22 @@ async fn prepare_install<C: ConnectionTrait>(
     key: &str,
     now: DateTime<Utc>,
 ) -> AppResult<(i64, PublicVersionId, i64)> {
-    let sequence = allocate_next_sequence(db, bucket_name, key).await?;
-    demote_current_version(db, bucket_name, key, now).await?;
+    let (sequence, has_history) = allocate_next_sequence(db, bucket_name, key).await?;
+    if has_history {
+        demote_current_version(db, bucket_name, key, now).await?;
+    }
     let (version_id, removed_bytes) = match state {
         BucketVersioningState::Enabled => {
             (PublicVersionId::Opaque(uuid::Uuid::new_v4().to_string()), 0)
         }
-        BucketVersioningState::Suspended | BucketVersioningState::Unversioned => (
-            PublicVersionId::Null,
-            remove_null_slot(db, bucket_name, key).await?,
-        ),
+        BucketVersioningState::Suspended | BucketVersioningState::Unversioned => {
+            let removed = if has_history {
+                remove_null_slot(db, bucket_name, key).await?
+            } else {
+                0
+            };
+            (PublicVersionId::Null, removed)
+        }
     };
     Ok((sequence, version_id, removed_bytes))
 }
@@ -560,7 +568,7 @@ pub(crate) async fn install_content_version<C: ConnectionTrait>(
     {
         super::object::retire_legacy_current(db, &object.bucket, &object.key).await?;
     }
-    let (version, delta) = install_content_version_with_delta(db, state, object, now).await?;
+    let (version, delta) = install_content_version_with_delta(db, state, object, now, None).await?;
     bucket::settle_usage(db, &object.bucket, delta).await?;
     Ok(version)
 }
@@ -571,6 +579,7 @@ pub(crate) async fn install_content_version_with_delta<C: ConnectionTrait>(
     state: BucketVersioningState,
     object: &object::Model,
     now: DateTime<Utc>,
+    pin_decision: Option<String>,
 ) -> AppResult<(String, i64)> {
     let (sequence, version_id, removed_bytes) =
         prepare_install(db, state, &object.bucket, &object.key, now).await?;
@@ -581,6 +590,7 @@ pub(crate) async fn install_content_version_with_delta<C: ConnectionTrait>(
         &object.key,
         version_id,
         Some(object),
+        pin_decision,
         sequence,
         now,
     )
@@ -602,7 +612,7 @@ pub(crate) async fn install_delete_marker<C: ConnectionTrait>(
         prepare_install(db, state, bucket_name, key, now).await?;
     bucket::settle_usage(db, bucket_name, -removed_bytes).await?;
     let public_version_id = version_id.as_s3_str().to_owned();
-    insert_version_row(db, bucket_name, key, version_id, None, sequence, now).await?;
+    insert_version_row(db, bucket_name, key, version_id, None, None, sequence, now).await?;
     Ok(public_version_id)
 }
 
@@ -1057,14 +1067,14 @@ mod tests {
             allocate_next_sequence(&meter, "versioned", "key")
                 .await
                 .unwrap(),
-            12
+            (12, true)
         );
         assert_eq!(meter.counts(), (1, 1));
         assert_eq!(
             allocate_next_sequence(&meter, "versioned", "empty")
                 .await
                 .unwrap(),
-            1
+            (1, false)
         );
         txn.rollback().await.unwrap();
     }
@@ -1090,7 +1100,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(next, 2);
+        assert_eq!(next, (2, true));
 
         let second = insert_object(&db, &Uuid::new_v4().to_string(), "key").await;
         assert_eq!(

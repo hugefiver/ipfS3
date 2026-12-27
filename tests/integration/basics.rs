@@ -1,6 +1,6 @@
 use super::common::{
-    assert_latest_absent, assert_s3_error, delete_headers, delete_xml,
-    install_unversioned_content_version, kubo_query_args, scripted, seed_latest,
+    PIN_CID_ENTRY1, PIN_CID_ROOT, assert_latest_absent, assert_s3_error, delete_headers,
+    delete_xml, install_unversioned_content_version, kubo_query_args, scripted, seed_latest,
     signed_delete_objects, signed_get, signed_head, signed_put, standard_script, test_bucket,
     xml_element_values, xml_text,
 };
@@ -108,7 +108,7 @@ async fn test_create_and_put_and_get_plain_object() {
         put.headers()
             .get("etag")
             .expect("etag header")
-            .contains("QmTestCid")
+            .contains(PIN_CID_ROOT)
     );
 
     let get = bucket.get_object("hello.txt").await.expect("get object");
@@ -283,7 +283,7 @@ async fn bucket_quota_applies_to_signed_put_copy_and_selected_multipart_completi
 #[tokio::test]
 async fn test_harness_captures_kubo_file_bytes_and_updates_cat_body() {
     let payload = b"captured exact bytes".to_vec();
-    let harness = start_harness(scripted(&["QmCaptured"], vec![])).await;
+    let harness = start_harness(scripted(&[PIN_CID_ENTRY1], vec![])).await;
 
     let put = signed_put(
         &harness,
@@ -296,7 +296,7 @@ async fn test_harness_captures_kubo_file_bytes_and_updates_cat_body() {
     assert_eq!(put.status(), StatusCode::OK);
     assert_eq!(harness.captured_add_file_bytes(), vec![payload.clone()]);
 
-    harness.set_cat_body("QmCaptured", payload.clone());
+    harness.set_cat_body(PIN_CID_ENTRY1, payload.clone());
     let get = signed_get(&harness, "captured.bin").await;
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(get.bytes().await.expect("GET body").as_ref(), &payload);

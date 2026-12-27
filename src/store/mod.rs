@@ -19,7 +19,7 @@ pub mod primary_pins;
 pub mod residency;
 pub mod zip;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 
 /// Busy timeout applied to every SQLite connection. Without it, a concurrent
 /// writer fails immediately with `database is locked (code 5)` instead of
@@ -65,6 +65,7 @@ pub async fn confirm_database(database_url: &str) -> Result<(), sea_orm::DbErr> 
 #[derive(Clone)]
 pub struct Store {
     db: DatabaseConnection,
+    sqlite_put: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     participant: Option<std::sync::Arc<crate::maintenance::Participant>>,
     pub(crate) cors_absence: std::sync::Arc<crate::cors::absence::AbsenceCache>,
 }
@@ -72,6 +73,8 @@ pub struct Store {
 impl Store {
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
+            sqlite_put: (db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite)
+                .then(Default::default),
             db,
             participant: None,
             cors_absence: Default::default(),

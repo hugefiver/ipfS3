@@ -17,7 +17,7 @@ const REQUESTS: usize = 512;
 const PAYLOAD: usize = 4096;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "manual single-bucket PUT benchmark; requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
+#[ignore = "manual SQLite single-bucket PUT benchmark"]
 async fn signed_put() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
@@ -33,6 +33,11 @@ async fn signed_put() {
     let pool = db.clone();
     measure(db, trace).await;
     pool.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual single-bucket PUT benchmark; requires an isolated IPFS_S3_TEST_POSTGRES_URL"]
+async fn signed_put_postgres() {
     with_postgres_schema(measure).await;
 }
 

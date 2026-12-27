@@ -2,7 +2,9 @@ use bytes::Buf;
 use http::{HeaderMap, Method, StatusCode};
 use ipfs_s3_gateway::crypto::chunker::CHUNK_SIZE;
 
-use super::common::{scripted, signed_put, sse_c_headers_for};
+use super::common::{
+    PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_ROOT, scripted, signed_put, sse_c_headers_for,
+};
 use crate::support::{
     decompress::{TestHarness, start_harness},
     sigv4::send_sigv4,
@@ -81,7 +83,7 @@ async fn events(response: reqwest::Response) -> (Vec<String>, Vec<u8>) {
 
 #[tokio::test]
 async fn signed_select_projects_csv_and_counts_json_lines() {
-    let harness = start_harness(scripted(&["QmCsv", "QmJson"], vec![])).await;
+    let harness = start_harness(scripted(&[PIN_CID_ENTRY1, PIN_CID_ENTRY2], vec![])).await;
     let csv = "name,price\nsmall,2\n\"猫,犬\",12\n".as_bytes().to_vec();
     assert_eq!(
         signed_put(&harness, "data", &[], csv.clone(), HeaderMap::new())
@@ -89,7 +91,7 @@ async fn signed_select_projects_csv_and_counts_json_lines() {
             .status(),
         StatusCode::OK
     );
-    harness.set_cat_body("QmCsv", csv);
+    harness.set_cat_body(PIN_CID_ENTRY1, csv);
     let csv_input = "<CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV>";
     let mut headers = HeaderMap::new();
     headers.insert("x-amz-expected-bucket-owner", "other".parse().unwrap());
@@ -133,7 +135,7 @@ async fn signed_select_projects_csv_and_counts_json_lines() {
             .status(),
         StatusCode::OK
     );
-    harness.set_cat_body("QmJson", json);
+    harness.set_cat_body(PIN_CID_ENTRY2, json);
     let response = query(
         &harness,
         "SELECT COUNT(*) FROM S3Object s WHERE s.n > 1",
@@ -149,7 +151,7 @@ async fn signed_select_projects_csv_and_counts_json_lines() {
 
 #[tokio::test]
 async fn select_limit_does_not_hide_a_late_encrypted_source_failure() {
-    let cid = "QmEncryptedCsv";
+    let cid = PIN_CID_ROOT;
     let harness = start_harness(scripted(&[cid], vec![])).await;
     let headers = sse_c_headers_for([7; 32]);
     let csv = b"first\n".repeat(CHUNK_SIZE / 6 + 2);

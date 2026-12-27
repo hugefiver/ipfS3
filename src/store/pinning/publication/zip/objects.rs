@@ -123,7 +123,7 @@ pub(super) async fn write_set<'a>(
                 crate::store::object_version::lock_current_row(tx, &object.bucket, &object.key)
                     .await?;
             let (result, delta) = super::super::write_object_version_and_update_lifecycle(
-                tx, object, state, now, current,
+                tx, object, state, now, current, None,
             )
             .await?;
             net_bytes += i128::from(delta);

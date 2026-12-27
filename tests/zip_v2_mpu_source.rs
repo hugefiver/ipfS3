@@ -27,6 +27,8 @@ use support::pin_rows;
 
 const ARCHIVE: &str = "bafkreigh2akiscaildc6ii5zji4bq7kly5k3s7svv6q2wx2nn5rtj5xuu4";
 const OUTPUT: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+const EXISTING_SOURCE_CID: &str = "bafkreiegtb25tghsvu2fdrekrcggigv5ukuv6dbgipaihu26zqgiyu5n6m";
+const REPLACEMENT_CID: &str = "bafkreicurzlpz23luge5ptivjqnav4j54rhyzp63ivfjr3u6x46bbuyepe";
 
 #[tokio::test]
 async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receipt() {
@@ -171,7 +173,7 @@ async fn setup_source_and_entries_with_targets(
     let harness = start_harness_with_root_default(
         KuboScript {
             add_replies: (if existing_source {
-                vec![AddReply::Ok("QmExistingSource")]
+                vec![AddReply::Ok(EXISTING_SOURCE_CID)]
             } else {
                 vec![]
             })
@@ -179,7 +181,7 @@ async fn setup_source_and_entries_with_targets(
             .chain([
                 AddReply::Ok("QmArchive"),
                 AddReply::Ok("QmOutput"),
-                AddReply::Ok("QmReplacement"),
+                AddReply::Ok(REPLACEMENT_CID),
             ])
             .collect(),
             cat_bodies: [
@@ -201,7 +203,7 @@ async fn setup_source_and_entries_with_targets(
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[http::header::ETAG],
-            "\"QmExistingSource\""
+            format!("\"{EXISTING_SOURCE_CID}\"")
         );
     }
     let mut headers = source_and_entries_headers("source-and-entries");
@@ -552,7 +554,7 @@ async fn source_and_entries_rollback_retries_retained_manifest_and_replays_exact
             .await
             .unwrap()
             .cid,
-        "QmReplacement"
+        REPLACEMENT_CID
     );
     assert_eq!(harness.captured_add_file_bytes().len(), 3);
     assert_eq!(kubo_cat_calls(&harness).await, cat_calls);
@@ -565,7 +567,10 @@ async fn retained_multipart_retry_can_commit_after_plain_put() {
     rollback_before_source_and_entries_publication(&harness, &id).await;
     let earlier = put(&harness, "archive.zip", b"earlier").await;
     assert_eq!(earlier.status(), StatusCode::OK);
-    assert_eq!(earlier.headers()[http::header::ETAG], "\"QmReplacement\"");
+    assert_eq!(
+        earlier.headers()[http::header::ETAG],
+        format!("\"{REPLACEMENT_CID}\"")
+    );
     expire_admitted_lease(&harness).await;
     assert_eq!(complete(&harness, &id).await.status(), StatusCode::OK);
     for (key, cid) in [("archive.zip", "QmArchive"), ("out/file.txt", "QmOutput")] {
@@ -617,7 +622,7 @@ async fn lost_guard_fences_retained_source_and_entries_retry(key: &str) {
             .await
             .unwrap()
             .cid,
-        "QmReplacement"
+        REPLACEMENT_CID
     );
     let other = if key == "archive.zip" {
         "out/file.txt"

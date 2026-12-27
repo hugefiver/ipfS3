@@ -1,16 +1,17 @@
 use super::common::{
-    IMPORT_CID, IMPORT_TEST_CID_V0, OwnedTestEndpoint, SINGLE_ENTRY_BYTES,
-    assert_no_kubo_pin_removes, assert_s3_error, delete_headers, delete_identifiers_xml,
-    import_result_count, import_url_xml, scripted, signed_complete_multipart, signed_copy,
-    signed_copy_with_tagging, signed_create_multipart_upload_with_tagging,
-    signed_create_multipart_zip_upload_with_tagging, signed_decompress_zip_put,
-    signed_delete_bucket, signed_delete_object, signed_delete_object_tagging_version,
-    signed_delete_object_version, signed_get, signed_get_object_tagging,
-    signed_get_object_tagging_version, signed_get_version, signed_get_version_with_headers,
-    signed_get_with_headers, signed_head, signed_head_with_headers, signed_list_object_versions,
-    signed_list_objects, signed_put, signed_put_bucket_versioning,
-    signed_put_bucket_versioning_xml, signed_put_object_tagging_version, signed_put_with_tagging,
-    signed_upload_part, sse_c_headers_for, tagging_pairs, xml_element_text, xml_element_values,
+    IMPORT_CID, IMPORT_TEST_CID_V0, OwnedTestEndpoint, PIN_CID_ENTRY1, PIN_CID_ENTRY2,
+    PIN_CID_PART, PIN_CID_ROOT, SINGLE_ENTRY_BYTES, assert_no_kubo_pin_removes, assert_s3_error,
+    delete_headers, delete_identifiers_xml, import_result_count, import_url_xml, scripted,
+    signed_complete_multipart, signed_copy, signed_copy_with_tagging,
+    signed_create_multipart_upload_with_tagging, signed_create_multipart_zip_upload_with_tagging,
+    signed_decompress_zip_put, signed_delete_bucket, signed_delete_object,
+    signed_delete_object_tagging_version, signed_delete_object_version, signed_get,
+    signed_get_object_tagging, signed_get_object_tagging_version, signed_get_version,
+    signed_get_version_with_headers, signed_get_with_headers, signed_head,
+    signed_head_with_headers, signed_list_object_versions, signed_list_objects, signed_put,
+    signed_put_bucket_versioning, signed_put_bucket_versioning_xml,
+    signed_put_object_tagging_version, signed_put_with_tagging, signed_upload_part,
+    sse_c_headers_for, tagging_pairs, xml_element_text, xml_element_values,
 };
 use crate::support::decompress::{
     AddReply, KuboScript, S3TestEndpoint, legal_single_entry_zip, start_harness,
@@ -185,7 +186,7 @@ async fn versioning_bucket_configuration_xml_mfa_and_missing_bucket_errors() {
 
 #[tokio::test]
 async fn versioning_list_uses_first_unreturned_pair_and_hides_markers_from_ordinary_list() {
-    let harness = start_harness(scripted(&["QmListOld", "QmListNew"], vec![])).await;
+    let harness = start_harness(scripted(&[PIN_CID_ENTRY1, PIN_CID_ENTRY2], vec![])).await;
     assert_eq!(
         signed_put_bucket_versioning(&harness, "Enabled")
             .await
@@ -264,10 +265,10 @@ async fn versioning_read_and_copy_select_current_and_exact_versions() {
     let old_body = b"historical body".to_vec();
     let new_body = b"current body".to_vec();
     let harness = start_harness(scripted(
-        &["QmVersionOld", "QmVersionNew"],
+        &[PIN_CID_ENTRY1, PIN_CID_ENTRY2],
         vec![
-            ("QmVersionOld", old_body.clone()),
-            ("QmVersionNew", new_body.clone()),
+            (PIN_CID_ENTRY1, old_body.clone()),
+            (PIN_CID_ENTRY2, new_body.clone()),
         ],
     ))
     .await;
@@ -371,10 +372,10 @@ async fn versioning_read_and_copy_select_current_and_exact_versions() {
 #[tokio::test]
 async fn versioning_tagging_selects_exact_content_and_reports_marker_errors() {
     let harness = start_harness(scripted(
-        &["QmTaggingHistorical", "QmTaggingCurrent"],
+        &[PIN_CID_ENTRY1, PIN_CID_ENTRY2],
         vec![
-            ("QmTaggingHistorical", b"historical tags".to_vec()),
-            ("QmTaggingCurrent", b"current tags".to_vec()),
+            (PIN_CID_ENTRY1, b"historical tags".to_vec()),
+            (PIN_CID_ENTRY2, b"current tags".to_vec()),
         ],
     ))
     .await;
@@ -535,11 +536,11 @@ async fn versioning_delete_promotes_content_and_orders_multi_delete_effects() {
     let current_body = b"delete current body".to_vec();
     let batch_body = b"delete batch body".to_vec();
     let harness = start_harness(scripted(
-        &["QmDeleteOld", "QmDeleteCurrent", "QmDeleteBatch"],
+        &[PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_ROOT],
         vec![
-            ("QmDeleteOld", old_body.clone()),
-            ("QmDeleteCurrent", current_body.clone()),
-            ("QmDeleteBatch", batch_body),
+            (PIN_CID_ENTRY1, old_body.clone()),
+            (PIN_CID_ENTRY2, current_body.clone()),
+            (PIN_CID_ROOT, batch_body),
         ],
     ))
     .await;
@@ -733,8 +734,8 @@ async fn versioning_current_and_exact_plain_sse_s3_sse_c_read_matrix() {
     let sse_s3_body = b"versioned SSE-S3 body".to_vec();
     let sse_c_body = b"versioned SSE-C body".to_vec();
     let harness = start_harness(scripted(
-        &["QmVersionPlain", "QmVersionSseS3", "QmVersionSseC"],
-        vec![("QmVersionPlain", plain_body.clone())],
+        &[PIN_CID_ROOT, PIN_CID_ENTRY1, PIN_CID_ENTRY2],
+        vec![(PIN_CID_ROOT, plain_body.clone())],
     ))
     .await;
     assert_eq!(
@@ -776,10 +777,7 @@ async fn versioning_current_and_exact_plain_sse_s3_sse_c_read_matrix() {
         .to_str()
         .unwrap()
         .to_owned();
-    harness.set_cat_body(
-        "QmVersionSseS3",
-        harness.captured_add_file_bytes()[1].clone(),
-    );
+    harness.set_cat_body(PIN_CID_ENTRY1, harness.captured_add_file_bytes()[1].clone());
 
     let sse_c = signed_put(
         &harness,
@@ -794,10 +792,7 @@ async fn versioning_current_and_exact_plain_sse_s3_sse_c_read_matrix() {
         .to_str()
         .unwrap()
         .to_owned();
-    harness.set_cat_body(
-        "QmVersionSseC",
-        harness.captured_add_file_bytes()[2].clone(),
-    );
+    harness.set_cat_body(PIN_CID_ENTRY2, harness.captured_add_file_bytes()[2].clone());
 
     let cases = [
         (
@@ -877,11 +872,11 @@ async fn versioning_current_and_exact_plain_sse_s3_sse_c_read_matrix() {
 async fn versioning_suspend_replaces_null_reenable_unique_and_bucket_cleanup() {
     let harness = start_harness(scripted(
         &[
-            "QmSuspendOpaqueOne",
-            "QmSuspendOpaqueTwo",
-            "QmSuspendNullOne",
-            "QmSuspendNullTwo",
-            "QmSuspendReenabled",
+            PIN_CID_ENTRY1,
+            PIN_CID_ENTRY2,
+            PIN_CID_PART,
+            PIN_CID_ROOT,
+            IMPORT_CID,
         ],
         vec![],
     ))
@@ -1072,7 +1067,7 @@ async fn marker_nonversion_side_effect_counts(state: &Arc<AppState>) -> [u64; 4]
 
 #[tokio::test]
 async fn versioning_marker_errors_are_exact_zero_kubo_and_zero_content_side_effects() {
-    let harness = start_harness(scripted(&["QmMarkerContent"], vec![])).await;
+    let harness = start_harness(scripted(&[PIN_CID_ROOT], vec![])).await;
     assert_eq!(
         signed_put_bucket_versioning(&harness, "Enabled")
             .await
@@ -1189,12 +1184,7 @@ async fn versioning_marker_errors_are_exact_zero_kubo_and_zero_content_side_effe
 #[tokio::test]
 async fn versioning_signed_listing_url_delimiter_and_error_matrix() {
     let harness = start_harness(scripted(
-        &[
-            "QmListingSpaceOld",
-            "QmListingSpaceNew",
-            "QmListingNested",
-            "QmListingZed",
-        ],
+        &[PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, PIN_CID_ROOT],
         vec![],
     ))
     .await;
@@ -2052,15 +2042,10 @@ async fn versioning_publication_path_multipart() {
 async fn versioning_publication_path_direct_cid_import() {
     let config = ImportHarnessConfig {
         kubo_script: KuboScript {
-            add_replies: [
-                "QmCidImportUBase",
-                "QmCidImportEBase",
-                "QmCidImportSOpaque",
-                "QmCidImportSNull",
-            ]
-            .into_iter()
-            .map(AddReply::Ok)
-            .collect(),
+            add_replies: [PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, PIN_CID_ROOT]
+                .into_iter()
+                .map(AddReply::Ok)
+                .collect(),
             cat_bodies: HashMap::from([(
                 IMPORT_CID.to_owned(),
                 b"matrix CID import body".to_vec(),
@@ -2123,12 +2108,12 @@ async fn versioning_publication_path_direct_https_import() {
     let config = ImportHarnessConfig {
         kubo_script: KuboScript {
             add_replies: [
-                "QmHttpsUBase",
+                PIN_CID_ENTRY1,
                 IMPORT_TEST_CID_V0,
-                "QmHttpsEBase",
+                PIN_CID_ENTRY2,
                 IMPORT_TEST_CID_V0,
-                "QmHttpsSOpaque",
-                "QmHttpsSNull",
+                PIN_CID_PART,
+                PIN_CID_ROOT,
                 IMPORT_TEST_CID_V0,
             ]
             .into_iter()
@@ -2212,18 +2197,18 @@ async fn versioning_publication_path_direct_https_import() {
 async fn versioning_publication_path_import_zip() {
     let archive = legal_single_entry_zip();
     let add_cids = [
-        "QmImportZipUArchiveBase",
-        "QmImportZipUEntryBase",
+        PIN_CID_ENTRY1,
+        PIN_CID_ENTRY2,
         IMPORT_TEST_CID_V0,
         IMPORT_CID,
-        "QmImportZipEArchiveBase",
-        "QmImportZipEEntryBase",
+        PIN_CID_PART,
+        PIN_CID_ROOT,
         IMPORT_TEST_CID_V0,
         IMPORT_CID,
-        "QmImportZipSOpaqueArchive",
-        "QmImportZipSOpaqueEntry",
-        "QmImportZipSNullArchive",
-        "QmImportZipSNullEntry",
+        "bafkqaccqov2fkqtbonsq",
+        "bafkqaccqov2ekqtbonsq",
+        "bafkqabcqov2fg",
+        "bafkqaccqov2fgttvnrwa",
         IMPORT_TEST_CID_V0,
         IMPORT_CID,
     ];

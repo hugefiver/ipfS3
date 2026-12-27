@@ -1383,9 +1383,9 @@ async fn postgres_suspended_null_replacement_preserves_opaque_versions() {
 #[tokio::test]
 async fn postgres_http_marker_restore_then_suspended_replacement_preserves_all_versions() {
     const KEY: &str = "marker-restore-suspended.txt";
-    const CID_ONE: &str = "QmPgHttpMarkerRestoreOne";
-    const CID_TWO: &str = "QmPgHttpMarkerRestoreTwo";
-    const CID_THREE: &str = "QmPgHttpMarkerRestoreThree";
+    const CID_ONE: &str = "bafkreifrzrmgjjyinm4ouxml5agww3xdc3v5hn2rrkbrademswu3t73qay";
+    const CID_TWO: &str = "bafkreicjejslxnsavqzukvy2a2en3wv2kr6sczpojs4glh7fjamktm7454";
+    const CID_THREE: &str = "bafkreihjxyl3buwip5ndg5r2hxfiti57ktzodculywi5c36lhk7lwq33ou";
 
     let Some(fixture) = current_fixture().await else {
         return;

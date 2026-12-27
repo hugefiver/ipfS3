@@ -309,8 +309,7 @@ async fn decided_publication_binds_skipped_snapshot_to_exact_version_atomically(
         Err(CommitCompletedUploadError::RolledBack { .. })
     ));
 
-    // Reusing the captured control revision for a second version fails *after*
-    // inserting the object/version: the entire transaction must roll back.
+    // A duplicate control revision must roll back the entire publication.
     let mut bad = request(
         object("rolled-back", "other", "bafy-other", 7),
         tags,

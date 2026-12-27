@@ -70,9 +70,9 @@ pub(super) fn scripted(cids: &[&'static str], cat_bodies: Vec<(&str, Vec<u8>)>) 
 
 pub(super) fn standard_script(calls: usize) -> KuboScript {
     KuboScript::repeated_add(
-        "QmTestCid",
+        PIN_CID_ROOT,
         calls,
-        HashMap::from([("QmTestCid".to_owned(), b"hello world".to_vec())]),
+        HashMap::from([(PIN_CID_ROOT.to_owned(), b"hello world".to_vec())]),
     )
 }
 

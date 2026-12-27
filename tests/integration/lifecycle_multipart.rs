@@ -1,8 +1,8 @@
 use super::common::{
-    OwnedTestEndpoint, assert_mpu_s3_error, assert_sync_multipart_pins, scripted,
-    signed_complete_multipart, signed_copy, signed_create_multipart_upload_with_tagging,
-    signed_delete_bucket_lifecycle_configuration, signed_get,
-    signed_get_bucket_lifecycle_configuration, signed_put,
+    OwnedTestEndpoint, PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_PART, assert_mpu_s3_error,
+    assert_sync_multipart_pins, scripted, signed_complete_multipart, signed_copy,
+    signed_create_multipart_upload_with_tagging, signed_delete_bucket_lifecycle_configuration,
+    signed_get, signed_get_bucket_lifecycle_configuration, signed_put,
     signed_put_bucket_lifecycle_configuration_xml, signed_put_bucket_versioning,
     signed_upload_part, standard_script, stored_lifecycle_configuration_for, xml_element_values,
 };
@@ -556,7 +556,11 @@ async fn lifecycle_abort_multipart_revalidation_retry_and_no_pin_rm() {
     }
 
     // Pending MPU work is not a standard content-admission lock on its key.
-    let mut admission = start_lifecycle_harness(standard_script(3)).await;
+    let mut admission = start_lifecycle_harness(scripted(
+        &[PIN_CID_PART, PIN_CID_ENTRY1, PIN_CID_ENTRY2],
+        vec![(PIN_CID_ENTRY2, b"hello world".to_vec())],
+    ))
+    .await;
     let key = "logs/admission";
     let upload = create_aged_lifecycle_upload(&admission, key, true).await;
     assert_eq!(

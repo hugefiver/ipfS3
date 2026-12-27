@@ -18,14 +18,18 @@ struct AddResponse {
     size: Option<String>,
 }
 
-pub(crate) fn canonical_added_cid(value: &str) -> AppResult<String> {
+pub(crate) fn parse_added_cid(value: &str) -> AppResult<cid::Cid> {
     if value.contains('/') {
         return Err(AppError::kubo_rpc_detail(
             "invalid CID in Kubo add response",
         ));
     }
-    let cid = cid::Cid::try_from(value)
-        .map_err(|_| AppError::kubo_rpc_detail("invalid CID in Kubo add response"))?;
+    cid::Cid::try_from(value)
+        .map_err(|_| AppError::kubo_rpc_detail("invalid CID in Kubo add response"))
+}
+
+pub(crate) fn canonical_added_cid(value: &str) -> AppResult<String> {
+    let cid = parse_added_cid(value)?;
     Ok(cid::Cid::new_v1(cid.codec(), *cid.hash()).to_string())
 }
 
@@ -138,7 +142,13 @@ where
         kubo.base_url(),
         progress.is_some(),
     );
-    let mut request = Box::pin(kubo.upload_http().post(url).multipart(form).send());
+    let mut request = Box::pin(
+        kubo.upload_http()
+            .post(url)
+            .header(reqwest::header::TE, "trailers")
+            .multipart(form)
+            .send(),
+    );
 
     let (response, source_completed_before_headers) = tokio::select! {
         biased;
@@ -523,12 +533,15 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let headers = read_request_headers(&mut socket).await;
                 drain_request_body(&mut socket, &headers).await;
+                let accepts_trailers = String::from_utf8_lossy(&headers)
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("te: trailers"));
                 let header = if trailer {
                     "Trailer: X-Stream-Error"
                 } else {
                     "X-Stream-Error: failed"
                 };
-                let ending = if trailer {
+                let ending = if trailer && accepts_trailers {
                     "X-Stream-Error: failed\r\n"
                 } else {
                     ""

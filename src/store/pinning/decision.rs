@@ -8,6 +8,11 @@ use crate::{
     store::entities::object_version,
 };
 
+pub(super) fn serialize(decision: &ExtensionDecision) -> AppResult<String> {
+    serde_json::to_string(decision)
+        .map_err(|_| AppError::Internal("extension decision serialization failed".into()))
+}
+
 pub async fn write_for_object_in_transaction<C: ConnectionTrait>(
     db: &C,
     object_id: &str,
@@ -51,8 +56,7 @@ pub(crate) async fn replace_for_version_with_tags_in_transaction<C: ConnectionTr
     decision
         .replay_policy(tags)
         .map_err(|_| AppError::Internal("extension decision does not match version tags".into()))?;
-    let snapshot = serde_json::to_string(decision)
-        .map_err(|_| AppError::Internal("extension decision serialization failed".into()))?;
+    let snapshot = serialize(decision)?;
     let result = object_version::Entity::update_many()
         .col_expr(object_version::Column::PinDecision, Expr::value(snapshot))
         .filter(object_version::Column::Id.eq(version_row_id))

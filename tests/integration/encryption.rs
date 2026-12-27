@@ -1,9 +1,9 @@
 use super::common::{
-    OwnedTestEndpoint, assert_import_state, assert_latest_absent, assert_put_cid_headers,
-    assert_s3_error, assert_signed_body, assert_sync_multipart_pins,
-    install_unversioned_content_version, kubo_query_args, scripted, seed_running_import,
-    signed_copy, signed_get, signed_get_with_headers, signed_head, signed_head_with_headers,
-    signed_put, sse_c_headers_for,
+    OwnedTestEndpoint, PIN_CID_ENTRY1, PIN_CID_ENTRY2, PIN_CID_ROOT, assert_import_state,
+    assert_latest_absent, assert_put_cid_headers, assert_s3_error, assert_signed_body,
+    assert_sync_multipart_pins, install_unversioned_content_version, kubo_query_args, scripted,
+    seed_running_import, signed_copy, signed_get, signed_get_with_headers, signed_head,
+    signed_head_with_headers, signed_put, sse_c_headers_for,
 };
 use crate::support::decompress::{
     AddReply, KuboBlockTarget, KuboScript, TestHarness, abort_multipart, assert_pin_calls,
@@ -527,7 +527,7 @@ async fn test_standard_multipart_complete_accepts_weak_part_etag_and_checksums()
 
 #[tokio::test]
 async fn test_standard_presigned_put_get_and_tamper_contract() {
-    let cid = "QmStandardPresignedCid";
+    let cid = PIN_CID_ROOT;
     let key = "standard-presigned.bin";
     let tampered_key = "tampered-presigned.bin";
     let payload = b"standard presigned exact payload".to_vec();
@@ -553,15 +553,7 @@ async fn test_standard_presigned_put_get_and_tamper_contract() {
         .await
         .expect("presigned standard PUT");
     assert_eq!(put.status(), StatusCode::OK);
-    assert_eq!(
-        put.headers()[http::header::ETAG],
-        "\"QmStandardPresignedCid\""
-    );
-    assert_eq!(put.headers()["x-amz-meta-ipfs-cid"], cid);
-    assert_eq!(
-        put.headers()["x-amz-meta-ipfs-url"],
-        "ipfs://QmStandardPresignedCid"
-    );
+    assert_put_cid_headers(&put, cid);
     assert_eq!(harness.captured_add_file_bytes(), vec![payload.clone()]);
 
     harness.set_cat_body(cid, payload.clone());
@@ -660,7 +652,7 @@ async fn put_object_cid_headers_absent_on_failure() {
 
 #[tokio::test]
 async fn v03_plaintext_get_and_head_range_matrix() {
-    let cid = "QmV03PlaintextRange";
+    let cid = PIN_CID_ROOT;
     let plaintext = b"0123456789".to_vec();
     let harness = start_harness(scripted(&[cid], vec![])).await;
 
@@ -762,7 +754,7 @@ async fn assert_cat_ranges(harness: &TestHarness, cid: &str, expected: &[Option<
 
 #[tokio::test]
 async fn v03_sse_s3_put_get_and_range_matrix() {
-    let cid = "QmV03SseS3";
+    let cid = PIN_CID_ENTRY1;
     let key = "sse-s3-range.bin";
     let plaintext: Vec<_> = (0..3 * CHUNK_SIZE + 17).map(|i| (i % 251) as u8).collect();
     let harness = start_harness(scripted(&[cid], vec![])).await;
@@ -846,7 +838,7 @@ async fn v03_sse_s3_put_get_and_range_matrix() {
 
 #[tokio::test]
 async fn v03_sse_c_put_get_and_wrong_key_range_matrix() {
-    let cid = "QmV03SseC";
+    let cid = PIN_CID_ENTRY2;
     let tail = b"short final frame";
     let mut plaintext = vec![0x5a; 2 * CHUNK_SIZE];
     plaintext.extend_from_slice(tail);
@@ -1061,7 +1053,7 @@ async fn v03_sse_c_multipart_round_trip_matrix() {
 
 #[tokio::test]
 async fn v03_put_object_cid_header_matrix() {
-    let plaintext_harness = start_harness(scripted(&["QmV03PlainPut"], vec![])).await;
+    let plaintext_harness = start_harness(scripted(&[PIN_CID_ROOT], vec![])).await;
     let plaintext_put = signed_put(
         &plaintext_harness,
         "plain-cid.bin",
@@ -1071,9 +1063,9 @@ async fn v03_put_object_cid_header_matrix() {
     )
     .await;
     assert_eq!(plaintext_put.status(), StatusCode::OK);
-    assert_put_cid_headers(&plaintext_put, "QmV03PlainPut");
+    assert_put_cid_headers(&plaintext_put, PIN_CID_ROOT);
 
-    let sse_s3_harness = start_harness(scripted(&["QmV03SseS3Put"], vec![])).await;
+    let sse_s3_harness = start_harness(scripted(&[PIN_CID_ENTRY1], vec![])).await;
     let mut sse_s3_headers = HeaderMap::new();
     sse_s3_headers.insert(
         "x-amz-server-side-encryption",
@@ -1088,9 +1080,9 @@ async fn v03_put_object_cid_header_matrix() {
     )
     .await;
     assert_eq!(sse_s3_put.status(), StatusCode::OK);
-    assert_put_cid_headers(&sse_s3_put, "QmV03SseS3Put");
+    assert_put_cid_headers(&sse_s3_put, PIN_CID_ENTRY1);
 
-    let sse_c_harness = start_harness(scripted(&["QmV03SseCPut"], vec![])).await;
+    let sse_c_harness = start_harness(scripted(&[PIN_CID_ENTRY2], vec![])).await;
     let sse_c_put = signed_put(
         &sse_c_harness,
         "sse-c-cid.bin",
@@ -1100,7 +1092,7 @@ async fn v03_put_object_cid_header_matrix() {
     )
     .await;
     assert_eq!(sse_c_put.status(), StatusCode::OK);
-    assert_put_cid_headers(&sse_c_put, "QmV03SseCPut");
+    assert_put_cid_headers(&sse_c_put, PIN_CID_ENTRY2);
 }
 
 #[tokio::test]
@@ -1486,9 +1478,9 @@ async fn legacy_sse_c_copy_admits_destination_before_cat() {
 async fn all_object_publication_paths_and_completion_reconciliation_keep_fingerprint() {
     let harness = start_harness(scripted(
         &[
-            "QmPlainPublication",
-            "QmSseS3Publication",
-            "QmSseCPublication",
+            PIN_CID_ROOT,
+            PIN_CID_ENTRY1,
+            PIN_CID_ENTRY2,
             "QmPartPublication",
             "QmRootPublication",
         ],
