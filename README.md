@@ -94,6 +94,25 @@ Health endpoints on the S3 port:
 
 ## Benchmarks
 
+### Signed object I/O and part reads
+
+Warp 1.3.1 ran each workload for 15 s (12–13 s analyzed) over SigV4 HTTP on a single Docker bridge. Both release builds used the same compiler and settings, separate initially empty PostgreSQL 18.7 databases and Kubo 0.43.2 repositories, and synchronous primary pins. The table shows one sequential comparison, with no reported errors in the measured runs. It is not a sustained-load result.
+
+| Workload | Concurrency | `933bb8b` ops/s | `bcdbc87` ops/s | Request P90, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| LIST 1,000 keys (keys/s) | 1 | 36,756.43 | 44,374.62 | 30.7 → 23.7 ms |
+| PUT 64 KiB | 16 | 132.60 | 135.58 | 128.1 → 123.8 ms |
+| GET 64 KiB (256 objects) | 16 | 962.75 | 3,280.85 | 47.4 → 6.5 ms |
+| Mixed 256 KiB (256 objects, 45% GET / 30% STAT / 15% PUT / 10% DELETE) | 16 | 673.69 | 655.91 | GET: 48.0 → 5.2 ms |
+| PUT 4 MiB | 8 | 101.19 | 90.59 | 86.0 → 99.6 ms |
+| GET 4 MiB (64 objects) | 8 | 177.73 | 190.74 | 79.2 → 50.4 ms |
+| STAT (1,000 objects, 1 KiB) | 16 | 5,481.70 | 4,711.96 | 3.7 → 4.8 ms |
+| GET one of four 5 MiB parts | 4 | Invalid size | 27.69 | 214.1 ms |
+
+Use `warp list --concurrent=1 --objects=1000 --max-keys=1000` to list 1,000 matching keys per request. In Warp 1.3.1 `--noprefix` writes root keys but lists the literal prefix `/`. `warp multipart --parts=4 --part.size=5MiB --concurrent=4` measures [part downloads](docs/client-compatibility.md#reading-completed-parts), not upload throughput. The older gateway returned all 20 MiB per request. Mixed throughput, STAT and large PUT were lower in this comparison.
+
+Large PUT results varied with backend state. A reverse-order 20 s run on the populated repositories measured 60.44 vs 19.31 PUT/s. Alternating the two gateways against **one shared** database and Kubo repository for 12 s each gave 75.25–76.99 vs 71.28–76.41 PUT/s. These results do not establish a large-write speedup.
+
 ### ipfS3 `5122970`
 
 Warp 1.3.1 ran each workload once, sequentially, over signed plaintext HTTP on a single-host Docker bridge. The gateway used PostgreSQL 18.7, Kubo 0.43.2 and default synchronous primary pins (0 errors on all completed workloads; gateway RSS ~49.6 MiB). Warp analyzed 57 s of the 60 s 64 KiB PUT run and 27 s of each 30 s run. MinIO and RustFS were not remeasured.
@@ -113,7 +132,7 @@ Warp 1.3.1 ran each workload once, sequentially, over signed plaintext HTTP on a
 - **Metadata & SQL overhead (mock-Kubo paired check):** In a paired single-bucket signed 4 KiB PUT test (`8709a8c` → `d7b4437`, concurrency 8, 512 requests, local mock Kubo, Cargo `test` profile), observed SQL per PUT dropped **69.8%** on SQLite (`52.96 → 16.01`, `69.36 → 180.28 PUT/s`, 2.60×) and **68.5%** on PostgreSQL 18.7 (`53.98 → 17.01`, `24.77 → 211.62 PUT/s`, 8.54×). With real Kubo synchronous pinning, Kubo I/O remains the dominant bound on large objects and reads; GET 4 MiB and Mixed 256 KiB were lower than the earlier separate-session `34a1f3a` run.
 - **Small GET completion:** 64 KiB GET at concurrency 16 now completes cleanly at **644.01 obj/s** (40.25 MiB/s, P50 16.1 ms) instead of stalling on response bodies.
 
-Two Warp workloads still produced no valid throughput figure:
+Two workloads in this historical run had no valid throughput figure:
 
 - **LIST, 1,000 keys (`--noprefix --max-keys 1000`):** Warp reported 39,298 errors (0.00 obj/s).
 - **Multipart, 4 × 5 MiB:** Warp expected a 5 MiB part (`5,242,880` bytes) during download verification but received the full 20 MiB object (`20,971,520` bytes), reporting 499 errors. This run does not measure multipart upload throughput.

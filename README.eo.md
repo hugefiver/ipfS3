@@ -92,6 +92,13 @@ Sano-kontrolaj finpunktoj sur la S3-pordo:
 
 ## Efikeco-Komparo
 
+### Subskribitaj petoj kaj elŝuto de partoj
+
+La [kompleta komparo](README.md#signed-object-io-and-part-reads) uzis la samajn kompilajn agordojn, apartajn komence malplenajn datumbazojn kaj deponejojn de Kubo, kaj sinkronan pingladon. Warp 1.3.1 mezuris ĉiun ŝarĝon dum 15 s. Kompare kun `933bb8b`, GET de 64 KiB kreskis de 962.75 ĝis 3,280.85 petoj/s kaj P90 falis de 47.4 ĝis 6.5 ms. La trafluo de la miksa testo, STAT kaj PUT de 4 MiB estis pli malalta en ĉi tiu mallonga komparo.
+
+- `warp list --concurrent=1 --objects=1000 --max-keys=1000` listigis 1 000 ŝlosilojn per peto je 44,374.62 ŝlosiloj/s. Kun `--noprefix` tiu versio de Warp skribas ŝlosilojn sen prefikso sed serĉas la laŭvortan prefikson `/`.
+- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` mezuris 27.69 [elŝutojn de partoj](docs/client-compatibility.md#reading-completed-parts) sekunde, po 5 MiB. La mezuro ne indikas alŝutan trafluon.
+
 ### ipfS3 `5122970`
 
 Warp 1.3.1 mezuris ĉiun laborkvanton unufoje, sinsekve, per HTTP kun SigV4 en unu-gastiga Docker-ponta reto. La kluzo uzis PostgreSQL 18.7, Kubo 0.43.2 kaj la defaŭltan sinkronan pingladon (0 eraroj en ĉiuj finitaj testoj; RSS de la kluzo ĉirkaŭ 49.6 MiB). Warp analizis 57 s el la 60 s por PUT de 64 KiB kaj 27 s el ĉiu 30-sekunda testo. MinIO kaj RustFS ne estis remezuritaj.
@@ -111,7 +118,7 @@ Warp 1.3.1 mezuris ĉiun laborkvanton unufoje, sinsekve, per HTTP kun SigV4 en u
 - **Datumbaza ŝarĝo (para testo kun simulita Kubo):** en para 4 KiB PUT-testo (`8709a8c` → `d7b4437`, 8 samtempaj petoj, 512 petoj, testa profilo), SQL-ordonoj por PUT malpliiĝis je **69.8%** ĉe SQLite (`52.96 → 16.01`, `69.36 → 180.28 PUT/s`, 2.60×) kaj je **68.5%** ĉe PostgreSQL 18.7 (`53.98 → 17.01`, `24.77 → 211.62 PUT/s`, 8.54×). Kun reala sinkrona Kubo, eneligo de Kubo dominas grandajn objektojn kaj legadojn; GET 4 MiB kaj Miksa 256 KiB rezultis malpli alte ol la pli frua aparta seanco de `34a1f3a`.
 - **Malgranda GET:** GET 64 KiB je 16 samtempaj petoj nun finiĝas pure je **644.01 obj/s** (40.25 MiB/s, P50 16.1 ms) sen halti ĉe respondkorpoj.
 
-Du testoj de Warp 1.3.1 ankoraŭ ne donis validan trafluon:
+Du testoj de tiu pli frua versio ne donis validan trafluon:
 
 - **LIST, 1 000 ŝlosiloj (`--noprefix --max-keys 1000`):** Warp raportis 39 298 erarojn (0.00 obj/s).
 - **Plurparta objekto, 4 × 5 MiB:** Warp atendis parton de 5 MiB (`5 242 880` bajtoj) sed ricevis la tutan objekton de 20 MiB (`20 971 520` bajtoj) kun 499 eraroj; la testo ne mezuras alŝutan trafluon.

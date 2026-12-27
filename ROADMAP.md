@@ -1,5 +1,13 @@
 # Roadmap
 
+## Stability and performance
+
+- [x] P0: Validate Nginx readiness before testing write isolation and signed read failover. Run ZIP v2, cross-replica multipart and lifecycle races, PostgreSQL residency and crash recovery in CI or release validation.
+- [x] P1: Measure 1,000 matching keys per LIST and support [GET and HEAD by completed part number](docs/client-compatibility.md#reading-completed-parts), including versioned and encrypted objects.
+- [x] P1: [Benchmark signed object workloads](README.md#benchmarks) with PostgreSQL and Kubo. Batch LIST and ZIP lookups, combine PostgreSQL PUT lock acquisition and reduce delayed writes at the end of streamed responses.
+- [ ] P1: Track 4 MiB PUT variability, mixed write latency and STAT throughput under sustained load. Separate Kubo add and synchronous pin time from database lock waits and monitor resource reclamation.
+- [ ] Follow-up: Exercise public ingress and rehearse coordinated recovery of PostgreSQL, Kubo and encryption keys, including encrypted reads after recovery.
+
 ## Implemented
 
 ### S3 operations

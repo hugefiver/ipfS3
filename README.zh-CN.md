@@ -92,6 +92,13 @@ S3 端口自带健康检查接口：
 
 ## 性能基准
 
+### 签名读写与分片下载
+
+[完整对照表](README.md#signed-object-io-and-part-reads)使用相同编译参数、独立空库和 Kubo 仓库，默认同步 pin。Warp 1.3.1 每项运行 15 秒。相对 `933bb8b`，64 KiB GET 从 962.75 提升到 3,280.85 次/秒，P90 从 47.4 降到 6.5 ms。混合吞吐、STAT 和 4 MiB PUT 在这组短测中较低。
+
+- `warp list --concurrent=1 --objects=1000 --max-keys=1000` 每次匹配 1,000 个键，测得 44,374.62 键/秒。此版本 Warp 的 `--noprefix` 写入根目录键，却查询字面前缀 `/`。
+- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` 测得 27.69 次[分片下载](docs/client-compatibility.md#reading-completed-parts)/秒，每次返回指定的 5 MiB。该指标不代表上传吞吐。
+
 ### ipfS3 `5122970`
 
 Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名的明文 HTTP 串行测试，每种负载运行一次。网关使用 PostgreSQL 18.7、Kubo 0.43.2 和默认的同步主节点 pin（全部完成项 0 错误，网关 RSS 约 49.6 MiB）。64 KiB PUT 运行 60 秒并分析其中 57 秒，其余负载运行 30 秒并分析其中 27 秒。本轮未重测 MinIO 或 RustFS。
@@ -111,7 +118,7 @@ Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名的明文 HTTP 串
 - **数据库开销对比（本地模拟 Kubo 配对实测）**：同窗口单桶 4 KiB 签名 PUT 配对基准（`8709a8c` → `d7b4437`，并发 8，512 次请求，Cargo 测试构建）中，单次成功 PUT 观测到的 SQL 条数在 SQLite 下降 **69.8%**（`52.96 → 16.01`，吞吐 `69.36 → 180.28 PUT/s`，2.60×），在 PostgreSQL 18.7 下降 **68.5%**（`53.98 → 17.01`，吞吐 `24.77 → 211.62 PUT/s`，8.54×）。接入真实 Kubo 同步 pin 后，大对象和读路径主要受 Kubo I/O 制约，本轮 4 MiB GET 与 256 KiB 混合负载低于此前独立会话中的 `34a1f3a` 测值。
 - **小对象并发读恢复**：并发 16 的 64 KiB GET 已可稳定跑完，测得 **644.01 obj/s**（40.25 MiB/s，P50 16.1 ms），不再出现响应体等待卡死。
 
-以下两项在 Warp 1.3.1 下仍未取得有效吞吐结果：
+该历史版本的以下两项未取得有效吞吐结果：
 
 - **列举 1,000 个对象（`--noprefix --max-keys 1000`）**：Warp 报告 39,298 次错误（0.00 obj/s）。
 - **Multipart，4 × 5 MiB**：Warp 下载校验期待 5 MiB 分片（`5,242,880` 字节），实际收到完整 20 MiB 对象（`20,971,520` 字节），报告 499 次错误，不能代表分片上传吞吐。
