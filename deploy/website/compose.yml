@@ -1,0 +1,20 @@
+services:
+  kubo:
+    ports: !override
+      - "4001:4001" # Swarm; RPC and the HTTP gateway stay on the Compose network.
+
+  website:
+    image: nginx:stable-alpine
+    ports:
+      - "127.0.0.1:8088:80"
+    volumes:
+      - type: bind
+        source: ./deploy/website/nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      kubo:
+        condition: service_healthy
+    restart: unless-stopped

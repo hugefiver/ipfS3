@@ -4,7 +4,6 @@
 
 ### S3 and client extensions
 
-- Static website hosting via IPFS Gateway and DNSLink.
 - Extend CID reuse beyond authorized current hot objects in the same bucket to an explicitly permitted IPFS network source.
 
 ### Performance
@@ -51,6 +50,7 @@
 
 ### Deployment and monitoring
 
+- [Static website hosting](deploy/website/README.md) serves pinned directory versions through a single-host IPFS Gateway and DNSLink. The optional Compose override keeps Kubo RPC and the raw HTTP gateway internal.
 - SQLite and PostgreSQL metadata storage. Each gateway's PostgreSQL pool allows up to 16 connections.
 - A two-gateway profile shares PostgreSQL and Kubo and uses [Nginx upstream keepalive](deploy/nginx/multi-gateway.conf). A separate same-host IPFS Cluster replication profile uses a private Kubo swarm.
 - An optional Prometheus listener exposes S3 request and background pin timing and outcome metrics.

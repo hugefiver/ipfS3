@@ -19,6 +19,7 @@ mod auth;
 const SELECTOR: &str = "ipfs3-directory-root";
 const PREFIX: (&str, &str) = ("prefix", "p/");
 const NEW_ROOT: &str = "bafybeihrxfd2dqlx5iombahj3tfucr5kcjmev4tgfr7l5nqm57bl4rsptq";
+const ASSETS: &str = "bafybeihrxfd2dqlx5iombahj3tfucr5kcjmev4tgfr7l5nqm57bl4rspta";
 
 async fn mount_directory_builder(kubo: &MockServer) {
     Mock::given(method("POST"))
@@ -33,7 +34,10 @@ async fn mount_directory_builder(kubo: &MockServer) {
         .and(path("/api/v0/dag/put"))
         .and(query_param("pin", "false"))
         .respond_with(|request: &Request| {
-            let cid = if String::from_utf8_lossy(&request.body).contains("\"Name\":\"z\"") {
+            let dag = String::from_utf8_lossy(&request.body);
+            let cid = if dag.contains("\"Name\":\"site.css\"") {
+                ASSETS
+            } else if dag.contains("\"Name\":\"z\"") {
                 NEW_ROOT
             } else {
                 ROOT
@@ -128,7 +132,8 @@ async fn assert_roots(db: &impl ConnectionTrait, bucket: &str, expected: &[(&str
 async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
     let h = start_harness().await;
     let db = h.state.store.db();
-    h.publish_plain_object("p/a", LEAF, 0).await;
+    h.publish_plain_object("p/index.html", LEAF, 0).await;
+    h.publish_plain_object("p/assets/site.css", LEAF, 0).await;
     mount_directory_builder(&h.kubo).await;
     allow_pin(&h.kubo, ROOT).await;
     allow_pin(&h.kubo, NEW_ROOT).await;
@@ -148,6 +153,18 @@ async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
     .unwrap();
 
     assert_saved(root_request(&h, Method::POST, "", None).await, ROOT).await;
+    let requests = h.kubo.received_requests().await.unwrap();
+    let mut dags = requests
+        .iter()
+        .filter(|r| r.url.path() == "/api/v0/dag/put")
+        .map(|r| String::from_utf8_lossy(&r.body));
+    assert!(dags.next().unwrap().contains("\"Name\":\"site.css\""));
+    let site = dags.next().unwrap();
+    assert!(
+        site.contains("\"Name\":\"index.html\"")
+            && site.contains("\"Name\":\"assets\"")
+            && site.contains(ASSETS)
+    );
     assert_roots(db, &h.bucket, &[("latest", ROOT)]).await;
     for _ in 0..2 {
         assert_saved(root_request(&h, Method::POST, "version", None).await, ROOT).await;
@@ -193,7 +210,7 @@ async fn versions_deduplicate_and_can_be_deleted_independently_from_latest() {
     )
     .await;
 
-    for key in ["p/a", "p/z"] {
+    for key in ["p/index.html", "p/assets/site.css", "p/z"] {
         let removed = signed_owner(Method::DELETE, &h.endpoint, &h.bucket, key, &[]).await;
         assert_eq!(removed.status(), StatusCode::NO_CONTENT);
     }

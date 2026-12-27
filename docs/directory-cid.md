@@ -16,6 +16,8 @@ After the snapshot closes, the gateway assembles UnixFS blocks on hot Kubo with 
 
 ## Save or release a directory root
 
+To serve a [static website with DNSLink](../deploy/website/README.md), save `version` with an `index.html` and its relative assets. Keep the previous root through DNS propagation and the rollback window.
+
 Send a separate empty-body SigV4 request to the path-style bucket URL. Include the selector and prefix in the signed query. Save returns `200` with the confirmed root in `x-ipfs3-directory-cid`. Record that CID to access the snapshot through IPFS or to release a named version later.
 
 ```http
