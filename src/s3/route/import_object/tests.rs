@@ -1096,7 +1096,7 @@ async fn signed_zip_config_off_persists_disabled_and_never_builds_a_root() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/v0/pin/add"))
-        .respond_with(ResponseTemplate::new(200))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Pins":["QmEntry"]}"#))
         .expect(1)
         .mount(&kubo)
         .await;

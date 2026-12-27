@@ -62,6 +62,7 @@ pub(crate) async fn settle_dispatch(
         claim.token.clone().into(),
     ];
     let advance = claim.action == Action::Submit && matches!(outcome, Outcome::Failed);
+    let deleted = matches!(outcome, Outcome::Deleted);
     let update = match (claim.action, outcome) {
         (Action::Submit, Outcome::Rejected(handle)) => {
             values.push(handle.into());
@@ -91,12 +92,24 @@ pub(crate) async fn settle_dispatch(
     };
     let result=tx.execute(stmt(&tx,&format!("UPDATE pin_resources SET {update},claim_until=NULL WHERE provider=$1 AND cid=$2 AND claim_token=$3"),values)).await?;
     let applied = result.rows_affected() != 0;
-    let due_delete = if applied {
+    let due_delete = if applied && claim.action == Action::Submit {
         if advance {
             super::failover::advance(&tx, &claim.provider, &claim.cid, limits, now).await?;
         }
         reconcile(&tx, &claim.provider, &claim.cid, now).await?
     } else {
+        // Only a confirmed deletion can make concurrent demand need a new submit.
+        if applied && deleted {
+            super::restore_live_demand(
+                &tx,
+                vec![
+                    claim.provider.as_str().into(),
+                    claim.cid.as_str().into(),
+                    now.timestamp_micros().into(),
+                ],
+            )
+            .await?;
+        }
         false
     };
     tx.commit().await?;

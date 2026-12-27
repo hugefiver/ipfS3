@@ -8,6 +8,56 @@ mod baseline_postgres;
 
 #[tokio::test]
 #[ignore = "requires IPFS_S3_TEST_POSTGRES_URL"]
+async fn postgres_upload_part_shares_bucket_but_excludes_ownership_changes() {
+    use store::multipart::upsert_part;
+
+    baseline_postgres::with_schema(|db| async move {
+        store::run_migrations(&db).await.unwrap();
+        db.execute_unprepared(
+            "INSERT INTO buckets (name) VALUES ('bucket');
+             INSERT INTO multipart_uploads (upload_id, object_id, bucket, key)
+             VALUES ('a', 'obj-a', 'bucket', 'a'), ('b', 'obj-b', 'bucket', 'b')",
+        )
+        .await
+        .unwrap();
+        // Block the upload's exclusive lock, but not the part's foreign-key check.
+        let holder = db.begin().await.unwrap();
+        holder
+            .execute_unprepared("SELECT upload_id FROM multipart_uploads WHERE upload_id='a' FOR SHARE")
+            .await
+            .unwrap();
+        let writer = db.clone();
+        let first = tokio::spawn(async move { upsert_part(&writer, "a", 1, "cid-a", 1, "a").await });
+        let blocked = Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while holder.query_one(blocked.clone()).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the first part must wait for its upload row");
+
+        tokio::time::timeout(Duration::from_secs(5), upsert_part(&db, "b", 1, "cid-b", 1, "b"))
+            .await
+            .expect("a different upload in the bucket must commit independently")
+            .unwrap();
+        let ownership = Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT name FROM buckets WHERE name='bucket' FOR NO KEY UPDATE SKIP LOCKED",
+        );
+        assert!(holder.query_one(ownership.clone()).await.unwrap().is_none());
+        holder.rollback().await.unwrap();
+        first.await.unwrap().unwrap();
+        assert!(db.query_one(ownership).await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires IPFS_S3_TEST_POSTGRES_URL"]
 async fn postgres_lifecycle_ready_action_passes_blocked_scan_bucket_and_action() {
     use ipfs_s3_gateway::{config::LifecycleWorkerConfig, lifecycle::worker::start_worker};
     use tokio_util::sync::CancellationToken;

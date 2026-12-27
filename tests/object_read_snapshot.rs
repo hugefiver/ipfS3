@@ -58,7 +58,9 @@ async fn signed_get_head_copy_release_snapshot_before_network_and_survive_source
         .unwrap();
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[CID]})),
+            )
             .mount(&harness.kubo)
             .await;
         let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();

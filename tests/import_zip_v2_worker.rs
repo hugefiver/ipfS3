@@ -1191,7 +1191,7 @@ async fn extracted_target_policy_is_evaluated_per_output_without_source_manual_i
     use support::decompress::{start_kubo_harness, start_s3_server_with_imports};
     use wiremock::{
         Mock, ResponseTemplate,
-        matchers::{method, path},
+        matchers::{method, path, query_param},
     };
 
     const FIRST_OUTPUT_CID: &str = "bafkreifrzrmgjjyinm4ouxml5agww3xdc3v5hn2rrkbrademswu3t73qay";
@@ -1206,6 +1206,7 @@ async fn extracted_target_policy_is_evaluated_per_output_without_source_manual_i
     .await;
     Mock::given(method("POST"))
         .and(path("/api/v0/pin/add"))
+        .and(query_param("progress", "true"))
         .respond_with(|request: &wiremock::Request| {
             let (_, cid) = request
                 .url

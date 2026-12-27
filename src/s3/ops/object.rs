@@ -224,9 +224,9 @@ pub fn extract_custom_metadata(headers: &http::HeaderMap) -> Option<serde_json::
 /// Build the IPFS identity headers returned after a successful standard PutObject.
 pub fn put_object_ipfs_headers(cid: &str) -> S3Result<http::HeaderMap> {
     let cid_header = http::HeaderValue::from_str(cid)
-        .map_err(|e| s3s::s3_error!(InternalError, "invalid IPFS CID header: {e}"))?;
+        .map_err(|_| s3s::s3_error!(InternalError, "invalid IPFS CID header"))?;
     let url_header = http::HeaderValue::from_str(&format!("ipfs://{cid}"))
-        .map_err(|e| s3s::s3_error!(InternalError, "invalid IPFS URL header: {e}"))?;
+        .map_err(|_| s3s::s3_error!(InternalError, "invalid IPFS URL header"))?;
 
     let mut headers = http::HeaderMap::new();
     headers.insert("x-amz-meta-ipfs-cid", cid_header);
@@ -298,7 +298,7 @@ fn parse_sse_c_header_set(
         .ok_or_else(|| s3s::s3_error!(InvalidArgument, "missing SSE-C customer key"))?;
     let key_bytes = base64::engine::general_purpose::STANDARD
         .decode(key_b64)
-        .map_err(|e| s3s::s3_error!(InvalidArgument, "invalid SSE-C key: {e}"))?;
+        .map_err(|_| s3s::s3_error!(InvalidArgument, "invalid SSE-C key"))?;
     if key_bytes.len() != 32 {
         return Err(s3s::s3_error!(
             InvalidArgument,
@@ -314,7 +314,7 @@ fn parse_sse_c_header_set(
     {
         let client_md5 = base64::engine::general_purpose::STANDARD
             .decode(md5_b64)
-            .map_err(|e| s3s::s3_error!(InvalidArgument, "invalid SSE-C key-MD5: {e}"))?;
+            .map_err(|_| s3s::s3_error!(InvalidArgument, "invalid SSE-C key-MD5"))?;
         if client_md5.len() != 16 {
             return Err(s3s::s3_error!(
                 InvalidArgument,
@@ -574,6 +574,17 @@ enum CopySourceSseCAuthentication {
     Legacy(ValidatedSseCHeaders),
 }
 
+pub(super) fn unwrap_stored_key(
+    state: &AppState,
+    wrapped: &str,
+) -> S3Result<crate::crypto::ObjectKey> {
+    // A stored SSE-S3 key failure is never a client authorization failure.
+    state
+        .master_key
+        .unwrap(wrapped)
+        .map_err(|_| s3s::s3_error!(InternalError, "internal error"))
+}
+
 fn verify_object_sse_c_fingerprint(
     state: &Arc<AppState>,
     fingerprint: &str,
@@ -581,13 +592,7 @@ fn verify_object_sse_c_fingerprint(
 ) -> S3Result<()> {
     let matches = state
         .master_key
-        .verify_sse_c_key_fingerprint(fingerprint, key)
-        .map_err(|error| {
-            s3s::s3_error!(
-                InternalError,
-                "invalid persisted SSE-C key fingerprint: {error}"
-            )
-        })?;
+        .verify_sse_c_key_fingerprint(fingerprint, key)?;
     if !matches {
         return Err(s3s::s3_error!(
             AccessDenied,
@@ -611,8 +616,7 @@ async fn authenticate_legacy_sse_c_plaintext(
             crate::error::AppError::Crypto(_) => {
                 s3s::s3_error!(AccessDenied, "SSE-C object authentication failed")
             }
-            error @ crate::error::AppError::KuboRpc { .. } => error.into(),
-            other => s3s::s3_error!(InternalError, "decrypt: {other}"),
+            other => other.into(),
         })?;
         let len = i64::try_from(chunk.len())
             .map_err(|_| s3s::s3_error!(AccessDenied, "SSE-C object size mismatch"))?;
@@ -901,10 +905,7 @@ pub async fn put_object(
         }
         EncryptionMode::SseS3 => {
             let ok = state.master_key.generate_object_key();
-            let wrapped = state
-                .master_key
-                .wrap(&ok)
-                .map_err(|e| s3s::s3_error!(InternalError, "key wrap: {e}"))?;
+            let wrapped = state.master_key.wrap(&ok)?;
             // encrypt_chunk_stream requires an Unpin stream; Box::pin satisfies
             // that because Pin<Box<T>> is always Unpin.
             let pinned = Box::pin(stream);
@@ -1086,10 +1087,7 @@ pub async fn get_object(
     let body: StreamingBlob = if obj.encrypted {
         // Resolve the object key used for decryption.
         let (key, authentication_error) = if let Some(wrapped) = obj.key_wrap.as_ref() {
-            let key = state
-                .master_key
-                .unwrap(wrapped)
-                .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?;
+            let key = unwrap_stored_key(state, wrapped)?;
             (Arc::new(key), "decryption failed")
         } else {
             (
@@ -2208,9 +2206,15 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string(format!("{{\"Pins\":[\"{cid}\"]}}")),
-            )
+            .respond_with(|request: &wiremock::Request| {
+                let cid = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "arg")
+                    .unwrap()
+                    .1;
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins": [cid]}))
+            })
             .mount(&kubo)
             .await;
         kubo
@@ -3339,6 +3343,37 @@ mod tests {
                 .iter()
                 .all(|request| request.url.path() != "/api/v0/cat")
         );
+    }
+
+    #[tokio::test]
+    async fn get_object_redacts_invalid_stored_key_errors() {
+        let hot = wiremock::MockServer::start().await;
+        let state = pinning_state(hot.uri(), "request", "one", "").await;
+        mount_cat_body(&hot, TEST_CID, b"body".to_vec()).await;
+        for (name, wrapped) in [
+            ("malformed", "zz".to_owned()),
+            ("wrong-key", "00".repeat(60)),
+        ] {
+            publish_versioned_read_object(
+                &state,
+                name,
+                name,
+                TEST_CID,
+                true,
+                Some(wrapped),
+                None,
+                Vec::new(),
+            )
+            .await;
+            let error = get_object(
+                &state,
+                get_object_request(name, None, http::HeaderMap::new()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code().as_str(), "InternalError");
+            assert_eq!(error.message(), Some("internal error"));
+        }
     }
 
     #[tokio::test]

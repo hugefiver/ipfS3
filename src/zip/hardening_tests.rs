@@ -25,7 +25,7 @@ mod hardening {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Pins":["QmEntry"]}"#))
             .mount(&kubo)
             .await;
         let state = test_state(kubo.uri()).await;

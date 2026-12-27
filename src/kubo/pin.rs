@@ -120,29 +120,19 @@ async fn process_pin_record(
 }
 
 pub async fn pin_add(kubo: &KuboClient, cid: &str) -> AppResult<()> {
-    let url = format!("{}/api/v0/pin/add?arg={cid}", kubo.base_url());
-    let resp = kubo.http().post(&url).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        tracing::warn!(
-            operation = "pin add",
-            cid = %cid,
-            status = status.as_u16(),
-            "kubo rpc call failed"
-        );
-        return Err(AppError::kubo_rpc_status(status));
-    }
-    Ok(())
+    confirm_pin(kubo, cid, "pin/add").await
 }
 
 pub(crate) async fn pin_primary_root(kubo: &KuboClient, cid: &str) -> AppResult<()> {
-    let mut url = reqwest::Url::parse(&format!("{}/api/v0/pin/add", kubo.base_url()))
-        .map_err(|_| AppError::kubo_rpc_detail("invalid primary Kubo URL"))?;
-    url.query_pairs_mut()
-        .append_pair("arg", cid)
-        .append_pair("recursive", "true");
+    confirm_pin(kubo, cid, "pin/add?recursive=true").await
+}
+
+async fn confirm_pin(kubo: &KuboClient, cid: &str, operation: &'static str) -> AppResult<()> {
+    let mut url = reqwest::Url::parse(&format!("{}/api/v0/{operation}", kubo.base_url()))
+        .map_err(|_| AppError::kubo_rpc_detail("invalid Kubo URL"))?;
+    url.query_pairs_mut().append_pair("arg", cid);
     let reply: PinResponse =
-        super::verification::bounded_control_json(kubo.http().post(url), "primary pin").await?;
+        super::verification::bounded_control_json(kubo.http().post(url), operation).await?;
     if !reply.pins.is_some_and(|pins| {
         pins.iter().any(|pin| {
             pin == cid
@@ -159,19 +149,7 @@ pub(crate) async fn pin_primary_root(kubo: &KuboClient, cid: &str) -> AppResult<
 }
 
 pub async fn pin_rm(kubo: &KuboClient, cid: &str) -> AppResult<()> {
-    let url = format!("{}/api/v0/pin/rm?arg={cid}", kubo.base_url());
-    let resp = kubo.http().post(&url).send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        tracing::warn!(
-            operation = "pin rm",
-            cid = %cid,
-            status = status.as_u16(),
-            "kubo rpc call failed"
-        );
-        return Err(AppError::kubo_rpc_status(status));
-    }
-    Ok(())
+    confirm_pin(kubo, cid, "pin/rm").await
 }
 
 #[cfg(test)]
@@ -278,7 +256,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pin_add_success() {
+    async fn pin_add_requires_the_requested_cid() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
@@ -287,8 +265,8 @@ mod tests {
             .await;
 
         let client = KuboClient::new(server.uri());
-        let result = pin_add(&client, "QmTest").await;
-        assert!(result.is_ok());
+        pin_add(&client, "QmTest").await.unwrap();
+        assert!(pin_add(&client, "QmOther").await.is_err());
     }
 
     #[tokio::test]

@@ -710,7 +710,9 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
             .and(query_param("arg", ENTRY_CID))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[ENTRY_CID]})),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -817,7 +819,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
             .and(query_param("arg", "QmEntry"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Pins":["QmEntry"]}"#))
             .expect(1)
             .mount(&server)
             .await;
@@ -950,7 +952,9 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
             .and(query_param("arg", ENTRY_CID))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[ENTRY_CID]})),
+            )
             .expect(1)
             .mount(&server)
             .await;

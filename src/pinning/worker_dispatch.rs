@@ -127,7 +127,7 @@ pub(super) async fn run(
         if ready.is_empty() || stop.is_cancelled() {
             continue;
         }
-        // Acquire before issuing leases and keep the batch admitted through settlement.
+        // Reserve under admission: a batch can contain both submits and deletes.
         let writer = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
@@ -176,6 +176,12 @@ pub(super) async fn run(
                 });
                 metrics.dispatch(claim.action, wait);
             }
+            // Only submit can read primary content. Remote removal and its acknowledgement
+            // use the existing handle without changing primary holders.
+            let submit_writer = writer
+                .as_ref()
+                .filter(|_| claim.action == Action::Submit)
+                .cloned();
             let request = perform(
                 store.clone(),
                 lane.provider.clone(),
@@ -183,9 +189,8 @@ pub(super) async fn run(
                 limits.clone(),
                 lane.metrics.clone(),
             );
-            let writer = writer.clone();
             tasks.spawn(async move {
-                let _writer = writer;
+                let _writer = submit_writer;
                 (i, request.await)
             });
             lane.eligible_at = Instant::now() + lane.interval;

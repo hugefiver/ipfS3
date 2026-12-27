@@ -24,6 +24,7 @@ use crate::store::pinning::publication::{
 
 use super::object::{
     ByteCounter, determine_encryption_mode, extract_custom_metadata, extract_sse_c_key,
+    unwrap_stored_key,
 };
 
 // Only unsigned HTTP Create emits this prefix; signed uploads use bare UUIDs.
@@ -349,10 +350,7 @@ pub async fn create_multipart_upload(
     let (key_wrap, sse_c_key_fingerprint) = match enc_mode {
         EncryptionMode::SseS3 => {
             let ok = state.master_key.generate_object_key();
-            let wrapped = state
-                .master_key
-                .wrap(&ok)
-                .map_err(|e| s3s::s3_error!(InternalError, "key wrap: {e}"))?;
+            let wrapped = state.master_key.wrap(&ok)?;
             (Some(wrapped), None)
         }
         EncryptionMode::SseC => {
@@ -463,13 +461,7 @@ async fn validate_sse_c_upload_key(
     })?;
     let matches = state
         .master_key
-        .verify_sse_c_key_fingerprint(persisted, &key)
-        .map_err(|e| {
-            s3s::s3_error!(
-                InternalError,
-                "invalid persisted SSE-C key fingerprint: {e}"
-            )
-        })?;
+        .verify_sse_c_key_fingerprint(persisted, &key)?;
     if !matches {
         return Err(s3s::s3_error!(
             InvalidArgument,
@@ -493,43 +485,10 @@ async fn authenticate_sse_c_parts(
 ) -> S3Result<()> {
     preflight_sse_c_part_sizes(parts)?;
 
-    for (cid, expected_size) in parts {
-        let part_stream = crate::kubo::cat::stream_cat(kubo, cid, None).await?;
-        let decrypted = crate::crypto::chunker::decrypt_chunk_stream(part_stream, key.clone());
-        tokio::pin!(decrypted);
-        let mut observed_size = 0_i64;
-        while let Some(chunk) = decrypted.next().await {
-            match chunk {
-                Ok(chunk) => {
-                    observed_size = checked_part_plaintext_size(observed_size, chunk.len())?;
-                    if observed_size > *expected_size {
-                        return Err(s3s::s3_error!(
-                            InvalidPart,
-                            "decrypted part exceeds recorded plaintext size"
-                        ));
-                    }
-                }
-                Err(crate::error::AppError::Crypto(_)) => {
-                    return Err(s3s::s3_error!(
-                        InvalidPart,
-                        "failed to decrypt part during complete — SSE-C key may not match the key used to upload parts"
-                    ));
-                }
-                Err(error @ crate::error::AppError::KuboRpc { .. }) => return Err(error.into()),
-                Err(error) => {
-                    return Err(s3s::s3_error!(
-                        InternalError,
-                        "failed to stream encrypted multipart part: {error}"
-                    ));
-                }
-            }
-        }
-        if observed_size != *expected_size {
-            return Err(s3s::s3_error!(
-                InvalidPart,
-                "decrypted part size {observed_size} does not match recorded size {expected_size}"
-            ));
-        }
+    let plaintext = selected_parts_plaintext(kubo, parts, Some(key));
+    tokio::pin!(plaintext);
+    while let Some(chunk) = plaintext.next().await {
+        chunk.map_err(part_source_error)?;
     }
 
     Ok(())
@@ -545,12 +504,22 @@ fn preflight_sse_c_part_sizes(parts: &[(String, i64)]) -> S3Result<()> {
     Ok(())
 }
 
-fn checked_part_plaintext_size(observed: i64, chunk_size: usize) -> S3Result<i64> {
-    let chunk_size = i64::try_from(chunk_size)
-        .map_err(|_| s3s::s3_error!(InvalidPart, "multipart part plaintext size overflow"))?;
-    observed
-        .checked_add(chunk_size)
-        .ok_or_else(|| s3s::s3_error!(InvalidPart, "multipart part plaintext size overflow"))
+fn part_source_error(error: crate::error::AppError) -> s3s::S3Error {
+    match error {
+        crate::error::AppError::Crypto(_) => {
+            s3s::s3_error!(InvalidPart, "failed to decrypt multipart part")
+        }
+        other => other.into(),
+    }
+}
+
+fn checked_part_plaintext_size(observed: i64, chunk_size: usize) -> crate::error::AppResult<i64> {
+    i64::try_from(chunk_size)
+        .ok()
+        .and_then(|len| observed.checked_add(len))
+        .ok_or_else(|| {
+            crate::error::AppError::InvalidPart("multipart part plaintext size overflow".into())
+        })
 }
 
 fn upload_tags(
@@ -652,12 +621,7 @@ pub async fn upload_part(
             let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
                 s3s::s3_error!(InternalError, "missing wrapped key for SSE-S3 upload")
             })?;
-            Some(
-                state
-                    .master_key
-                    .unwrap(wrapped)
-                    .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?,
-            )
+            Some(unwrap_stored_key(state, wrapped)?)
         }
         EncryptionMode::None => None,
     };
@@ -862,7 +826,6 @@ fn selected_parts_plaintext<'a>(
     kubo: &'a crate::kubo::KuboClient,
     parts: &'a [(String, i64)],
     key: Option<Arc<crate::crypto::ObjectKey>>,
-    check_size: bool,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, crate::error::AppError>> + 'a {
     async_stream::try_stream! {
         for (cid, size) in parts {
@@ -872,18 +835,15 @@ fn selected_parts_plaintext<'a>(
                 None => source.map_err(|_| crate::error::AppError::kubo_rpc_detail("Kubo part stream failed")).right_stream(),
             };
             tokio::pin!(plaintext);
-            let mut remaining = *size;
+            let mut observed = 0;
             let mismatch = || crate::error::AppError::InvalidPart("part plaintext size differs from recorded size".into());
             while let Some(chunk) = plaintext.next().await {
                 let bytes = chunk?;
-                if check_size {
-                    let n = i64::try_from(bytes.len()).map_err(|_| mismatch())?;
-                    if n > remaining { Err(mismatch())?; }
-                    remaining -= n;
-                }
+                observed = checked_part_plaintext_size(observed, bytes.len())?;
+                if observed > *size { Err(mismatch())?; }
                 yield bytes;
             }
-            if check_size && remaining != 0 { Err(mismatch())?; }
+            if observed != *size { Err(mismatch())?; }
         }
     }
 }
@@ -2129,128 +2089,130 @@ pub async fn complete_multipart_upload_inner(
         db,
         &mutation_guard,
     ));
-    let result = lease.run(async {
-    let kubo = state.kubo.clone();
-    let ordinary = decompress_zip_target.is_none();
-    let pin_with_add = ordinary
-        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync;
-    let defer_pin = ordinary && !pin_with_add;
-    let root_cid = match enc_mode {
-        EncryptionMode::None if defer_pin => {
-            crate::kubo::directory::build_file_root(&kubo, &parts_to_concat).await
-                .map_err(|error| crate::error::AppError::kubo_rpc_detail(error.to_string()))?
-        }
-        EncryptionMode::None if pin_with_add && part_count == 1 => {
-            let (cid, _) = parts_to_concat.pop().expect("one selected part");
-            crate::kubo::pin::pin_primary_root(&kubo, &cid).await?;
-            cid
-        }
-        EncryptionMode::None if !ordinary => {
-            let concat_stream = plain_parts_concat_stream(
-                kubo.clone(),
-                parts_to_concat.into_iter().map(|(cid, size)| (cid, size, None)).collect(),
-                None,
-            );
-            let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
-                Box::pin(concat_stream), state.pinning.zip_extraction_limits().max_archive_bytes(),
-            );
-            let added = crate::kubo::add::stream_add(&kubo, stream, 1).await;
-            check_zip_input_progress(&progress)?;
-            let cid = added?;
-            crate::kubo::pin::pin_add(&kubo, &cid).await?;
-            cid
-        }
-        _ => {
-            let key = match enc_mode {
-                EncryptionMode::None => None,
-                EncryptionMode::SseS3 => {
-                    let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
-                        s3s::s3_error!(InternalError, "missing key_wrap for SSE-S3 upload")
-                    })?;
-                    Some(Arc::new(state.master_key.unwrap(wrapped)
-                        .map_err(|e| s3s::s3_error!(InternalError, "key unwrap: {e}"))?))
+    let result = lease
+        .run(async {
+            let kubo = state.kubo.clone();
+            let ordinary = decompress_zip_target.is_none();
+            let pin_with_add = ordinary
+                && state.pinning.effective_config().primary_pin_mode
+                    == crate::config::PrimaryPinMode::Sync;
+            let defer_pin = ordinary && !pin_with_add;
+            let root_cid = match enc_mode {
+                EncryptionMode::None if defer_pin => {
+                    crate::kubo::directory::build_file_root(&kubo, &parts_to_concat)
+                        .await
+                        .map_err(|error| {
+                            crate::error::AppError::kubo_rpc_detail(error.to_string())
+                        })?
                 }
-                EncryptionMode::SseC => {
-                    let key = Arc::new(sse_c_key.expect("SSE-C key validated before admission"));
-                    authenticate_sse_c_parts(&kubo, &parts_to_concat, key.clone()).await?;
-                    Some(key)
+                EncryptionMode::None if pin_with_add && part_count == 1 => {
+                    let (cid, _) = parts_to_concat.pop().expect("one selected part");
+                    crate::kubo::pin::pin_primary_root(&kubo, &cid).await?;
+                    cid
+                }
+                EncryptionMode::None if !ordinary => {
+                    let concat_stream = plain_parts_concat_stream(
+                        kubo.clone(),
+                        parts_to_concat
+                            .into_iter()
+                            .map(|(cid, size)| (cid, size, None))
+                            .collect(),
+                        None,
+                    );
+                    let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
+                        Box::pin(concat_stream),
+                        state.pinning.zip_extraction_limits().max_archive_bytes(),
+                    );
+                    let added = crate::kubo::add::stream_add(&kubo, stream, 1).await;
+                    check_zip_input_progress(&progress)?;
+                    let cid = added?;
+                    crate::kubo::pin::pin_add(&kubo, &cid).await?;
+                    cid
+                }
+                _ => {
+                    let key = match enc_mode {
+                        EncryptionMode::None => None,
+                        EncryptionMode::SseS3 => {
+                            let wrapped = upload.key_wrap.as_ref().ok_or_else(|| {
+                                s3s::s3_error!(InternalError, "missing key_wrap for SSE-S3 upload")
+                            })?;
+                            Some(Arc::new(unwrap_stored_key(state, wrapped)?))
+                        }
+                        EncryptionMode::SseC => {
+                            let key =
+                                Arc::new(sse_c_key.expect("SSE-C key validated before admission"));
+                            authenticate_sse_c_parts(&kubo, &parts_to_concat, key.clone()).await?;
+                            Some(key)
+                        }
+                    };
+                    // Preserve the selected part's error across encryption and the HTTP request body.
+                    let mut source_error = None;
+                    let plaintext = selected_parts_plaintext(&kubo, &parts_to_concat, key.clone())
+                        .map_err(|error| {
+                            source_error = Some(error);
+                            std::io::Error::other(crate::error::INTERNAL_STORAGE_BACKEND_ERROR)
+                        });
+                    let root_result = if let Some(key) = key {
+                        let encrypted =
+                            crate::crypto::chunker::encrypt_chunk_stream(Box::pin(plaintext), key);
+                        crate::kubo::add::stream_add_with_pin(&kubo, encrypted, 1, pin_with_add)
+                            .await
+                    } else {
+                        crate::kubo::add::stream_add_with_pin(&kubo, plaintext, 1, pin_with_add)
+                            .await
+                    };
+                    if let Some(error) = source_error {
+                        return Err(part_source_error(error));
+                    }
+
+                    root_result?
                 }
             };
-            // Preserve the selected part's error across encryption and the HTTP request body.
-            let mut source_error = None;
-            let plaintext = selected_parts_plaintext(&kubo, &parts_to_concat, key.clone(), pin_with_add)
-                .map_err(|error| {
-                    source_error = Some(error);
-                    std::io::Error::other(crate::error::INTERNAL_STORAGE_BACKEND_ERROR)
-                });
-            let root_result = if let Some(key) = key {
-                let encrypted = crate::crypto::chunker::encrypt_chunk_stream(Box::pin(plaintext), key);
-                crate::kubo::add::stream_add_with_pin(&kubo, encrypted, 1, pin_with_add).await
+
+            let root_cid = if defer_pin {
+                crate::kubo::add::canonical_added_cid(&root_cid)?
             } else {
-                crate::kubo::add::stream_add_with_pin(&kubo, plaintext, 1, pin_with_add).await
+                root_cid
             };
-            if let Some(error) = source_error {
-                return match error {
-                    crate::error::AppError::Crypto(_) => Err(s3s::s3_error!(
-                        InvalidPart,
-                        "failed to decrypt part during complete — SSE-C key may not match the key used to upload parts"
-                    )),
-                    error @ (crate::error::AppError::KuboRpc { .. } | crate::error::AppError::InvalidPart(_)) => Err(error.into()),
-                    _ => Err(s3s::s3_error!(
-                        InternalError,
-                        "{}",
-                        crate::error::INTERNAL_STORAGE_BACKEND_ERROR
-                    )),
-                };
-            }
 
-            root_result?
-        }
-    };
+            let (encrypted, key_wrap): (bool, Option<String>) = match enc_mode {
+                EncryptionMode::None => (false, None),
+                EncryptionMode::SseS3 => (true, upload.key_wrap.clone()),
+                EncryptionMode::SseC => (true, None),
+            };
 
-    let root_cid = if defer_pin {
-        crate::kubo::add::canonical_added_cid(&root_cid)?
-    } else {
-        root_cid
-    };
+            let server_side_encryption = if encrypted && key_wrap.is_some() {
+                Some(ServerSideEncryption::from_static("AES256"))
+            } else {
+                None
+            };
 
-    let (encrypted, key_wrap): (bool, Option<String>) = match enc_mode {
-        EncryptionMode::None => (false, None),
-        EncryptionMode::SseS3 => (true, upload.key_wrap.clone()),
-        EncryptionMode::SseC => (true, None),
-    };
-
-    let server_side_encryption = if encrypted && key_wrap.is_some() {
-        Some(ServerSideEncryption::from_static("AES256"))
-    } else {
-        None
-    };
-
-    Ok(CompletedMultipartArchive {
-        tags,
-        publication_policy,
-        pin_decision,
-        zip_intent,
-        bucket: bucket.clone(),
-        key: key.clone(),
-        upload_id: upload_id.clone(),
-        upload_target,
-        encryption_object_id,
-        completion_attempt_id,
-        root_cid,
-        total_size,
-        content_type: upload.content_type,
-        metadata: upload.metadata,
-        encrypted,
-        key_wrap,
-        sse_c_key_fingerprint: upload.sse_c_key_fingerprint,
-        decompress_zip_target,
-        decompress_zip_result: upload.decompress_zip_result,
-        server_side_encryption,
-        mutation_guard,
-        mutation_lease: Some(lease.clone()),
-    })
-    }).await;
+            Ok(CompletedMultipartArchive {
+                tags,
+                publication_policy,
+                pin_decision,
+                zip_intent,
+                bucket: bucket.clone(),
+                key: key.clone(),
+                upload_id: upload_id.clone(),
+                upload_target,
+                encryption_object_id,
+                completion_attempt_id,
+                root_cid,
+                total_size,
+                content_type: upload.content_type,
+                metadata: upload.metadata,
+                encrypted,
+                key_wrap,
+                sse_c_key_fingerprint: upload.sse_c_key_fingerprint,
+                decompress_zip_target,
+                decompress_zip_result: upload.decompress_zip_result,
+                server_side_encryption,
+                mutation_guard,
+                mutation_lease: Some(lease.clone()),
+            })
+        })
+        .await;
     if result.is_err() {
         lease.finish().await;
     }
@@ -3658,7 +3620,7 @@ mod tests {
 
     #[test]
     fn authenticate_sse_c_parts_checked_size_overflow_is_invalid_part() {
-        let error = checked_part_plaintext_size(i64::MAX, 1).unwrap_err();
+        let error = part_source_error(checked_part_plaintext_size(i64::MAX, 1).unwrap_err());
         assert_eq!(error.code().as_str(), "InvalidPart");
     }
 
@@ -4170,22 +4132,43 @@ mod tests {
 
     #[tokio::test]
     async fn complete_inner_sse_reencrypts_with_an_embedded_random_nonce() {
+        for mode in [
+            crate::config::PrimaryPinMode::Sync,
+            crate::config::PrimaryPinMode::Async,
+        ] {
+            check_sse_s3_complete(mode).await;
+        }
+    }
+
+    async fn multipart_state_with_pin_mode(
+        kubo: &MockServer,
+        mode: crate::config::PrimaryPinMode,
+    ) -> Arc<AppState> {
+        let mut config = crate::config::Config::default_for_test();
+        config.storage.primary_pin_mode = mode;
+        config.kubo.rpc_url = kubo.uri();
+        let state = AppState::new(&config).await.unwrap();
+        crate::store::bucket::create(state.store.db(), "test-bucket", None)
+            .await
+            .unwrap();
+        state
+    }
+
+    async fn check_sse_s3_complete(mode: crate::config::PrimaryPinMode) {
         let object_key = crate::crypto::key::ObjectKey { bytes: [7; 32] };
-        let master_key = crate::crypto::key::MasterKey::from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        )
-        .unwrap();
-        let wrapped_key = master_key.wrap(&object_key).unwrap();
         let part_nonce = [0x21; 12];
         let encrypted_part =
             crate::crypto::aes_gcm::encrypt_chunk(&object_key, &part_nonce, b"part data").unwrap();
         let kubo = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v0/add"))
-            .and(wiremock::matchers::query_param("pin", "true"))
+            .and(wiremock::matchers::query_param(
+                "pin",
+                (mode == crate::config::PrimaryPinMode::Sync).to_string(),
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_string("{\"Hash\":\"QmRoot\",\"Size\":\"9\"}\n"),
+                    .set_body_json(serde_json::json!({"Hash": PIN_ROOT_CID, "Size": "9"})),
             )
             .mount(&kubo)
             .await;
@@ -4194,19 +4177,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_bytes(encrypted_part))
             .mount(&kubo)
             .await;
-        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
-        crate::store::run_migrations(&db).await.unwrap();
-        crate::store::bucket::create(&db, "test-bucket", None)
-            .await
-            .unwrap();
-        let state = Arc::new(AppState {
-            kubo: crate::kubo::KuboClient::new(kubo.uri()),
-            cold_kubo: None,
-            store: crate::store::Store::new(db),
-            credentials: Default::default(),
-            master_key,
-            pinning: crate::pinning::coordinator::PinningCoordinator::disabled_for_test(),
-        });
+        let state = multipart_state_with_pin_mode(&kubo, mode).await;
+        let wrapped_key = state.master_key.wrap(&object_key).unwrap();
         crate::store::multipart::create_upload(
             state.store.db(),
             "upload-1",

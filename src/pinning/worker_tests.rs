@@ -329,6 +329,82 @@ async fn canonical_resource_uploads_with_original_cidv0_unixfs_profile() {
 }
 
 #[tokio::test]
+async fn gc_waits_for_submit_but_remote_delete_can_finish_while_parked() {
+    use crate::pinning::{noop::NoopProvider, provider::RemotePin};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Backup {
+        started: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl PinningProvider for Backup {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        async fn submit(&self, request: SubmitPin) -> Result<RemotePin, ProviderError> {
+            self.started.notify_one();
+            self.resume.notified().await;
+            NoopProvider::default().submit(request).await
+        }
+        async fn unpin(&self, _: &str) -> Result<(), ProviderError> {
+            self.started.notify_one();
+            self.resume.notified().await;
+            Ok(())
+        }
+    }
+
+    let key = cid(1);
+    let (mut store, coordinator) = noop_backlog(std::slice::from_ref(&key)).await;
+    let participant = store.join_repo().await.unwrap();
+    let backup = Arc::new(Backup::default());
+    let stop = CancellationToken::new();
+    let (wake, receiver) = tokio::sync::watch::channel(());
+    let worker = tokio::spawn(dispatch::run(
+        store.clone(),
+        vec![dispatch::Lane::new(backup.clone(), Duration::ZERO, None)],
+        Arc::new(coordinator.provider_limits().clone()),
+        1,
+        Duration::from_secs(60),
+        receiver,
+        stop.clone(),
+    ));
+    let wait_started = async || {
+        tokio::time::timeout(Duration::from_secs(5), backup.started.notified())
+            .await
+            .unwrap();
+    };
+    wait_started().await;
+    store
+        .db()
+        .execute_unprepared("UPDATE repo_maintenance SET owner='gc'")
+        .await
+        .unwrap();
+    participant.observe().await.unwrap();
+    assert!(store.try_repo_writer().is_ok());
+    backup.resume.notify_one();
+    wait_status(&store, &key, "accepted").await;
+    let tx = store.db().begin().await.unwrap();
+    resources::release_owner(&tx, &key, Utc::now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    wake.send(()).unwrap();
+    wait_started().await;
+    participant.observe().await.unwrap();
+    assert!(store.try_repo_writer().is_err());
+    stop.cancel();
+    backup.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_status(&store, &key, "cleaned").await;
+}
+
+#[tokio::test]
 async fn queued_ack_and_exact_delete_complete_while_another_post_is_stalled() {
     let server = MockServer::start().await;
     let raw: PinningConfig = toml::from_str(&format!(

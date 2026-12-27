@@ -350,7 +350,7 @@ where
             .write_all(&buffer[..end])
             .await
             .map_err(CopyFailure::Io)?;
-        tokio::task::yield_now().await;
+        tokio::task::consume_budget().await;
     }
 }
 
@@ -1496,7 +1496,10 @@ mod tests {
         if expected_pins > 0 {
             Mock::given(method("POST"))
                 .and(path("/api/v0/pin/add"))
-                .respond_with(ResponseTemplate::new(200))
+                .respond_with(|request: &wiremock::Request| {
+                    let (_, cid) = request.url.query_pairs().find(|(k, _)| k == "arg").unwrap();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[cid]}))
+                })
                 .up_to_n_times(expected_pins as u64)
                 .mount(&kubo)
                 .await;
@@ -1988,7 +1991,9 @@ mod tests {
                                 }
                                 (2, "/api/v0/pin/add") => {
                                     request.into_body().collect().await.unwrap();
-                                    Response::new(Full::new(Bytes::new()))
+                                    Response::new(Full::new(Bytes::from_static(
+                                        br#"{"Pins":["QmFirst"]}"#,
+                                    )))
                                 }
                                 (3, "/api/v0/add") => {
                                     release_source
@@ -2164,7 +2169,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Pins":["QmEntry"]}"#))
             .expect(1)
             .mount(&kubo)
             .await;

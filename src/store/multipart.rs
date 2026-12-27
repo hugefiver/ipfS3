@@ -431,6 +431,21 @@ async fn write_locked_part(
     super::hot_unpin::reacquire(tx, &[cid]).await
 }
 
+async fn lock_bucket_for_part(tx: &DatabaseTransaction, bucket: &str) -> AppResult<()> {
+    if tx.get_database_backend() != DatabaseBackend::Postgres {
+        return super::import::ownership::lock_bucket_for_ownership(tx, bucket).await;
+    }
+    // SHARE allows independent uploads but conflicts with Complete/Abort's NO KEY UPDATE.
+    tx.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT name FROM buckets WHERE name = $1 FOR SHARE",
+        [bucket.into()],
+    ))
+    .await?
+    .ok_or_else(|| AppError::NoSuchBucket(bucket.to_owned()))?;
+    Ok(())
+}
+
 pub async fn upsert_part_for_active_upload(
     db: &DatabaseConnection,
     target: &MultipartUploadTargetIdentity,
@@ -444,7 +459,7 @@ pub async fn upsert_part_for_active_upload(
     let etag = etag.to_owned();
     db.transaction(move |txn| {
         Box::pin(async move {
-            crate::store::import::ownership::lock_bucket_for_ownership(txn, &target.bucket).await?;
+            lock_bucket_for_part(txn, &target.bucket).await?;
 
             let Some(upload) = lock_upload(txn, &target.upload_id).await? else {
                 return Err(AppError::NoSuchUpload(target.upload_id.clone()));

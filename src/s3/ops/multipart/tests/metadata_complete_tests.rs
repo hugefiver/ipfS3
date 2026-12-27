@@ -190,8 +190,17 @@ async fn sync_complete_rejects_short_plaintext_cat_before_publishing() {
 }
 
 #[tokio::test]
-async fn sync_sse_c_complete_checks_second_cat_size_after_authentication() {
-    let kubo = multipart_kubo(&["QmRoot"]).await;
+async fn sse_c_complete_checks_second_cat_size_after_authentication() {
+    for mode in [
+        crate::config::PrimaryPinMode::Sync,
+        crate::config::PrimaryPinMode::Async,
+    ] {
+        check_second_cat_size(mode).await;
+    }
+}
+
+async fn check_second_cat_size(mode: crate::config::PrimaryPinMode) {
+    let kubo = multipart_kubo(&[PIN_ROOT_CID]).await;
     let headers = valid_sse_c_headers();
     let key = extract_sse_c_key(&headers).unwrap();
     let responses = Mutex::new(
@@ -210,7 +219,7 @@ async fn sync_sse_c_complete_checks_second_cat_size_after_authentication() {
         .expect(2)
         .mount(&kubo)
         .await;
-    let state = test_state_with_bucket_and_kubo("test-bucket", kubo.uri()).await;
+    let state = multipart_state_with_pin_mode(&kubo, mode).await;
     let mut create = multipart_create_request("test-bucket", "archive.zip");
     create.headers = headers.clone();
     let id = create_multipart_upload(&state, create)

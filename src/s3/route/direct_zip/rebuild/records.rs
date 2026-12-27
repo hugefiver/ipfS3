@@ -95,17 +95,17 @@ impl Entry {
     }
 }
 
-pub(super) fn end(count: u16, start: u64, len: u64) -> Bytes {
+pub(super) fn end(count: u64, start: u64, len: u64) -> Bytes {
     let mut out = BytesMut::with_capacity(98);
-    if start >= MAX32 || len >= MAX32 {
+    if count >= u16::MAX as u64 || start >= MAX32 || len >= MAX32 {
         out.put_u32_le(0x06064b50);
         out.put_u64_le(44);
         out.put_u16_le(45);
         out.put_u16_le(45);
         out.put_u32_le(0);
         out.put_u32_le(0);
-        out.put_u64_le(count.into());
-        out.put_u64_le(count.into());
+        out.put_u64_le(count);
+        out.put_u64_le(count);
         out.put_u64_le(len);
         out.put_u64_le(start);
         out.put_u32_le(0x07064b50);
@@ -115,6 +115,7 @@ pub(super) fn end(count: u16, start: u64, len: u64) -> Bytes {
     }
     out.put_u32_le(0x06054b50);
     out.put_u32_le(0);
+    let count = count.min(u16::MAX as u64) as u16;
     out.put_u16_le(count);
     out.put_u16_le(count);
     out.put_u32_le(len.min(MAX32) as u32);

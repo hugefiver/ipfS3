@@ -1719,7 +1719,10 @@ mod tests {
         }
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
+            .respond_with(|request: &wiremock::Request| {
+                let (_, cid) = request.url.query_pairs().find(|(k, _)| k == "arg").unwrap();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"Pins":[cid]}))
+            })
             .mount(&kubo)
             .await;
         Mock::given(method("POST"))
@@ -2103,7 +2106,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path("/api/v0/pin/add"))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{\"Pins\":[]}"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Pins":["QmRoot"]}"#))
             .mount(&kubo)
             .await;
 

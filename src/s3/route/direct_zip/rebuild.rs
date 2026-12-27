@@ -79,7 +79,7 @@ pub(super) async fn call(
 
 fn archive(kubo: KuboClient, files: Vec<File>) -> impl Stream<Item = io::Result<Bytes>> {
     async_stream::try_stream! {
-        let count = files.len() as u16; // The manifest limit is 10,000 files.
+        let count = files.len() as u64;
         let mut central = Vec::with_capacity(files.len());
         let mut offset = 0u64;
         for file in files {

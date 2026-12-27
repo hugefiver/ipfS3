@@ -39,6 +39,9 @@ fn zip64_preserves_wide_sizes_and_offsets_in_the_wire_records() {
         &(entry.offset + dir.len() as u64).to_le_bytes()
     );
     assert_eq!(&end[end.len() - 6..end.len() - 2], &[0xff; 4]);
+    let many = records::end(65_536, 0, 0);
+    assert_eq!(&many[32..40], &65_536_u64.to_le_bytes());
+    assert_eq!(&many[84..88], &[0xff; 4]);
 }
 
 fn file(name: &str, size: i64) -> File {
