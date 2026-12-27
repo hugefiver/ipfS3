@@ -1,11 +1,13 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self'">
-<title>Pastebin ZIP publisher browser tests</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self'">
+<title>Pastebin publisher browser tests</title>
 <output id="result">Running browser tests</output>
 <script type="module">
   import { publish } from '../publish.mjs';
+  import { decryptEnvelope } from '../crypto.js';
+  import { decodeShare } from '../share.js';
 
   const archiveCid = 'bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku';
   const rootCid = 'bafybeib4r26s6xrk5uqyy6k5lkwxmrsfecmfxluvlz44b2qnt3rottiw3u';
@@ -56,6 +58,99 @@
     return publish(input, config);
   }
 
+  async function testFileBatches() {
+    const frame = document.createElement('iframe');
+    frame.src = '../index.html';
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    document.body.append(frame);
+    await loaded;
+    const app = frame.contentWindow;
+    const $ = id => app.document.getElementById(id);
+    const form = $('publish-form');
+    const picker = $('file-content');
+    const mode = value => form.querySelector(`[name=mode][value=${value}]`).click();
+    function files(...entries) {
+      const transfer = new app.DataTransfer();
+      for (const [name, text] of entries) transfer.items.add(new app.File([text], name));
+      return transfer;
+    }
+    function drop(dataTransfer) {
+      $('publish').dispatchEvent(new app.DragEvent('drop', { dataTransfer, cancelable: true }));
+    }
+    const rows = $('batch-results').children;
+    async function waitFor(condition) {
+      while (!condition()) await new Promise(requestAnimationFrame);
+    }
+
+    const uploads = [];
+    const first = Promise.withResolvers();
+    app.fetch = async (url, { method, body }) => {
+      const path = decodeURIComponent(url.pathname);
+      const text = new TextDecoder().decode(body);
+      uploads.push({ path, method, text });
+      if (text === 'first') await first.promise;
+      if (path.endsWith('/bad.txt')) return new Response(null, { status: 403 });
+      const cid = text === 'first' ? archiveCid : rootCid;
+      return new Response(null, { headers: { ETag: `"${cid}"` } });
+    };
+    mode('file');
+    check(picker.multiple, 'File picker must allow multiple files');
+    const selected = [['same.txt', 'first'], ['bad.txt', 'denied'], ['same.txt', 'last']];
+    picker.files = files(...selected).files;
+    picker.dispatchEvent(new app.Event('change', { bubbles: true }));
+    form.requestSubmit();
+    await waitFor(() => !$('result').hidden);
+    check($('publish-button').disabled && $('result-cid').textContent === rootCid, 'First success must remain usable while publishing');
+    form.requestSubmit();
+    first.resolve();
+    await waitFor(() => !form.hasAttribute('aria-busy'));
+    check(uploads.length === 3 && new Set(uploads.map(item => item.path)).size === 3, 'Expected three distinct objects');
+    for (const [name, text] of selected) {
+      check(uploads.some(item => item.method === 'PUT' && item.path.endsWith(`/${name}`) && item.text === text),
+        `Missing PUT for ${name} (${text})`);
+    }
+    check(rows.length === 3 && rows[1].querySelector('[data-state=error]') && rows[1].textContent.includes('bad.txt'),
+      'Failed upload missing from its original position');
+    check($('result-cid').textContent === rootCid, 'A late upload replaced the selected result');
+    for (const [index, cid] of [[0, archiveCid], [2, rootCid]]) {
+      rows[index].querySelector('button').click();
+      check($('result-cid').textContent === cid && new URL($('share-url').value).pathname.endsWith(`/${cid}`),
+        'Wrong receipt or share link for duplicate filename');
+    }
+
+    mode('text');
+    $('encrypt-toggle').click();
+    const entries = [['one.txt', 'one'], ['two.txt', 'two']];
+    drop(files(...entries));
+    check(form.elements.mode.value === 'file', 'Dropping files in Text must switch to File');
+    const ciphertexts = new Map();
+    app.fetch = async (url, { body }) => {
+      const cid = ciphertexts.size ? rootCid : archiveCid;
+      ciphertexts.set(cid, new Uint8Array(body));
+      return new Response(null, { headers: { ETag: `"${cid}"` } });
+    };
+    form.requestSubmit();
+    await waitFor(() => !form.hasAttribute('aria-busy'));
+    check(rows.length === 2 && ciphertexts.size === 2, 'Expected two encrypted uploads replacing prior results');
+    const secrets = new Set();
+    for (const [index, [name, text]] of entries.entries()) {
+      rows[index].querySelector('button').click();
+      const share = decodeShare(new URL($('share-url').value).hash);
+      const cid = new URL(share.url).pathname.split('/').pop();
+      check(share.secret === $('result-secret').value, 'Wrong key in encrypted link');
+      secrets.add(share.secret);
+      const plain = await decryptEnvelope(ciphertexts.get(cid), share);
+      check(plain.name === name && new TextDecoder().decode(plain.bytes) === text, 'Wrong file behind encrypted link');
+    }
+    check(secrets.size === 2, 'Files must have independent random keys');
+
+    mode('directory');
+    check(!picker.multiple && !picker.files.length, 'ZIP mode must clear batches and allow one archive');
+    drop(files(['a.zip', 'a'], ['b.zip', 'b']));
+    check($('publish-status').dataset.state === 'error', 'Multiple ZIPs must be rejected');
+    frame.remove();
+  }
+
   let passed = false;
   try {
     for (const rootStatus of ['complete', 'partial']) {
@@ -88,7 +183,8 @@
       try { await publishZip('partial', alterXml); } catch (caught) { error = caught; }
       check(/stored.*extraction result/.test(error?.message), `Expected rejection: ${label}; got ${error?.message}`);
     }
-    output.textContent = 'PASS: complete/partial ZIP results, native XML entities, invalid responses';
+    await testFileBatches();
+    output.textContent = 'PASS: ZIP results and validation, file batches, partial failure, encrypted shares, ZIP selection';
     passed = true;
   } catch (error) {
     output.textContent = `FAIL: ${error.message}`;

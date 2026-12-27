@@ -85,6 +85,7 @@
     <div class="workbench">
       <section id="publish" class="panel" aria-label="Publish">
         <form id="publish-form" novalidate>
+          <fieldset id="publish-inputs">
           <div class="publish-toolbar">
             <fieldset class="mode-picker" aria-label="Content type">
               <label><input type="radio" name="mode" value="text" checked><span>Text</span></label>
@@ -105,14 +106,15 @@
 
           <div id="text-panel" class="field">
             <label for="text-content" class="sr-only">Text</label>
-            <textarea id="text-content" rows="13" spellcheck="false" placeholder="Paste text or drop a file… (Ctrl+Enter to publish)"></textarea>
+            <textarea id="text-content" rows="13" spellcheck="false" placeholder="Paste text or drop files… (Ctrl+Enter to publish)"></textarea>
           </div>
 
           <div id="file-panel" class="field" hidden>
-            <label for="file-content" class="sr-only">File</label>
+            <label for="file-content" class="sr-only">Choose files</label>
             <div id="file-dropzone" class="dropzone">
-              <input id="file-content" type="file">
-              <p id="file-selected" class="dropzone-meta">Drop a file here or browse.</p>
+              <input id="file-content" type="file" aria-describedby="file-selected">
+              <p id="file-selected" class="dropzone-meta"></p>
+              <ul id="selected-files" class="file-list" hidden></ul>
             </div>
           </div>
 
@@ -172,6 +174,7 @@
               </div>
             </div>
           </details>
+          </fieldset>
 
           <div class="form-actions">
             <button id="publish-button" class="button primary" type="submit">Publish</button>
@@ -206,6 +209,11 @@
           </div>
         </form>
       </details>
+
+      <section id="batch-panel" class="panel" aria-labelledby="batch-title" hidden>
+        <h2 id="batch-title">Uploads</h2>
+        <ol id="batch-results" class="file-list"></ol>
+      </section>
     </div>
 
     <section id="result" class="result" aria-labelledby="result-title" hidden>

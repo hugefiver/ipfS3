@@ -15,9 +15,14 @@ uv run --no-project python -m http.server 8000 --bind 127.0.0.1 --directory past
 
 Open `http://127.0.0.1:8000/`, configure the S3 endpoint, bucket and region, then
 enter publishing credentials (or publish anonymously on a public-read-write bucket).
-Text is uploaded as a `text/plain;charset=utf-8` Blob. File mode stores the original
-bytes; ZIP directory mode uses the signed `decompress-zip` extension and displays
-complete or partial extraction results.
+Text is uploaded as a `text/plain;charset=utf-8` Blob. In **File** mode, choose or
+drop one or more files and click **Publish**. A single file can be renamed. Multiple
+files keep their original names, each with its own size limit, object and share link.
+Select a successful upload to view its links. A failed file does not stop the others.
+Save the links and any keys before starting another publication or reloading the page.
+
+ZIP directory mode accepts one archive, uses the signed `decompress-zip` extension
+and displays complete or partial extraction results.
 
 ## Client-side encryption (E2EE)
 
@@ -30,6 +35,7 @@ original filename locally with WebCrypto AES-256-GCM before uploading an opaque
 
 - **Key source**: generate a random 256-bit key (`base64url`) or derive a key from a
   user passphrase with PBKDF2-SHA256 (600,000 iterations, random 16-byte salt).
+  Each file gets a separate random key or a fresh salt for the shared passphrase.
 - **Key delivery**: include the key or passphrase in the share URL `#fragment`
   (never sent to the server) for automatic decryption, or omit it from the URL so
   recipients enter it manually on the Pastebin decode view.
@@ -206,8 +212,8 @@ node pastebin/test/run-browser.mjs google-chrome
 
 Replace `google-chrome` with the browser executable path when it is not on `PATH`.
 The runner serves the test on loopback and uses a temporary browser profile. The
-[test page](test/publish.browser.html) calls `publish` with simulated S3 responses
-and native `DOMParser`; it does not upload anything. You can also open it on the
+[test page](test/publish.browser.html) exercises the multi-file editor and ZIP publishing
+with simulated S3 responses; it does not upload anything. You can also open it on the
 locally served source site.
 
 To include the live signed PUT and anonymous read tests, set `PASTEBIN_TEST_ENDPOINT`,

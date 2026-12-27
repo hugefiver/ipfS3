@@ -1,6 +1,6 @@
 import { deploymentDefaults } from "./config.js";
 import { decryptEnvelope, encryptEnvelope, estimateEncryptedSize } from "./crypto.js";
-import { publish } from "./publish.mjs";
+import { publish, validateFileName } from "./publish.mjs";
 import { normalizeGateway, persistSettings, readSettings, validateSettings } from "./settings.js";
 import {
   decodeShare,
@@ -48,7 +48,6 @@ let currentResult;
 let currentSelection;
 let activeShareButton;
 let activeSharedSelection;
-let droppedFile = null;
 let nameAuto = true;
 let cachedCiphertext = null;
 let decryptedItem = null;
@@ -208,10 +207,6 @@ $("reset-settings").addEventListener("click", () => {
   }
 });
 
-function currentFile() {
-  return droppedFile ?? fileInput.files[0] ?? null;
-}
-
 function updateAuthBadge() {
   const mode = publishForm.elements.mode.value;
   const ak = $("access-key").value;
@@ -238,63 +233,75 @@ for (const id of ["access-key", "secret-key", "session-token"]) {
   $(id).addEventListener("input", updateAuthBadge);
 }
 
-function updateSizeMeter() {
-  if (!settings) return;
-  const mode = publishForm.elements.mode.value;
-  let bytes = 0;
-  let type = "application/octet-stream";
-  let kind = "file";
-  if (mode === "text") {
-    bytes = utf8Encoder.encode($("text-content").value).byteLength;
-    type = "text/plain;charset=utf-8";
-    kind = "text";
-  } else {
-    const file = currentFile();
-    bytes = file?.size ?? 0;
-    type = file?.type || "application/octet-stream";
-  }
-  const uploadBytes = isEncryptionEnabled()
-    ? estimateEncryptedSize(bytes, {
-        name: $("content-name").value.trim() || "paste.txt",
-        type,
-        kind,
-        kdf: selectedKdf(),
-      })
-    : bytes;
-  const over = uploadBytes > settings.maxUploadBytes;
-  setStatus(
-    $("size-meter"),
-    `${formatBytes(uploadBytes)} / ${formatBytes(settings.maxUploadBytes)}`,
-    over ? "error" : "",
-  );
+function uploadSize(body, name, kind, kdf) {
+  return kdf ? estimateEncryptedSize(body.size, {
+    name, type: body.type || "application/octet-stream", kind, kdf,
+  }) : body.size;
 }
 
-function setSelectedFile(file) {
-  droppedFile = file;
-  if (file) {
-    $("file-selected").textContent = `${file.name} (${formatBytes(file.size)})`;
-    if (nameAuto || !$("content-name").value.trim()) {
-      $("content-name").value = file.name;
-      nameAuto = true;
+function updateSizeMeter() {
+  const mode = publishForm.elements.mode.value;
+  const files = fileInput.files;
+  const kdf = isEncryptionEnabled() ? selectedKdf() : null;
+  const limit = settings.maxUploadBytes;
+  const list = $("selected-files");
+  list.hidden = mode !== "file" || files.length < 2;
+  list.replaceChildren();
+  if (!list.hidden) {
+    let total = 0;
+    let over = 0;
+    for (const file of files) {
+      const bytes = uploadSize(file, file.name, "file", kdf);
+      total += bytes;
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = file.name;
+      const size = document.createElement("span");
+      size.className = "meta";
+      size.textContent = formatBytes(bytes);
+      if (bytes > limit) {
+        over++;
+        setStatus(size, `${formatBytes(bytes)} · Over limit`, "error");
+      }
+      row.append(name, size);
+      list.append(row);
     }
-  } else {
-    $("file-selected").textContent = "Drop a file here or click to browse.";
+    $("file-selected").textContent = `${files.length} files · ${formatBytes(total)} total`;
+    setStatus($("size-meter"), `${formatBytes(limit)} per file${over ? ` · ${over} over limit` : ""}`, over ? "error" : "");
+    return;
   }
-  updateSizeMeter();
+  const text = mode === "text";
+  const body = text
+    ? { size: utf8Encoder.encode($("text-content").value).byteLength, type: "text/plain;charset=utf-8" }
+    : files[0];
+  const uploadBytes = body ? uploadSize(body, $("content-name").value.trim(), text ? "text" : "file", kdf) : 0;
+  setStatus(
+    $("size-meter"),
+    `${formatBytes(uploadBytes)} / ${formatBytes(limit)}`,
+    uploadBytes > limit ? "error" : "",
+  );
 }
 
 function updateMode() {
   const selected = publishForm.elements.mode.value;
   const isText = selected === "text";
+  const isZip = selected === "directory";
   $("text-panel").hidden = !isText;
   $("file-panel").hidden = isText;
-  fileInput.accept = selected === "directory" ? ".zip,application/zip" : "";
+  if (isZip && fileInput.files.length > 1) fileInput.value = "";
+  fileInput.multiple = !isZip;
+  fileInput.accept = isZip ? ".zip,application/zip" : "";
+  const file = fileInput.files[0];
+  $("content-name").closest(".name-field").hidden = !isText && fileInput.files.length > 1;
+  $("file-selected").textContent = file
+    ? `${file.name} (${formatBytes(file.size)})`
+    : isZip ? "Drop one ZIP archive here or browse." : "Drop one or more files here or browse.";
   if (isText && nameAuto) {
     $("content-name").value = "paste.txt";
-  } else if (!isText && currentFile() && nameAuto) {
-    $("content-name").value = currentFile().name;
+  } else if (!isText && file && nameAuto) {
+    $("content-name").value = file.name;
   }
-  if (selected === "directory" && !($("access-key").value && $("secret-key").value)) {
+  if (isZip && !($("access-key").value && $("secret-key").value)) {
     credentialsDetails.open = true;
   }
   updateAuthBadge();
@@ -329,18 +336,9 @@ $("text-content").addEventListener("keydown", (event) => {
 });
 
 fileInput.addEventListener("change", () => {
-  const file = fileInput.files[0] ?? null;
-  droppedFile = null;
-  if (file) {
-    $("file-selected").textContent = `${file.name} (${formatBytes(file.size)})`;
-    if (nameAuto || !$("content-name").value.trim()) {
-      $("content-name").value = file.name;
-      nameAuto = true;
-    }
-  } else {
-    $("file-selected").textContent = "Drop a file here or click to browse.";
-  }
-  updateSizeMeter();
+  if (fileInput.files.length > 1 || !$("content-name").value.trim()) nameAuto = true;
+  setStatus(publishStatus, "");
+  updateMode();
 });
 
 function setupDragDrop() {
@@ -351,7 +349,7 @@ function setupDragDrop() {
     fileDropzone.classList.remove("drag-over");
   };
   publishSection.addEventListener("dragenter", (event) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
+    if (publishButton.disabled || !event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
     depth += 1;
     clearHighlight();
@@ -360,7 +358,7 @@ function setupDragDrop() {
   publishSection.addEventListener("dragover", (event) => {
     if (!event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = "copy";
+    event.dataTransfer.dropEffect = publishButton.disabled ? "none" : "copy";
   });
   publishSection.addEventListener("dragleave", () => {
     depth = Math.max(0, depth - 1);
@@ -370,14 +368,18 @@ function setupDragDrop() {
     event.preventDefault();
     depth = 0;
     clearHighlight();
-    const file = event.dataTransfer?.files?.[0];
-    if (!file) return;
+    const files = event.dataTransfer?.files;
+    if (!files?.length || publishButton.disabled) return;
+    if (publishForm.elements.mode.value === "directory" && files.length > 1) {
+      setStatus(publishStatus, "Drop one ZIP archive or switch to File to upload multiple files.", "error");
+      return;
+    }
     if (publishForm.elements.mode.value === "text") {
       publishForm.elements.mode.value = "file";
     }
-    fileInput.value = "";
+    fileInput.files = files;
     nameAuto = true;
-    setSelectedFile(file);
+    setStatus(publishStatus, "");
     updateMode();
   });
 }
@@ -385,15 +387,16 @@ function setupDragDrop() {
 setupDragDrop();
 updateMode();
 
-function selectedBody() {
+function selectedItems() {
   const mode = publishForm.elements.mode.value;
+  const name = $("content-name").value.trim();
   if (mode === "text") {
     const value = $("text-content").value;
-    return { mode: "file", body: new Blob([value], { type: "text/plain;charset=utf-8" }) };
+    return [{ name, mode: "file", kind: "text", body: new Blob([value], { type: "text/plain;charset=utf-8" }) }];
   }
-  const file = currentFile();
-  if (!file) throw new Error(mode === "directory" ? "Choose a ZIP file." : "Choose a file.");
-  return { mode, body: file };
+  const files = fileInput.files;
+  if (!files.length) throw new Error(mode === "directory" ? "Choose a ZIP file." : "Choose a file.");
+  return Array.from(files, body => ({ mode, body, name: files.length > 1 ? body.name : name, kind: "file" }));
 }
 
 function credentials() {
@@ -663,7 +666,7 @@ function renderResult(result) {
   currentResult = result;
   currentSelection = undefined;
   activeShareButton = null;
-  resultSection.hidden = false;
+  resultSection.hidden = workbench.hidden;
   const isEncrypted = Boolean(result.encrypted);
   const kindBadge = $("result-kind");
   if (isEncrypted) {
@@ -804,108 +807,142 @@ $("copy-secret").addEventListener("click", async () => {
   }
 });
 
-function validatePlainName(name) {
-  if (!name || /^\.{1,2}$/.test(name) || /[\/\\\x00-\x1f\x7f\uD800-\uDFFF]/u.test(name)) {
-    throw new Error("Use a file name without path separators or control characters.");
+async function publishItem({ mode, body, name, kind }, options, status) {
+  const { config, creds, kdf, passphrase, includeSecretInUrl } = options;
+  const onProgress = (progress) => {
+    if (progress.phase === "init") {
+      setStatus(status, `Starting multipart upload (${progress.totalParts} parts)…`);
+    } else if (progress.phase === "uploading") {
+      setStatus(status, `Uploading parts ${progress.completedParts}/${progress.totalParts} (${formatBytes(progress.uploadedBytes)} / ${formatBytes(progress.totalBytes)}, ${progress.concurrency}×)…`);
+    } else if (progress.phase === "completing") {
+      setStatus(status, "Finalizing upload…");
+    }
+  };
+  if (!kdf) {
+    setStatus(status, "Publishing…");
+    return publish({ mode, body, name, credentials: creds, onProgress }, config);
   }
-  return name;
+  validateFileName(name);
+  if (uploadSize(body, name, kind, kdf) > config.maxUploadBytes) {
+    throw new Error("This encrypted upload exceeds the site size limit.");
+  }
+  setStatus(status, kdf === "passphrase" ? "Deriving key and encrypting…" : "Encrypting…");
+  const type = body.type || "application/octet-stream";
+  const encrypted = await encryptEnvelope(await body.arrayBuffer(), { name, type, kind, kdf, passphrase });
+  setStatus(status, "Publishing encrypted payload…");
+  const result = await publish({
+    mode: "file",
+    body: new Blob([encrypted.payload], { type: "application/octet-stream" }),
+    name: "encrypted.bin",
+    credentials: creds,
+    onProgress,
+  }, config);
+  result.encrypted = { kdf, secret: encrypted.secret, includeSecretInUrl, originalName: name };
+  return result;
+}
+
+async function publishBatch(items, options) {
+  const list = $("batch-results");
+  const rows = items.map(({ name }) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = name;
+    const status = document.createElement("span");
+    status.role = "status";
+    status.textContent = "Waiting";
+    row.append(label, status);
+    list.append(row);
+    return { row, status };
+  });
+  $("batch-panel").hidden = false;
+  let completed = 0;
+  let succeeded = 0;
+  let selectedButton;
+  const queue = items.entries();
+  async function worker() {
+    for (const [index, item] of queue) {
+      const { row, status } = rows[index];
+      let result;
+      try {
+        result = await publishItem(item, options, status);
+      } catch (error) {
+        setStatus(status, error.message, "error");
+      }
+      if (result) {
+        succeeded++;
+        setStatus(status, "Published", "success");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "button secondary compact";
+        button.textContent = "View result";
+        button.setAttribute("aria-label", `View result for ${item.name}`);
+        button.setAttribute("aria-pressed", "false");
+        const select = () => {
+          selectedButton?.setAttribute("aria-pressed", "false");
+          selectedButton = button;
+          button.setAttribute("aria-pressed", "true");
+          renderResult(result);
+        };
+        button.addEventListener("click", () => {
+          select();
+          resultSection.scrollIntoView({ block: "nearest" });
+        });
+        row.append(button);
+        if (!selectedButton) select();
+      }
+      completed++;
+      setStatus(publishStatus, `${completed} of ${items.length} finished`);
+    }
+  }
+  // Each worker holds at most one file through encryption and multipart upload.
+  await Promise.all([worker(), worker()]);
+  const failed = items.length - succeeded;
+  setStatus(publishStatus, `${succeeded} of ${items.length} published${failed ? ` · ${failed} failed` : ""}`, failed ? "error" : "success");
 }
 
 publishForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  publishButton.disabled = true;
-  publishForm.setAttribute("aria-busy", "true");
-  setStatus(publishStatus, "Publishing…");
+  if (publishButton.disabled) return;
+  currentResult = undefined;
+  currentSelection = undefined;
+  resultSection.hidden = true;
+  $("batch-panel").hidden = true;
+  $("batch-results").replaceChildren();
   try {
-    const uiMode = publishForm.elements.mode.value;
-    const body = selectedBody();
-    const creds = credentials();
-    const name = validatePlainName($("content-name").value.trim());
-
-    const reportProgress = (progress) => {
-      if (progress.phase === "init") {
-        setStatus(publishStatus, `Starting multipart upload (${progress.totalParts} parts)…`);
-      } else if (progress.phase === "uploading") {
-        setStatus(
-          publishStatus,
-          `Uploading parts ${progress.completedParts}/${progress.totalParts} (${formatBytes(progress.uploadedBytes)} / ${formatBytes(progress.totalBytes)}, ${progress.concurrency}×)…`,
-        );
-      } else if (progress.phase === "completing") {
-        setStatus(publishStatus, "Finalizing upload…");
-      }
+    const items = selectedItems();
+    const options = {
+      config: settings,
+      creds: credentials(),
+      kdf: isEncryptionEnabled() ? selectedKdf() : null,
+      passphrase: $("encrypt-passphrase").value,
+      includeSecretInUrl: publishForm.elements.keyDelivery.value === "url",
     };
-
-    let result;
-    if (isEncryptionEnabled()) {
-      const kdf = selectedKdf();
-      const passphrase = $("encrypt-passphrase").value;
-      if (kdf === "passphrase" && !passphrase) {
-        $("encrypt-passphrase").focus();
-        throw new Error("Enter a passphrase to encrypt this item.");
-      }
-      const originalKind = uiMode === "text" ? "text" : "file";
-      const originalType = body.body.type || "application/octet-stream";
-      const estimated = estimateEncryptedSize(body.body.size, {
-        name,
-        type: originalType,
-        kind: originalKind,
-        kdf,
-      });
-      if (estimated > settings.maxUploadBytes) {
-        throw new Error("This encrypted upload exceeds the site size limit.");
-      }
-      setStatus(publishStatus, kdf === "passphrase" ? "Deriving key and encrypting…" : "Encrypting…");
-      const plainBytes = await body.body.arrayBuffer();
-      const encrypted = await encryptEnvelope(plainBytes, {
-        name,
-        type: originalType,
-        kind: originalKind,
-        kdf,
-        passphrase,
-      });
-      setStatus(publishStatus, "Publishing encrypted payload…");
-      result = await publish(
-        {
-          mode: "file",
-          body: new Blob([encrypted.payload], { type: "application/octet-stream" }),
-          name: "encrypted.bin",
-          credentials: creds,
-          onProgress: reportProgress,
-        },
-        settings,
-      );
-      result.encrypted = {
-        kdf: encrypted.kdf,
-        secret: encrypted.secret,
-        includeSecretInUrl: publishForm.elements.keyDelivery.value === "url",
-        originalName: name,
-        originalType,
-        originalKind,
-        originalSize: plainBytes.byteLength,
-      };
-    } else {
-      result = await publish(
-        { ...body, name, credentials: creds, onProgress: reportProgress },
-        settings,
-      );
+    if (options.kdf === "passphrase" && !options.passphrase) {
+      $("encrypt-passphrase").focus();
+      throw new Error("Enter a passphrase to encrypt this item.");
     }
-
-    renderResult(result);
-    setStatus(
-      publishStatus,
-      result.encrypted
-        ? (creds ? "Encrypted and published with signed credentials." : "Encrypted and published anonymously.")
-        : (creds ? "Published with signed credentials." : "Published anonymously."),
-      "success",
-    );
-    resultSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    publishButton.disabled = true;
+    $("publish-inputs").disabled = true;
+    publishForm.setAttribute("aria-busy", "true");
+    if (items.length > 1) {
+      setStatus(publishStatus, `Publishing ${items.length} files…`);
+      await publishBatch(items, options);
+    } else {
+      const result = await publishItem(items[0], options, publishStatus);
+      renderResult(result);
+      const action = result.encrypted ? "Encrypted and published" : "Published";
+      setStatus(publishStatus, `${action} ${options.creds ? "with signed credentials" : "anonymously"}.`, "success");
+      resultSection.scrollIntoView({ block: "nearest" });
+    }
   } catch (error) {
     setStatus(publishStatus, error.message, "error");
     if (/credentials|Access key/i.test(error.message)) {
       credentialsDetails.open = true;
+      $("publish-inputs").disabled = false;
       ($("access-key").value ? $("secret-key") : $("access-key")).focus();
     }
   } finally {
+    $("publish-inputs").disabled = false;
     publishButton.disabled = false;
     publishForm.removeAttribute("aria-busy");
   }

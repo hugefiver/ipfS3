@@ -376,6 +376,12 @@ async function publishMultipart({
   }
 }
 
+export function validateFileName(name) {
+  if (!name || /^\.{1,2}$/.test(name) || /[\/\\\x00-\x1f\x7f\uD800-\uDFFF]/u.test(name)) {
+    throw new Error('Use a file name without path separators or control characters.');
+  }
+}
+
 export async function publish({ mode, body, name, credentials, onProgress }, config) {
   const { maxUploadBytes } = config;
   if (mode !== 'file' && mode !== 'directory') throw new Error('Choose file or directory publishing.');
@@ -385,9 +391,7 @@ export async function publish({ mode, body, name, credentials, onProgress }, con
   }
   if (!Number.isSafeInteger(maxUploadBytes) || maxUploadBytes < 1) throw new Error('Set a valid upload size limit.');
   if (body.size > maxUploadBytes) throw new Error('This upload exceeds the site size limit.');
-  if (!name || /^\.{1,2}$/.test(name) || /[\/\\\x00-\x1f\x7f\uD800-\uDFFF]/u.test(name)) {
-    throw new Error('Use a file name without path separators or control characters.');
-  }
+  validateFileName(name);
   const { endpoint: origin, bucket, region } = instanceTarget(config);
 
   const baseKey = `pastebin/${crypto.randomUUID()}/`;
