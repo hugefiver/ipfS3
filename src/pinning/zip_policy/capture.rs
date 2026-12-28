@@ -42,6 +42,13 @@ pub struct ZipCaptureContext<'a> {
     pub tags: &'a [ObjectTag],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ZipDestination {
+    pub(crate) bucket: String,
+    pub(crate) incarnation: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CaptureSemantics {
@@ -61,6 +68,8 @@ pub struct CapturedZipIntent {
     pub(super) contract: ZipContract,
     pub(super) semantics: CaptureSemantics,
     pub(super) bucket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) destination: Option<ZipDestination>,
     pub(super) source_key: String,
     pub(super) target_prefix: String,
     pub(super) controls: CapturedZipControls,
@@ -85,6 +94,7 @@ struct DecodedZipIntent {
     contract: ZipContract,
     semantics: CaptureSemantics,
     bucket: String,
+    destination: Option<ZipDestination>,
     source_key: String,
     target_prefix: String,
     controls: CapturedZipControls,
@@ -105,6 +115,7 @@ impl From<DecodedZipIntent> for CapturedZipIntent {
             contract: raw.contract,
             semantics: raw.semantics,
             bucket: raw.bucket,
+            destination: raw.destination,
             source_key: raw.source_key,
             target_prefix: raw.target_prefix,
             controls: raw.controls,
@@ -168,12 +179,15 @@ impl CapturedZipIntent {
             }
             _ => {}
         }
-        let mut intents = config.resolve_captured_leases(
+        let (bucket, key) = manual_scope(
             &self.bucket,
             &self.source_key,
-            true,
-            &self.source_decision,
-        )?;
+            self.destination(),
+            &self.target_prefix,
+            &self.source_decision.control,
+        );
+        let mut intents =
+            config.resolve_captured_leases(bucket, key, true, &self.source_decision)?;
         intents.retain(|intent| intent.source == LeaseSource::Manual);
         let names = intents
             .iter()
@@ -213,7 +227,7 @@ impl CapturedZipIntent {
         if self.controls.targets.extracted {
             for policy in self
                 .policy
-                .output_candidates(&self.bucket, &self.target_prefix)
+                .output_candidates(self.output_bucket(), &self.target_prefix)
             {
                 policy.ensure_durable()?;
             }
@@ -267,6 +281,13 @@ impl CapturedZipIntent {
     pub fn bucket(&self) -> &str {
         &self.bucket
     }
+    pub(crate) fn output_bucket(&self) -> &str {
+        self.destination()
+            .map_or(self.bucket(), |d| d.bucket.as_str())
+    }
+    pub(crate) fn destination(&self) -> Option<&ZipDestination> {
+        self.destination.as_ref()
+    }
     pub fn source_key(&self) -> &str {
         &self.source_key
     }
@@ -314,7 +335,7 @@ impl CapturedZipIntent {
                     if let Some(manifest) = manifest {
                         for file in &manifest.successful {
                             if let Some(policy) =
-                                self.policy.choose(&self.bucket, &file.object_key).0
+                                self.policy.choose(self.output_bucket(), &file.object_key).0
                                 && policy.policy.trigger == PolicyTrigger::Always
                                 && policy.available()
                             {
@@ -326,7 +347,7 @@ impl CapturedZipIntent {
                     } else {
                         for policy in self
                             .policy
-                            .output_candidates(&self.bucket, &self.target_prefix)
+                            .output_candidates(self.output_bucket(), &self.target_prefix)
                         {
                             providers
                                 .extend(policy.providers.iter().map(|provider| &provider.selected));
@@ -443,6 +464,16 @@ impl CapturedZipIntent {
             self.controls.publish_source || self.controls.publish_extracted,
             "ZIP capture needs_attention: no published output kind"
         );
+        if let Some(destination) = self.destination() {
+            ensure!(
+                self.semantics == CaptureSemantics::Current
+                    && self.controls.publish_extracted
+                    && !destination.bucket.is_empty()
+                    && destination.bucket != self.bucket
+                    && !destination.incarnation.is_empty(),
+                "ZIP capture needs_attention: invalid extraction bucket"
+            );
+        }
         ensure!(
             !self.controls.targets.source || self.controls.publish_source,
             "ZIP capture needs_attention: source target lacks a published source"
@@ -548,6 +579,37 @@ pub fn capture_zip_intent(
     parsed: &ParsedZipControls,
     origin: DecisionOrigin,
 ) -> anyhow::Result<CapturedZipIntent> {
+    capture_zip_intent_for_destination(config, zip, mode, context, parsed, origin, None)
+}
+
+fn manual_scope<'a>(
+    bucket: &'a str,
+    source_key: &'a str,
+    destination: Option<&'a ZipDestination>,
+    target_prefix: &'a str,
+    control: &PinControl,
+) -> (&'a str, &'a str) {
+    match (destination, control) {
+        (
+            Some(destination),
+            PinControl::Request {
+                content: ContentMode::Decompressed,
+                ..
+            },
+        ) => (&destination.bucket, target_prefix),
+        _ => (bucket, source_key),
+    }
+}
+
+pub(crate) fn capture_zip_intent_for_destination(
+    config: &ValidatedPinningConfig,
+    zip: &DecompressZipConfig,
+    mode: OptionalPinControlMode,
+    context: ZipCaptureContext<'_>,
+    parsed: &ParsedZipControls,
+    origin: DecisionOrigin,
+    destination: Option<ZipDestination>,
+) -> anyhow::Result<CapturedZipIntent> {
     let normalized = super::rules::normalized_for_zip(config)?;
     let config = normalized.as_ref();
     let control = PinControl::from_tags(context.tags)?;
@@ -564,7 +626,11 @@ pub fn capture_zip_intent(
     );
     let policy = ValidatedZipOutputRules::from_config(zip, config)?;
     let auto_pin_outputs = zip.auto_pin_outputs.unwrap_or(false);
-    let output_candidates = policy.output_candidates(context.bucket, context.target_prefix);
+    let destination = destination.filter(|d| d.bucket != context.bucket);
+    let output_bucket = destination
+        .as_ref()
+        .map_or(context.bucket, |d| d.bucket.as_str());
+    let output_candidates = policy.output_candidates(output_bucket, context.target_prefix);
     let permits_outputs = !output_candidates.is_empty();
     let (contract, controls) = match &parsed.options {
         ZipOptions::Legacy => (
@@ -613,11 +679,18 @@ pub fn capture_zip_intent(
         controls.publish_source || matches!(parsed.pin, PinControl::Absent),
         "manual pin control requires a published source"
     );
+    let (bucket, key) = manual_scope(
+        context.bucket,
+        context.source_key,
+        destination.as_ref(),
+        context.target_prefix,
+        &control,
+    );
     let mut source_decision = config.publication_decision(
         mode,
         &PublicationContext {
-            bucket: context.bucket,
-            key: context.source_key,
+            bucket,
+            key,
             tags: context.tags,
             is_decompress_zip: true,
         },
@@ -641,6 +714,7 @@ pub fn capture_zip_intent(
         contract,
         semantics: CaptureSemantics::Current,
         bucket: context.bucket.into(),
+        destination,
         source_key: context.source_key.into(),
         target_prefix: context.target_prefix.into(),
         controls,

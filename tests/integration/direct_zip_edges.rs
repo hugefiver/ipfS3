@@ -35,6 +35,12 @@ fn envelope(manifest: &[u8], zip: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn direct_zip_reuses_a_legacy_v0_source_and_rejects_directory_collisions() {
     let h = start_harness(scripted(&[], vec![])).await;
+    wiremock::Mock::given(wiremock::matchers::path("/api/v0/id"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(json!({"ID":"currentPeer"})),
+        )
+        .mount(&h.kubo)
+        .await;
     let v0 = IMPORT_TEST_CID_V0;
     let cid = cid::Cid::try_from(v0).unwrap();
     let canonical = cid::Cid::new_v1(cid.codec(), *cid.hash()).to_string();
@@ -136,12 +142,6 @@ async fn direct_zip_reuses_a_legacy_v0_source_and_rejects_directory_collisions()
             [node.into(), receipt.into(), spelling.into()])).await.unwrap();
         assert_eq!(updated.rows_affected(), 1);
     }
-    wiremock::Mock::given(wiremock::matchers::path("/api/v0/id"))
-        .respond_with(
-            wiremock::ResponseTemplate::new(200).set_body_json(json!({"ID":"currentPeer"})),
-        )
-        .mount(&h.kubo)
-        .await;
     let r = signed_put(
         &h,
         "copy",

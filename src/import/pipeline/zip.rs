@@ -92,6 +92,7 @@ pub(super) async fn execute_zip_job(
     if let Some(artifact) = recover_prepared_zip_import(
         state,
         job,
+        &capture,
         claim,
         cancellation,
         reporter,
@@ -103,7 +104,7 @@ pub(super) async fn execute_zip_job(
     }
     // Pending attempts may re-extract the immutable bound input, never replace it
     // with a fresh URL response. Prepared attempts have already returned above.
-    ownership::reset_extracted_targets_for_attempt(db, claim, &job.bucket, Utc::now())
+    ownership::reset_extracted_targets_for_attempt(db, claim, capture.output_bucket(), Utc::now())
         .await
         .map_err(|error| map_publication_error(error, cancellation))?;
     let artifact = if let Some(proof) = proof {
@@ -164,6 +165,7 @@ pub(super) async fn execute_zip_job(
     decompress_import_with_context(
         state,
         job,
+        capture,
         artifact.clone(),
         claim,
         cancellation,

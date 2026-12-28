@@ -155,9 +155,9 @@ async fn real_http_rejects_anonymous_form_before_any_body_arrives() {
 }
 
 #[tokio::test]
-async fn signed_conditions_rejected_before_guards_kubo_and_completion_xml() {
+async fn invalid_signed_conditions_rejected_before_guards_kubo_and_completion_xml() {
     let harness = cors::start_harness().await;
-    // A real custom POST still routes normally. Unsupported conditional writes
+    // A real custom POST still routes normally. Invalid conditional writes
     // must not supersede its live ownership claim even if they later fail.
     let imported = sigv4::send_sigv4(Method::POST, &harness.endpoint, &harness.bucket, "object", &[("ipfs3-import", "")],
         b"<IPFS3ImportRequest><CID>bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku</CID></IPFS3ImportRequest>".to_vec(),
@@ -176,13 +176,18 @@ async fn signed_conditions_rejected_before_guards_kubo_and_completion_xml() {
             vec![("uploadId", "absent"), ("decompress-zip", "expanded/")],
         ),
     ] {
-        for values in [
-            vec![("if-match", "\"cid\"")],
-            vec![("if-none-match", "*")],
+        let mut cases = vec![
             vec![("if-match", "")],
             vec![("if-none-match", "")],
             vec![("if-match", ""), ("if-none-match", "*")],
-        ] {
+            vec![("if-match", "\"cid\""), ("if-none-match", "*")],
+            vec![("if-match", "\"a\", \"b\"")],
+        ];
+        if query.iter().any(|(name, _)| *name == "decompress-zip") {
+            cases.push(vec![("if-match", "\"cid\"")]);
+            cases.push(vec![("if-none-match", "*")]);
+        }
+        for values in cases {
             let mut headers = HeaderMap::new();
             for (name, value) in values {
                 headers.insert(name, HeaderValue::from_str(value).unwrap());
@@ -258,7 +263,16 @@ async fn typed_conditions_cannot_bypass_raw_header_gate() {
             if_none_match: (!if_match).then_some(s3s::dto::ETagCondition::Any),
             ..Default::default()
         };
-        let error = object::put_object(&harness.state, dto_request(put))
+        let mut request = dto_request(put);
+        request.headers.insert(
+            if if_match {
+                "if-match"
+            } else {
+                "if-none-match"
+            },
+            HeaderValue::from_static("\"other\""),
+        );
+        let error = object::put_object(&harness.state, request)
             .await
             .unwrap_err();
         assert_eq!(error.code().as_str(), "InvalidRequest");
@@ -270,7 +284,15 @@ async fn typed_conditions_cannot_bypass_raw_header_gate() {
             if_none_match: (!if_match).then_some(s3s::dto::ETagCondition::Any),
             ..Default::default()
         };
-        let error = multipart::complete_multipart_upload(&harness.state, dto_request(complete))
+        let mut request = dto_request(complete);
+        let name = if if_match {
+            "if-match"
+        } else {
+            "if-none-match"
+        };
+        request.headers.append(name, HeaderValue::from_static("*"));
+        request.headers.append(name, HeaderValue::from_static("*"));
+        let error = multipart::complete_multipart_upload(&harness.state, request)
             .await
             .unwrap_err();
         assert_eq!(error.code().as_str(), "InvalidRequest");
@@ -279,13 +301,97 @@ async fn typed_conditions_cannot_bypass_raw_header_gate() {
 }
 
 #[tokio::test]
-async fn rejected_complete_preserves_parts_and_normal_mpu_still_completes() {
-    use ipfs_s3_gateway::store::entities::{multipart_part, multipart_upload};
+async fn signed_put_checks_legacy_etag_and_treats_current_marker_as_absent() {
+    use ipfs_s3_gateway::store::{bucket, object, object_version::BucketVersioningState};
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let harness = cors::start_harness().await;
+    let db = harness.state.store.db();
+    object::upsert(
+        db,
+        "legacy",
+        &harness.bucket,
+        "key",
+        "original",
+        3,
+        None,
+        "prior",
+        None,
+        false,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    Mock::given(path("/api/v0/add"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"Hash\":\"bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku\",\"Size\":\"3\"}\n"))
+        .mount(&harness.kubo).await;
+    let put = async |header: http::HeaderName, value: &'static str| {
+        sigv4::send_sigv4(
+            Method::PUT,
+            &harness.endpoint,
+            &harness.bucket,
+            "key",
+            &[],
+            b"abc".to_vec(),
+            HeaderMap::from_iter([(header, HeaderValue::from_static(value))]),
+            "test",
+        )
+        .await
+        .status()
+    };
+    use http::header::{IF_MATCH, IF_NONE_MATCH};
+    assert_eq!(
+        put(IF_MATCH, "W/\"prior\"").await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        put(IF_NONE_MATCH, "W/\"prior\"").await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        object::get_latest(db, &harness.bucket, "key")
+            .await
+            .unwrap()
+            .id,
+        "legacy"
+    );
+    assert_eq!(put(IF_MATCH, "\"prior\"").await, StatusCode::OK);
+    bucket::set_versioning_state(db, &harness.bucket, BucketVersioningState::Enabled)
+        .await
+        .unwrap();
+    let deleted = sigv4::send_sigv4(
+        Method::DELETE,
+        &harness.endpoint,
+        &harness.bucket,
+        "key",
+        &[],
+        vec![],
+        HeaderMap::new(),
+        "test",
+    )
+    .await;
+    assert!(deleted.status().is_success());
+    assert_eq!(put(IF_MATCH, "*").await, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(put(IF_NONE_MATCH, "*").await, StatusCode::OK);
+    assert_eq!(
+        put(IF_NONE_MATCH, "*").await,
+        StatusCode::PRECONDITION_FAILED
+    );
+}
+
+#[tokio::test]
+async fn rejected_complete_preserves_parts_for_conditional_retry() {
+    use ipfs_s3_gateway::store::{
+        entities::{multipart_part, multipart_upload},
+        object,
+    };
     use wiremock::{
         Mock, ResponseTemplate,
         matchers::{method, path},
     };
     let harness = cors::start_harness().await;
+    harness.publish_plain_object("mpu", "prior", 8).await;
     for (endpoint, response) in [
         ("/api/v0/add", "{\"Hash\":\"QmTestCid\",\"Size\":\"3\"}\n"),
         ("/api/v0/pin/add", "{\"Pins\":[\"QmTestCid\"]}"),
@@ -338,7 +444,6 @@ async fn rejected_complete_preserves_parts_and_normal_mpu_still_completes() {
         .all(harness.state.store.db())
         .await
         .unwrap();
-    let calls = harness.kubo_request_count().await;
     let rejected = sigv4::send_sigv4(
         Method::POST,
         &harness.endpoint,
@@ -350,15 +455,21 @@ async fn rejected_complete_preserves_parts_and_normal_mpu_still_completes() {
         "test",
     )
     .await;
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.status(), StatusCode::PRECONDITION_FAILED);
     assert!(
         rejected
             .text()
             .await
             .unwrap()
-            .contains("<Code>InvalidRequest</Code>")
+            .contains("<Code>PreconditionFailed</Code>")
     );
-    assert_eq!(harness.kubo_request_count().await, calls);
+    assert_eq!(
+        object::get_latest(harness.state.store.db(), &harness.bucket, "mpu")
+            .await
+            .unwrap()
+            .etag,
+        "prior"
+    );
     assert_eq!(
         multipart_upload::Entity::find()
             .all(harness.state.store.db())
@@ -380,7 +491,10 @@ async fn rejected_complete_preserves_parts_and_normal_mpu_still_completes() {
         "mpu",
         &[("uploadId", id)],
         complete,
-        HeaderMap::new(),
+        HeaderMap::from_iter([(
+            http::header::IF_MATCH,
+            HeaderValue::from_static("\"prior\""),
+        )]),
         "test",
     )
     .await;

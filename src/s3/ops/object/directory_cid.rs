@@ -60,12 +60,58 @@ pub(super) async fn snapshot(
     Vec<DirectoryFile>,
     HashMap<String, crate::residency::StorageClass>,
 )> {
+    let (rows, classes) =
+        readable_files(db, request.bucket, request.prefix, scope, MAX_FILES as u64).await?;
+    let mut builder = ListingPageBuilder::new(request.prefix, request.delimiter, request.max_keys);
+    let mut files = Vec::with_capacity(rows.len());
+    for row in rows {
+        files.push(DirectoryFile {
+            path: row.key[request.prefix.len()..].to_owned(),
+            cid: row.cid.clone(),
+        });
+        if !builder.is_truncated {
+            builder.push_row(row);
+        }
+    }
+    Ok((builder.finish(), files, classes))
+}
+
+pub(crate) async fn readable_files(
+    db: &impl ConnectionTrait,
+    bucket: &str,
+    prefix: &str,
+    scope: &Scope<'_>,
+    limit: u64,
+) -> S3Result<(
+    Vec<ListingObject>,
+    HashMap<String, crate::residency::StorageClass>,
+)> {
+    let result = current_files(db, bucket, prefix, scope, limit).await?;
+    if result.0.is_empty() {
+        return Err(s3s::s3_error!(
+            NoSuchKey,
+            "directory prefix has no current objects"
+        ));
+    }
+    Ok(result)
+}
+
+pub(crate) async fn current_files(
+    db: &impl ConnectionTrait,
+    bucket: &str,
+    prefix: &str,
+    scope: &Scope<'_>,
+    limit: u64,
+) -> S3Result<(
+    Vec<ListingObject>,
+    HashMap<String, crate::residency::StorageClass>,
+)> {
     let rows = crate::store::object::listing_query(
         db.get_database_backend(),
-        request.bucket,
-        Some(request.prefix),
+        bucket,
+        Some(prefix),
         None,
-        MAX_FILES as u64 + 1,
+        limit.saturating_add(1),
     )
     .column(object::Column::Encrypted)
     .column_as(
@@ -79,13 +125,7 @@ pub(super) async fn snapshot(
     .all(db)
     .await
     .map_err(AppError::from)?;
-    if rows.is_empty() {
-        return Err(s3s::s3_error!(
-            NoSuchKey,
-            "directory prefix has no current objects"
-        ));
-    }
-    if rows.len() > MAX_FILES {
+    if rows.len() as u64 > limit {
         return Err(s3s::s3_error!(
             InvalidRequest,
             "directory file limit exceeded"
@@ -123,18 +163,7 @@ pub(super) async fn snapshot(
             "directory contains cold content"
         ));
     }
-    let mut builder = ListingPageBuilder::new(request.prefix, request.delimiter, request.max_keys);
-    let mut files = Vec::with_capacity(rows.len());
-    for DirectoryObject { listing: row, .. } in rows {
-        files.push(DirectoryFile {
-            path: row.key[request.prefix.len()..].to_owned(),
-            cid: row.cid.clone(),
-        });
-        if !builder.is_truncated {
-            builder.push_row(row);
-        }
-    }
-    Ok((builder.finish(), files, classes))
+    Ok((rows.into_iter().map(|row| row.listing).collect(), classes))
 }
 
 async fn authorize_files(

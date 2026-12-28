@@ -55,11 +55,17 @@ pub(super) async fn active<C: ConnectionTrait>(
     filter: Condition,
     bucket_name: &str,
 ) -> AppResult<()> {
+    active_in_scope(txn, filter.add(import_job::Column::Bucket.eq(bucket_name))).await
+}
+
+pub(super) async fn active_in_scope<C: ConnectionTrait>(
+    txn: &C,
+    filter: Condition,
+) -> AppResult<()> {
     let mut query = import_job::Entity::find()
         .select_only()
         .column_as(Expr::value(1), "present")
-        .filter(filter)
-        .filter(import_job::Column::Bucket.eq(bucket_name));
+        .filter(filter);
     if txn.get_database_backend() == DatabaseBackend::Postgres {
         query = query.lock_exclusive();
     }
@@ -86,7 +92,7 @@ pub(super) async fn active_ids<C: ConnectionTrait>(
         ""
     };
     let rows = txn.query_all(Statement::from_sql_and_values(backend, format!(
-        "WITH candidates AS (SELECT id,{bytes} AS bytes FROM import_jobs WHERE bucket=$1 AND state IN ('queued','running') AND (CAST($2 AS TEXT) IS NULL OR id>$2) ORDER BY id LIMIT {OWNERSHIP_BATCH_SIZE}), sized AS (SELECT id,bytes,SUM(bytes+32) OVER(ORDER BY id) AS total,ROW_NUMBER() OVER(ORDER BY id) AS position FROM candidates) SELECT CASE WHEN p.bytes<=65536 THEN j.id END AS id FROM import_jobs j JOIN sized p ON p.id=j.id WHERE p.total<=1048576 OR p.position=1 ORDER BY j.id{lock}"),
+        "WITH candidates AS (SELECT id,{bytes} AS bytes FROM import_jobs WHERE (bucket=$1 OR id IN (SELECT job_id FROM import_prefix_claims WHERE bucket=$1)) AND state IN ('queued','running') AND (CAST($2 AS TEXT) IS NULL OR id>$2) ORDER BY id LIMIT {OWNERSHIP_BATCH_SIZE}), sized AS (SELECT id,bytes,SUM(bytes+32) OVER(ORDER BY id) AS total,ROW_NUMBER() OVER(ORDER BY id) AS position FROM candidates) SELECT CASE WHEN p.bytes<=65536 THEN j.id END AS id FROM import_jobs j JOIN sized p ON p.id=j.id WHERE p.total<=1048576 OR p.position=1 ORDER BY j.id{lock}"),
         [bucket.into(), after.map(str::to_owned).into()])).await?;
     rows.into_iter()
         .map(|row| row.try_get("", "id").map_err(Into::into))

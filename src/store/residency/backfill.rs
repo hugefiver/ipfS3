@@ -1,8 +1,8 @@
 use chrono::Duration;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Statement, TransactionError,
-    TransactionTrait, UpdateMany, sea_query::Expr,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryResult, QuerySelect, Statement,
+    TransactionError, TransactionTrait, UpdateMany, sea_query::Expr,
 };
 
 use crate::{
@@ -171,15 +171,7 @@ pub async fn pending_hot_residency_page<C: ConnectionTrait>(
         .await?;
     let items = rows
         .into_iter()
-        .map(|row| {
-            Ok(PendingHotResidency {
-                identity: VersionResidencyIdentity::new(
-                    row.try_get::<String>("", "version_row_id")?,
-                    row.try_get::<String>("", "object_id")?,
-                    row.try_get::<String>("", "cid")?,
-                ),
-            })
-        })
+        .map(decode_pending)
         .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
     let complete = items.len() < limit as usize;
     let next_cursor = if complete {
@@ -194,6 +186,54 @@ pub async fn pending_hot_residency_page<C: ConnectionTrait>(
         next_cursor,
         complete,
     })
+}
+
+fn decode_pending(row: QueryResult) -> Result<PendingHotResidency, sea_orm::DbErr> {
+    Ok(PendingHotResidency {
+        identity: VersionResidencyIdentity::new(
+            row.try_get::<String>("", "version_row_id")?,
+            row.try_get::<String>("", "object_id")?,
+            row.try_get::<String>("", "cid")?,
+        ),
+    })
+}
+
+/// Rotate by bucket independently of the global UUID scan, including empty buckets.
+pub(crate) async fn other_bucket_pending_hot(
+    db: &DatabaseConnection,
+    primary_version: &str,
+    after_bucket: &mut String,
+) -> AppResult<Vec<PendingHotResidency>> {
+    let backend = db.get_database_backend();
+    let bucket = db
+        .query_one(Statement::from_sql_and_values(
+            backend,
+            "SELECT name FROM buckets
+         WHERE name <> (SELECT bucket FROM object_versions WHERE id = $1)
+         ORDER BY (name > $2) DESC, name LIMIT 1",
+            [primary_version.into(), after_bucket.as_str().into()],
+        ))
+        .await?;
+    let Some(bucket) = bucket else {
+        return Ok(Vec::new());
+    };
+    *after_bucket = bucket.try_get("", "name")?;
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            backend,
+            "SELECT v.id AS version_row_id, o.id AS object_id, o.cid
+         FROM object_versions v JOIN objects o ON o.id = v.object_id
+         LEFT JOIN physical_residencies p ON p.tier = 'hot' AND p.cid = o.cid
+         WHERE v.bucket = $1 AND v.storage_tier = 'hot' AND v.kind = 'object'
+           AND (p.cid IS NULL OR p.verification_state IN ('pending', 'failed'))
+         ORDER BY v.key, v.sequence DESC LIMIT 8",
+            [after_bucket.as_str().into()],
+        ))
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(decode_pending)
+        .collect::<Result<_, _>>()?)
 }
 
 async fn active_claim_update<C: ConnectionTrait>(

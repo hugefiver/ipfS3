@@ -15,6 +15,7 @@ use ipfs_s3_gateway::{
         coordinator::normalize_validated_config,
         zip_policy::{ZipOutputRuleConfig, ZipRuleEffect},
     },
+    state::AppState,
     store::{
         self,
         entities::{
@@ -275,6 +276,146 @@ async fn source_and_entries_publish_separate_versions_with_real_source_receipt()
             .contains("<SourcePublished>true</SourcePublished>")
     );
     assert_eq!(harness.captured_add_file_bytes().len(), 3);
+}
+
+#[tokio::test]
+async fn signed_cross_bucket_v2_replays_after_restart_and_checks_destination_status_policy() {
+    use support::{
+        cors::{default_import_coordinator, start_gateway},
+        sigv4::send_sigv4,
+    };
+    const TARGET: &str = "ipfs3-zip-target-bucket";
+    let archive = legal_single_entry_zip();
+    let kubo = start_kubo_harness(KuboScript {
+        add_replies: vec![AddReply::Ok("QmStagedZip"), AddReply::Ok("QmExtracted")],
+        cat_bodies: HashMap::from([("QmStagedZip".into(), archive.clone())]),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path()
+            .join("zip.db")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    );
+    let mut original = None;
+    for restarted in [false, true] {
+        let policy = if restarted {
+            r#"[[auth.policy]]
+            effect = 'deny'
+            bucket = 'assets'
+            prefix = 'out/'
+            actions = ['GetDecompressZipStatus']"#
+        } else {
+            ""
+        };
+        let config: Config = toml::from_str(&format!(
+            r#"
+            [kubo]
+            rpc_url = {:?}
+            [storage]
+            database_url = {url:?}
+            [decompress_zip]
+            unixfs_directory_root = false
+            [[auth.policy]]
+            effect = 'allow'
+            bucket = 'assets'
+            prefix = 'out/'
+            actions = ['DecompressZip', 'GetDecompressZipStatus']
+            {policy}
+        "#,
+            kubo.server.uri()
+        ))
+        .unwrap();
+        let state = AppState::new(&config).await.unwrap();
+        let db = state.store.db();
+        if !restarted {
+            for name in ["archives", "assets", "alternate"] {
+                store::bucket::create(db, name, Some("test")).await.unwrap();
+            }
+            store::bucket::set_versioning_state(
+                db,
+                "archives",
+                store::object_version::BucketVersioningState::Enabled,
+            )
+            .await
+            .unwrap();
+        }
+        let server = start_gateway(state.clone(), default_import_coordinator()).await;
+        let send = async |target: &str| {
+            send_sigv4(
+                reqwest::Method::PUT,
+                &server.endpoint,
+                "archives",
+                OUTPUT,
+                &[("decompress-zip", "out/"), (TARGET, target)],
+                archive.clone(),
+                source_controls("split-v2", true, "none"),
+                "test",
+            )
+            .await
+        };
+        let response = send("assets").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+        let batch = response.headers()["x-ipfs-s3-zip-batch-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let version = response.headers()["x-amz-version-id"].clone();
+        let receipt = response.bytes().await.unwrap();
+        let status = send_sigv4(
+            reqwest::Method::GET,
+            &server.endpoint,
+            "archives",
+            OUTPUT,
+            &[("ipfs3-zip-batch", &batch)],
+            vec![],
+            HeaderMap::new(),
+            "test",
+        )
+        .await;
+        if restarted {
+            assert_eq!(status.status(), StatusCode::FORBIDDEN);
+            assert_eq!(Some((batch, version, receipt)), original);
+            assert_eq!(send("alternate").await.status(), StatusCode::CONFLICT);
+        } else {
+            assert_eq!(status.status(), StatusCode::OK);
+            assert_eq!(status.bytes().await.unwrap(), receipt);
+            original = Some((batch, version, receipt));
+        }
+        assert_eq!(
+            store::object::get_latest(db, "archives", OUTPUT)
+                .await
+                .unwrap()
+                .cid,
+            "QmStagedZip"
+        );
+        assert_eq!(
+            store::object::get_latest(db, "assets", OUTPUT)
+                .await
+                .unwrap()
+                .cid,
+            "QmExtracted"
+        );
+        assert_eq!(object_version::Entity::find().count(db).await.unwrap(), 2);
+    }
+    assert_eq!(
+        kubo.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/api/v0/add")
+            .count(),
+        2
+    );
 }
 
 async fn signed_zip(
@@ -826,12 +967,19 @@ async fn sigv4_valid_unsigned_v2_token_publishes_verified_body_and_replays_witho
 }
 
 #[tokio::test]
-async fn signed_v2_result_false_rejects_before_body_and_without_kubo_add() {
+async fn signed_v2_invalid_publication_controls_reject_before_body_and_without_kubo_add() {
     let harness = new_rejection_harness().await;
     reject_without_sending_body(
         &harness,
         "decompress-zip=out%2F&decompress-zip-result=false",
         controls("result-disabled"),
+        None,
+    )
+    .await;
+    reject_without_sending_body(
+        &harness,
+        "decompress-zip=out%2F&ipfs3-zip-target-bucket=assets",
+        source_controls("no-extraction", false, "none"),
         None,
     )
     .await;

@@ -13,6 +13,7 @@ use crate::{
     import::{ImportClaim, ImportFailure, SupersedeReason},
     pinning::decision::ExtensionDecision,
     pinning::tags::ZipRootCapture,
+    pinning::zip_policy::CapturedZipIntent,
     store::{
         entities::{
             bucket, import_destination, import_job, import_job_target, import_prefix_claim,
@@ -43,6 +44,7 @@ mod mutation_tests;
 
 mod job_queries;
 mod mutation_lease;
+mod outputs;
 use job_queries::find_job_for_update;
 pub use mutation_lease::{MutationLease, run_mutation};
 use mutation_lease::{
@@ -52,6 +54,7 @@ pub use mutation_lease::{release_standard_mutation, renew_standard_mutation};
 pub(crate) use mutation_lease::{
     renew_lifecycle_mutation_in_transaction, renew_standard_mutation_in_transaction,
 };
+pub(crate) use outputs::admit_zip_outputs_in_transaction;
 
 /// Long streaming requests renew every 30 seconds; a vanished process cannot
 /// block lifecycle for more than this database-clock lease interval.
@@ -110,19 +113,59 @@ pub async fn lock_bucket_for_ownership<C: ConnectionTrait>(
             return Ok(());
         }
     } else {
-        let updated = bucket::Entity::update_many()
-            .col_expr(
-                bucket::Column::CreatedAt,
-                Expr::col(bucket::Column::CreatedAt).into(),
-            )
-            .filter(bucket::Column::Name.eq(bucket_name))
-            .exec(txn)
-            .await?;
-        if updated.rows_affected == 1 {
-            return Ok(());
-        }
+        return touch_bucket(txn, bucket_name).await;
     }
     Err(AppError::NoSuchBucket(bucket_name.to_owned()))
+}
+
+async fn touch_bucket<C: ConnectionTrait>(txn: &C, bucket_name: &str) -> AppResult<()> {
+    let updated = bucket::Entity::update_many()
+        .col_expr(
+            bucket::Column::CreatedAt,
+            Expr::col(bucket::Column::CreatedAt).into(),
+        )
+        .filter(bucket::Column::Name.eq(bucket_name))
+        .exec(txn)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Err(AppError::NoSuchBucket(bucket_name.to_owned()));
+    }
+    Ok(())
+}
+
+// A prefix can own an output without writing its exact destination row. Advance
+// the locked bucket's MVCC version so a REPEATABLE READ publisher that took its
+// snapshot before the claim must retry instead of missing the prefix.
+async fn fence_new_prefix<C: ConnectionTrait>(txn: &C, bucket_name: &str) -> AppResult<()> {
+    if txn.get_database_backend() == DatabaseBackend::Postgres {
+        touch_bucket(txn, bucket_name).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_zip_buckets(
+    tx: &sea_orm::DatabaseTransaction,
+    intent: &CapturedZipIntent,
+) -> AppResult<()> {
+    for name in BTreeSet::from([intent.bucket(), intent.output_bucket()]) {
+        lock_bucket_for_ownership(tx, name).await?;
+    }
+    if let Some(destination) = intent.destination()
+        && tx
+            .query_one(Statement::from_sql_and_values(
+                tx.get_database_backend(),
+                "SELECT 1 FROM buckets WHERE name=$1 AND incarnation=$2",
+                [
+                    destination.bucket.as_str().into(),
+                    destination.incarnation.as_str().into(),
+                ],
+            ))
+            .await?
+            .is_none()
+    {
+        return Err(AppError::StaleContentMutation);
+    }
+    Ok(())
 }
 
 /// Background claims skip a locked PostgreSQL bucket; SQLite uses its single writer.
@@ -272,7 +315,11 @@ async fn submit_with_decision(
         let outcome = db
             .transaction(move |txn| {
                 Box::pin(async move {
-                    lock_bucket_for_ownership(txn, &request.bucket).await?;
+                    if let Some(intent) = &zip_intent {
+                        lock_zip_buckets(txn, intent).await?;
+                    } else {
+                        lock_bucket_for_ownership(txn, &request.bucket).await?;
+                    }
                     submit_decided_in_transaction(
                         txn,
                         request,
@@ -338,7 +385,8 @@ async fn submit_decided_in_transaction<C: ConnectionTrait>(
     )
     .await?;
     if let Some(prefix) = job.decompress_prefix.as_deref() {
-        install_prefix_claim(txn, &job.id, &job.bucket, prefix, now).await?;
+        let output = zip_intent.map_or(job.bucket.as_str(), CapturedZipIntent::output_bucket);
+        install_prefix_claim(txn, &job.id, output, prefix, now).await?;
     }
     Ok(SubmitImportOutcome::Created(job))
 }
@@ -412,6 +460,7 @@ pub async fn install_prefix_claim<C: ConnectionTrait>(
     .one(txn)
     .await?;
     if existing.is_none() {
+        fence_new_prefix(txn, bucket_name).await?;
         import_prefix_claim::Entity::insert(import_prefix_claim::ActiveModel {
             job_id: Set(job_id.to_owned()),
             bucket: Set(bucket_name.to_owned()),
@@ -1081,7 +1130,7 @@ pub(crate) async fn admit_content_mutation_in_transaction<C: ConnectionTrait>(
     .ok_or_else(|| AppError::Internal("content admission returned no mutation guard".to_owned()))
 }
 
-async fn admit_content_mutations_in_transaction<C: ConnectionTrait>(
+pub(crate) async fn admit_content_mutations_in_transaction<C: ConnectionTrait>(
     txn: &C,
     bucket_name: &str,
     keys: &BTreeSet<String>,
@@ -1151,7 +1200,7 @@ pub async fn admit_zip_outputs_without_source_in_transaction<C: ConnectionTrait>
     // Do not delegate the source check to the exact admission helper: a
     // superseded import releases *all* its targets and prefix claims, and an
     // invalidated prefix mutation clears its token at its anchor key.
-    check_zip_outputs_do_not_revoke_source(txn, bucket_name, source_key, keys).await?;
+    outputs::conflicts(txn, bucket_name, Some(source_key), keys).await?;
     admit_content_mutations_in_transaction(
         txn,
         bucket_name,
@@ -1179,7 +1228,7 @@ pub async fn admit_zip_v2_source_in_transaction<C: ConnectionTrait>(
     if source_key.is_empty() || mutation_id.is_empty() || output_keys.contains(source_key) {
         return Err(AppError::StaleContentMutation);
     }
-    check_zip_outputs_do_not_revoke_source(txn, bucket_name, source_key, output_keys).await?;
+    outputs::conflicts(txn, bucket_name, Some(source_key), output_keys).await?;
     let keys = BTreeSet::from([source_key.to_owned()]);
     let ids = BTreeMap::from([(source_key.to_owned(), mutation_id.to_owned())]);
     admit_content_mutations_in_transaction(
@@ -1364,7 +1413,7 @@ pub async fn renew_zip_v2_direct_group(
         return Ok(false);
     }
     let txn = db.begin().await?;
-    lock_bucket_for_ownership(&txn, &initial.bucket).await?;
+    initial.lock_buckets(&txn, false).await?;
     let row = execution::read(&txn, &claim.batch_id)
         .await?
         .ok_or(AppError::StaleContentMutation)?;
@@ -1376,7 +1425,8 @@ pub async fn renew_zip_v2_direct_group(
     {
         return Ok(false);
     }
-    let guards = execution::read_targets(&txn, claim).await;
+    let outputs = row.outputs()?;
+    let guards = execution::targets_for_outputs(&txn, claim, &outputs).await;
     let result = async {
         let source_enabled = if row.source == "mpu" {
             zip_v2_mpu_publish_source(&txn, &row).await?
@@ -1394,7 +1444,7 @@ pub async fn renew_zip_v2_direct_group(
             let source = zip_v2_source_guard_from_row(&row, &batch)?;
             renew_zip_v2_source_in_transaction(&txn, &source).await?;
         }
-        renew_zip_output_guards_in_transaction(&txn, &row.bucket, &row.source_key, &keys, &guards).await?;
+        renew_zip_outputs_in_transaction(&txn, &outputs.bucket, outputs.source_key, &keys, &guards).await?;
         let backend = txn.get_database_backend();
         let live = if backend == DatabaseBackend::Postgres { "lease_until>clock_timestamp()" } else { "julianday(lease_until)>julianday('now')" };
         let sql = format!("UPDATE zip_batches SET lease_until=$1,v2_updated_at=$2 WHERE id=$3 AND epoch=$4 AND worker=$5 AND v2_state='admitted' AND {live}");
@@ -1421,39 +1471,20 @@ pub async fn renew_zip_v2_direct_group(
     }
 }
 
-async fn check_zip_outputs_do_not_revoke_source<C: ConnectionTrait>(
+async fn check_jobs_do_not_revoke_source<C: ConnectionTrait>(
     txn: &C,
     bucket_name: &str,
     source_key: &str,
-    keys: &BTreeSet<String>,
+    affected_jobs: &BTreeSet<String>,
 ) -> AppResult<()> {
     let source_owner = find_destination_for_update(txn, bucket_name, source_key)
         .await?
         .and_then(|destination| destination.owner_job_id);
-    let mut affected_jobs = BTreeSet::new();
-    for key in keys {
-        if let Some(owner) = find_destination_for_update(txn, bucket_name, key)
-            .await?
-            .and_then(|destination| destination.owner_job_id)
-        {
-            affected_jobs.insert(owner);
-        }
-        let mut after = None;
-        loop {
-            let page =
-                prefix_owner_jobs_for_key(txn, bucket_name, key, after.as_deref(), None).await?;
-            let Some(last) = page.last().cloned() else {
-                break;
-            };
-            affected_jobs.extend(page);
-            after = Some(last);
-        }
-    }
     for job_id in affected_jobs {
         if source_owner.as_deref() == Some(job_id.as_str()) {
             return Err(AppError::StaleContentMutation);
         }
-        let job = find_job_for_update(txn, &job_id).await?;
+        let job = find_job_for_update(txn, job_id).await?;
         if job.as_ref().is_some_and(|job| {
             job.bucket == bucket_name
                 && job.key == source_key
@@ -1473,7 +1504,7 @@ async fn check_zip_outputs_do_not_revoke_source<C: ConnectionTrait>(
             return Err(AppError::StaleContentMutation);
         }
         let claims = import_prefix_claim::Entity::find()
-            .filter(import_prefix_claim::Column::JobId.eq(&job_id))
+            .filter(import_prefix_claim::Column::JobId.eq(job_id))
             .filter(import_prefix_claim::Column::Bucket.eq(bucket_name))
             .all(txn)
             .await?;
@@ -1485,39 +1516,6 @@ async fn check_zip_outputs_do_not_revoke_source<C: ConnectionTrait>(
         }
     }
 
-    // Same overlap predicate as invalidate_standard_mutations_in_order, but
-    // read *before* any supersede or invalidation. Include the guard's anchor:
-    // its prefix can cover outputs without covering its own key (the source).
-    let mut after_key: Option<String> = None;
-    loop {
-        let mut query = import_destination::Entity::find()
-            .filter(import_destination::Column::Bucket.eq(bucket_name))
-            .filter(import_destination::Column::MutationId.is_not_null())
-            .order_by_asc(import_destination::Column::Key)
-            .limit(OWNERSHIP_BATCH_SIZE);
-        if let Some(after_key) = after_key.as_deref() {
-            query = query.filter(import_destination::Column::Key.gt(after_key));
-        }
-        let active = if txn.get_database_backend() == DatabaseBackend::Postgres {
-            query.lock_exclusive().all(txn).await?
-        } else {
-            query.all(txn).await?
-        };
-        let Some(last_key) = active.last().map(|destination| destination.key.clone()) else {
-            break;
-        };
-        for destination in active {
-            let prefix = destination.mutation_prefix.as_deref();
-            if keys.iter().any(|key| {
-                key == &destination.key || prefix.is_some_and(|prefix| key.starts_with(prefix))
-            }) && (destination.key == source_key
-                || prefix.is_some_and(|prefix| source_key.starts_with(prefix)))
-            {
-                return Err(AppError::StaleContentMutation);
-            }
-        }
-        after_key = Some(last_key);
-    }
     Ok(())
 }
 
@@ -1621,15 +1619,28 @@ pub async fn fail_claimed(
 ) -> AppResult<()> {
     let claim = claim.clone();
     let bucket_name = bucket_name.to_owned();
+    // A cross-bucket prefix can also own exact output rows. Discover its
+    // bucket before the transaction so both locks precede the job row lock.
+    let output = import_prefix_claim::Entity::find()
+        .select_only()
+        .column(import_prefix_claim::Column::Bucket)
+        .filter(import_prefix_claim::Column::JobId.eq(&claim.job_id))
+        .into_tuple::<String>()
+        .one(db)
+        .await?;
     let failure = failure.clone();
     for retry in 0..=MAX_OWNERSHIP_TRANSACTION_RETRIES {
         let claim = claim.clone();
         let bucket_name = bucket_name.clone();
+        let output = output.clone();
         let failure = failure.clone();
         let outcome = db
             .transaction(move |txn| {
                 Box::pin(async move {
-                    lock_bucket_for_ownership(txn, &bucket_name).await?;
+                    let destination = output.as_deref().unwrap_or(&bucket_name);
+                    for name in BTreeSet::from([bucket_name.as_str(), destination]) {
+                        lock_bucket_for_ownership(txn, name).await?;
+                    }
                     verify_active_claim(txn, &claim, &bucket_name).await?;
                     let updated = import_job::Entity::update_many()
                         .col_expr(import_job::Column::State, Expr::value(STATE_FAILED))
@@ -1730,8 +1741,8 @@ pub(crate) async fn verify_publication_guard<C: ConnectionTrait>(
     archive_bucket: &str,
     publication_targets: &[(String, String)],
 ) -> AppResult<()> {
-    let expected = target_map(&guard.targets, archive_bucket)?;
-    let publication = publication_target_set(publication_targets, archive_bucket)?;
+    let expected = target_map(&guard.targets)?;
+    let publication = publication_targets.iter().cloned().collect::<BTreeSet<_>>();
     if expected.keys().cloned().collect::<BTreeSet<_>>() != publication {
         return Err(AppError::StaleImportOwnership);
     }
@@ -1815,13 +1826,22 @@ pub async fn verify_zip_output_guards_in_transaction<C: ConnectionTrait>(
     keys: &[String],
     guards: &[StandardMutationGuard],
 ) -> AppResult<()> {
+    verify_zip_outputs_in_transaction(txn, bucket_name, Some(source_key), keys, guards).await
+}
+
+pub(crate) async fn verify_zip_outputs_in_transaction<C: ConnectionTrait>(
+    txn: &C,
+    bucket_name: &str,
+    source_key: Option<&str>,
+    keys: &[String],
+    guards: &[StandardMutationGuard],
+) -> AppResult<()> {
     let expected = keys.iter().collect::<BTreeSet<_>>();
     if expected.len() != keys.len()
         || expected.len() != guards.len()
-        || keys.iter().any(|key| key == source_key)
+        || source_key.is_some_and(|source| keys.iter().any(|key| key == source))
         || guards.iter().any(|guard| {
             guard.bucket != bucket_name
-                || guard.key == source_key
                 || guard.mutation_prefix.is_some()
                 || !expected.contains(&guard.key)
         })
@@ -1849,7 +1869,17 @@ pub async fn renew_zip_output_guards_in_transaction<C: ConnectionTrait>(
     keys: &[String],
     guards: &[StandardMutationGuard],
 ) -> AppResult<()> {
-    verify_zip_output_guards_in_transaction(txn, bucket_name, source_key, keys, guards).await?;
+    renew_zip_outputs_in_transaction(txn, bucket_name, Some(source_key), keys, guards).await
+}
+
+pub(crate) async fn renew_zip_outputs_in_transaction<C: ConnectionTrait>(
+    txn: &C,
+    bucket_name: &str,
+    source_key: Option<&str>,
+    keys: &[String],
+    guards: &[StandardMutationGuard],
+) -> AppResult<()> {
+    verify_zip_outputs_in_transaction(txn, bucket_name, source_key, keys, guards).await?;
     for guard in guards {
         let until = crate::store::database_clock::database_now(txn).await?
             + chrono::Duration::seconds(STANDARD_MUTATION_LEASE_SECONDS);
@@ -1884,7 +1914,18 @@ pub async fn complete_zip_output_guards_in_transaction<C: ConnectionTrait>(
     guards: &[StandardMutationGuard],
     now: DateTime<Utc>,
 ) -> AppResult<()> {
-    verify_zip_output_guards_in_transaction(txn, bucket_name, source_key, keys, guards).await?;
+    complete_zip_outputs_in_transaction(txn, bucket_name, Some(source_key), keys, guards, now).await
+}
+
+pub(crate) async fn complete_zip_outputs_in_transaction<C: ConnectionTrait>(
+    txn: &C,
+    bucket_name: &str,
+    source_key: Option<&str>,
+    keys: &[String],
+    guards: &[StandardMutationGuard],
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    verify_zip_outputs_in_transaction(txn, bucket_name, source_key, keys, guards).await?;
     for guard in guards {
         complete_standard_mutation_in_transaction(txn, guard, now).await?;
     }
@@ -1950,9 +1991,10 @@ async fn clear_standard_mutation_in_transaction<C: ConnectionTrait>(
         .exec(txn)
         .await?;
     if deleted.rows_affected == 1 {
+        let output = crate::store::hot_unpin::zip_output_bucket(txn.get_database_backend());
         crate::store::hot_unpin::release_from(txn,
-            "SELECT b.bucket,m.cid FROM zip_batches b JOIN zip_manifest_entries m ON m.batch_id=b.id
-             WHERE b.id=$1 AND b.bucket=$2 AND b.archive_key=$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+            &format!("SELECT {output} AS bucket,m.cid FROM zip_batches b JOIN zip_manifest_entries m ON m.batch_id=b.id
+             WHERE b.id=$1 AND b.bucket=$2 AND b.archive_key=$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'"),
             vec![guard.mutation_id.as_str().into(),guard.bucket.as_str().into(),guard.key.as_str().into()]).await?;
     }
     Ok(cleared.rows_affected == 1)
@@ -2108,27 +2150,7 @@ async fn verify_extraction_claim<C: ConnectionTrait>(
     bucket_name: &str,
     key: &str,
 ) -> AppResult<()> {
-    verify_active_claim(txn, claim, bucket_name).await?;
-    let Some(prefix) = job_queries::prefix(txn, &claim.job_id).await? else {
-        return Ok(());
-    };
-    if !key.starts_with(&prefix) {
-        return Err(AppError::StaleImportOwnership);
-    }
-    let prefix_claim = import_prefix_claim::Entity::find_by_id((
-        claim.job_id.clone(),
-        bucket_name.to_owned(),
-        prefix,
-    ));
-    let prefix_claim = if txn.get_database_backend() == DatabaseBackend::Postgres {
-        prefix_claim.lock_exclusive().one(txn).await?
-    } else {
-        prefix_claim.one(txn).await?
-    };
-    if prefix_claim.is_none() {
-        return Err(AppError::StaleImportOwnership);
-    }
-    Ok(())
+    verify_output_claim(txn, claim, bucket_name, Some(key)).await
 }
 
 async fn verify_decompression_attempt<C: ConnectionTrait>(
@@ -2136,10 +2158,30 @@ async fn verify_decompression_attempt<C: ConnectionTrait>(
     claim: &ImportClaim,
     bucket_name: &str,
 ) -> AppResult<()> {
-    verify_active_claim(txn, claim, bucket_name).await?;
-    let prefix = job_queries::prefix(txn, &claim.job_id)
-        .await?
-        .ok_or(AppError::StaleImportOwnership)?;
+    verify_output_claim(txn, claim, bucket_name, None).await
+}
+
+async fn verify_output_claim<C: ConnectionTrait>(
+    txn: &C,
+    claim: &ImportClaim,
+    bucket_name: &str,
+    key: Option<&str>,
+) -> AppResult<()> {
+    // The job belongs to the archive. Its prefix claim binds the output bucket.
+    let scope = Condition::any()
+        .add(import_job::Column::Bucket.eq(bucket_name))
+        .add(import_job::Column::DecompressPrefix.is_not_null());
+    job_queries::active_in_scope(
+        txn,
+        active_claim_filter(claim, txn.get_database_backend()).add(scope),
+    )
+    .await?;
+    let Some(prefix) = job_queries::prefix(txn, &claim.job_id).await? else {
+        return key.map(|_| ()).ok_or(AppError::StaleImportOwnership);
+    };
+    if key.is_some_and(|key| !key.starts_with(&prefix)) {
+        return Err(AppError::StaleImportOwnership);
+    }
     let prefix_claim = import_prefix_claim::Entity::find_by_id((
         claim.job_id.clone(),
         bucket_name.to_owned(),
@@ -2237,13 +2279,17 @@ async fn upsert_standard_mutation<C: ConnectionTrait>(
     mutation_prefix: Option<&str>,
     now: DateTime<Utc>,
 ) -> AppResult<StandardMutationGuard> {
+    if mutation_prefix.is_some() {
+        fence_new_prefix(txn, bucket_name).await?;
+    }
     let generation = match existing {
         Some(destination) => {
+            let output = crate::store::hot_unpin::zip_output_bucket(txn.get_database_backend());
             crate::store::hot_unpin::release_from(txn,
-                "SELECT b.bucket,m.cid FROM standard_mutation_leases l JOIN zip_batches b
+                &format!("SELECT {output} AS bucket,m.cid FROM standard_mutation_leases l JOIN zip_batches b
                  ON b.id=l.mutation_id AND b.bucket=l.bucket AND b.archive_key=l.key
                  JOIN zip_manifest_entries m ON m.batch_id=b.id
-                 WHERE l.bucket=$1 AND l.key=$2 AND l.mutation_id<>$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+                 WHERE l.bucket=$1 AND l.key=$2 AND l.mutation_id<>$3 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'"),
                 vec![bucket_name.into(),key.into(),mutation_id.into()]).await?;
             let next = destination.generation.checked_add(1).ok_or_else(|| {
                 AppError::Internal("import destination generation exhausted".to_owned())
@@ -2753,13 +2799,10 @@ fn prefixes_overlap(left: &str, right: &str) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn target_map(
-    targets: &[ExpectedImportTarget],
-    archive_bucket: &str,
-) -> AppResult<BTreeMap<(String, String), i64>> {
+fn target_map(targets: &[ExpectedImportTarget]) -> AppResult<BTreeMap<(String, String), i64>> {
     let mut output = BTreeMap::new();
     for target in targets {
-        if target.bucket != archive_bucket || target.generation < 1 {
+        if target.generation < 1 {
             return Err(AppError::StaleImportOwnership);
         }
         let location = (target.bucket.clone(), target.key.clone());
@@ -2770,19 +2813,6 @@ fn target_map(
         }
     }
     Ok(output)
-}
-
-fn publication_target_set(
-    targets: &[(String, String)],
-    archive_bucket: &str,
-) -> AppResult<BTreeSet<(String, String)>> {
-    if targets
-        .iter()
-        .any(|(bucket_name, _)| bucket_name != archive_bucket)
-    {
-        return Err(AppError::StaleImportOwnership);
-    }
-    Ok(targets.iter().cloned().collect())
 }
 
 fn active_claim_filter(
@@ -2930,6 +2960,91 @@ mod tests {
             .pop()
             .unwrap()
             .claim
+    }
+
+    #[tokio::test]
+    async fn destination_prefix_owns_only_the_output_bucket_and_dies_with_it() {
+        use crate::{
+            config::{DecompressZipConfig, OptionalPinControlMode, PinningConfig},
+            pinning::{
+                config::ValidatedPinningConfig,
+                decision::DecisionOrigin,
+                zip_policy::{
+                    ZipCaptureContext, ZipDestination, capture_zip_intent_for_destination,
+                },
+            },
+            zip::options::parse_authenticated_zip_controls,
+        };
+        let db = setup().await;
+        store::bucket::create(&db, "assets", None).await.unwrap();
+        let incarnation = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT incarnation FROM buckets WHERE name='assets'",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "incarnation")
+            .unwrap();
+        let job_request = request("archive-job", "out/a", None, Some("out/"));
+        let controls = parse_authenticated_zip_controls(
+            &http::HeaderMap::new(),
+            &[
+                ("decompress-zip".into(), "out/".into()),
+                ("ipfs3-zip-target-bucket".into(), "assets".into()),
+            ],
+            &job_request.tags,
+            true,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let capture = capture_zip_intent_for_destination(
+            &ValidatedPinningConfig::from_raw(&PinningConfig::default(), |_| None).unwrap(),
+            &DecompressZipConfig::default(),
+            OptionalPinControlMode::Warn,
+            ZipCaptureContext {
+                bucket: "bucket",
+                source_key: "out/a",
+                target_prefix: "out/",
+                tags: &job_request.tags,
+            },
+            &controls,
+            DecisionOrigin::new("tenant", "archive-job"),
+            Some(ZipDestination {
+                bucket: "assets".into(),
+                incarnation,
+            }),
+        )
+        .unwrap();
+        submit_captured_zip(&db, job_request, capture.clone(), time(0))
+            .await
+            .unwrap();
+        let claim = claim_one(&db, "worker", time(1)).await;
+        assert!(matches!(
+            claim_extracted_target(&db, &claim, "bucket", "out/b", time(2)).await,
+            Err(AppError::StaleImportOwnership)
+        ));
+        claim_extracted_target(&db, &claim, "assets", "out/a", time(2))
+            .await
+            .unwrap();
+        reset_extracted_targets_for_attempt(&db, &claim, "assets", time(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            destination(&db, "out/a").await.owner_job_id.as_deref(),
+            Some("archive-job")
+        );
+        store::bucket::delete(&db, "assets").await.unwrap();
+        assert_eq!(job(&db, "archive-job").await.state, STATE_SUPERSEDED);
+        assert!(destination(&db, "out/a").await.owner_job_id.is_none());
+        store::bucket::create(&db, "assets", None).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        assert!(matches!(
+            lock_zip_buckets(&tx, &capture).await,
+            Err(AppError::StaleContentMutation)
+        ));
     }
 
     #[tokio::test]
@@ -3187,6 +3302,137 @@ mod tests {
         assert_eq!(
             (reowned.generation, reowned.owner_job_id.as_deref()),
             (4, Some("third"))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires IPFS_S3_TEST_POSTGRES_URL"]
+    async fn postgres_output_admission_retries_snapshots_older_than_prefix_claims() {
+        crate::baseline_postgres::with_schema(|db| async move {
+            store::run_migrations(&db).await.unwrap();
+            store::bucket::create(&db, "bucket", None).await.unwrap();
+            let snapshot =
+                || db.begin_with_config(Some(sea_orm::IsolationLevel::RepeatableRead), None);
+            // Establish the same snapshot as a publisher about to wait on the bucket lock.
+            let stale = snapshot().await.unwrap();
+            bucket::Entity::find().one(&stale).await.unwrap().unwrap();
+            let archive = admit_content_and_prefix_mutation(
+                &db,
+                "bucket",
+                "archive.zip",
+                "out/",
+                SupersedeReason::DecompressZip,
+                time(0),
+            )
+            .await
+            .unwrap();
+            let error = lock_bucket_for_ownership(&stale, "bucket")
+                .await
+                .unwrap_err();
+            assert!(is_retryable_transaction_conflict(&error));
+            stale.rollback().await.unwrap();
+
+            let stale = snapshot().await.unwrap();
+            bucket::Entity::find().one(&stale).await.unwrap().unwrap();
+            submit(
+                &db,
+                request("job", "import.zip", None, Some("files/")),
+                time(1),
+            )
+            .await
+            .unwrap();
+            let error = lock_bucket_for_ownership(&stale, "bucket")
+                .await
+                .unwrap_err();
+            assert!(is_retryable_transaction_conflict(&error));
+            stale.rollback().await.unwrap();
+
+            let fresh = snapshot().await.unwrap();
+            lock_bucket_for_ownership(&fresh, "bucket").await.unwrap();
+            let keys = BTreeSet::from(["out/x".to_owned(), "files/y".to_owned()]);
+            admit_zip_outputs_in_transaction(&fresh, "bucket", None, &keys, time(2))
+                .await
+                .unwrap();
+            fresh.commit().await.unwrap();
+            assert_eq!(job(&db, "job").await.state, STATE_SUPERSEDED);
+            assert!(matches!(
+                verify_standard_mutation_guard(&db, &archive, "bucket", &archive.key, &[]).await,
+                Err(AppError::StaleContentMutation)
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn output_admission_protects_source_and_fences_writers_across_chunks() {
+        let db = setup().await;
+        for (id, key, prefix) in [
+            ("last", "out/1000", None),
+            ("prefix", "archive-a", Some("out/000")),
+            ("literal", "archive-b", Some("out/0_1%")),
+        ] {
+            submit(&db, request(id, key, None, prefix), time(0))
+                .await
+                .unwrap();
+        }
+        let older = admit_content_mutation(
+            &db,
+            "bucket",
+            "out/0999",
+            None,
+            SupersedeReason::PutObject,
+            time(1),
+        )
+        .await
+        .unwrap();
+        let archive = admit_content_and_prefix_mutation(
+            &db,
+            "bucket",
+            "source.zip",
+            "out/090",
+            SupersedeReason::DecompressZip,
+            time(2),
+        )
+        .await
+        .unwrap();
+        let keys = (0..=1000).map(|i| format!("out/{i:04}")).collect();
+        let tx = db.begin().await.unwrap();
+        lock_bucket_for_ownership(&tx, "bucket").await.unwrap();
+        assert!(matches!(
+            admit_zip_outputs_in_transaction(&tx, "bucket", Some("source.zip"), &keys, time(3))
+                .await,
+            Err(AppError::StaleContentMutation)
+        ));
+        tx.rollback().await.unwrap();
+        let tx = db.begin().await.unwrap();
+        lock_bucket_for_ownership(&tx, "bucket").await.unwrap();
+        admit_zip_outputs_in_transaction(&tx, "bucket", None, &keys, time(4))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert_eq!(job(&db, "last").await.state, STATE_SUPERSEDED);
+        assert_eq!(job(&db, "prefix").await.state, STATE_SUPERSEDED);
+        assert_eq!(job(&db, "literal").await.state, STATE_QUEUED);
+        assert_eq!(destination(&db, "out/1000").await.generation, 2);
+        assert_eq!(destination(&db, "out/0000").await.generation, 1);
+        assert_eq!(
+            destination(&db, &older.key).await.generation,
+            older.expected_generation + 1
+        );
+        for guard in [older, archive] {
+            assert!(destination(&db, &guard.key).await.mutation_id.is_none());
+            assert!(matches!(
+                verify_standard_mutation_guard(&db, &guard, "bucket", &guard.key, &[]).await,
+                Err(AppError::StaleContentMutation)
+            ));
+        }
+        assert!(
+            standard_mutation_lease::Entity::find()
+                .one(&db)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

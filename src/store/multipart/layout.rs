@@ -31,6 +31,22 @@ pub(crate) fn bounds(
     total: u64,
     number: i32,
 ) -> AppResult<Option<(u64, u64, i32)>> {
+    let mut selected = None;
+    let count = visit(metadata, total, |current, start, end| {
+        if current == number {
+            selected = Some((start, end));
+        }
+    })?;
+    Ok(selected
+        .zip(count)
+        .map(|((start, end), count)| (start, end, count)))
+}
+
+pub(crate) fn visit(
+    metadata: Option<&Value>,
+    total: u64,
+    mut part_bounds: impl FnMut(i32, u64, u64),
+) -> AppResult<Option<i32>> {
     let Some(layout) = metadata.and_then(|value| value.get(KEY)) else {
         return Ok(None);
     };
@@ -38,7 +54,6 @@ pub(crate) fn bounds(
     if !(1..=10_000).contains(&parts.len()) {
         return Err(invalid());
     }
-    let mut selected = None;
     let mut previous = 0;
     let mut start = 0_u64;
     for (index, part) in parts.iter().enumerate() {
@@ -48,16 +63,14 @@ pub(crate) fn bounds(
             return Err(invalid());
         }
         let end = start.checked_add(size).ok_or_else(invalid)?;
-        if current == number {
-            selected = Some((start, end, parts.len() as i32));
-        }
+        part_bounds(current, start, end);
         previous = current;
         start = end;
     }
     if start != total {
         return Err(invalid());
     }
-    Ok(selected)
+    Ok(Some(parts.len() as i32))
 }
 
 #[cfg(test)]

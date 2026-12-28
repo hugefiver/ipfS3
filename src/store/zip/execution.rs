@@ -9,9 +9,13 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+mod tests;
+
 pub use super::ManifestItem;
 use crate::{
     error::{AppError, AppResult},
+    pinning::zip_policy::ZipDestination,
     store::{
         database_clock::database_now,
         import::ownership::{self, StandardMutationGuard},
@@ -59,6 +63,71 @@ pub struct Claim {
     pub batch_id: String,
     pub epoch: i64,
     pub worker: String,
+}
+
+// Target rows share the immutable execution capture. Old bare options and
+// pre-destination envelopes both refer to the archive bucket.
+#[derive(serde::Deserialize)]
+struct Envelope {
+    zip_intent: Option<IntentLocation>,
+}
+
+#[derive(serde::Deserialize)]
+struct IntentLocation {
+    destination: Option<ZipDestination>,
+}
+
+pub(in crate::store) struct Outputs<'a> {
+    pub bucket: String,
+    pub source_key: Option<&'a str>,
+}
+
+impl Snapshot {
+    pub(in crate::store) fn outputs(&self) -> AppResult<Outputs<'_>> {
+        let envelope: Envelope =
+            serde_json::from_str(&self.captured_options).map_err(|_| stale())?;
+        let bucket = envelope
+            .zip_intent
+            .and_then(|intent| intent.destination)
+            .map_or_else(|| self.bucket.clone(), |destination| destination.bucket);
+        Ok(Outputs {
+            source_key: (bucket == self.bucket).then_some(self.source_key.as_str()),
+            bucket,
+        })
+    }
+
+    pub(in crate::store) async fn lock_buckets(
+        &self,
+        tx: &DatabaseTransaction,
+        skip_busy: bool,
+    ) -> AppResult<bool> {
+        let output = self.outputs()?;
+        for bucket in BTreeSet::from([self.bucket.as_str(), output.bucket.as_str()]) {
+            if skip_busy && tx.get_database_backend() == DatabaseBackend::Postgres {
+                if !ownership::try_lock_bucket_for_ownership(tx, bucket).await?
+                    && (bucket == self.bucket
+                        || tx
+                            .query_one(Statement::from_sql_and_values(
+                                DatabaseBackend::Postgres,
+                                "SELECT 1 FROM buckets WHERE name=$1",
+                                [bucket.into()],
+                            ))
+                            .await?
+                            .is_some())
+                {
+                    return Ok(false);
+                }
+            } else {
+                match ownership::lock_bucket_for_ownership(tx, bucket).await {
+                    // Deletion removes the output tokens. Allow guard verification
+                    // to fence an admitted worker instead of leaving it due forever.
+                    Err(AppError::NoSuchBucket(_)) if bucket != self.bucket => (),
+                    result => result?,
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn invalid() -> AppError {
@@ -339,6 +408,14 @@ pub(in crate::store) async fn targets_for_snapshot<C: ConnectionTrait>(
     claim: &Claim,
     batch: &Snapshot,
 ) -> AppResult<Vec<StandardMutationGuard>> {
+    targets_for_outputs(db, claim, &batch.outputs()?).await
+}
+
+pub(in crate::store) async fn targets_for_outputs<C: ConnectionTrait>(
+    db: &C,
+    claim: &Claim,
+    outputs: &Outputs<'_>,
+) -> AppResult<Vec<StandardMutationGuard>> {
     let rows = db.query_all(statement(db,
         "SELECT object_key,mutation_id,expected_generation,epoch FROM zip_v2_targets WHERE batch_id=? ORDER BY object_key",
         "SELECT object_key,mutation_id,expected_generation,epoch FROM zip_v2_targets WHERE batch_id=$1 ORDER BY object_key",
@@ -350,7 +427,7 @@ pub(in crate::store) async fn targets_for_snapshot<C: ConnectionTrait>(
             return Err(stale());
         }
         guards.push(StandardMutationGuard {
-            bucket: batch.bucket.clone(),
+            bucket: outputs.bucket.clone(),
             key: row.try_get("", "object_key")?,
             mutation_id: row.try_get("", "mutation_id")?,
             expected_generation: row.try_get("", "expected_generation")?,
@@ -363,7 +440,9 @@ pub(in crate::store) async fn targets_for_snapshot<C: ConnectionTrait>(
         .collect::<BTreeSet<_>>();
     if actual.len() != guards.len()
         || actual != manifest_keys(db, &claim.batch_id).await?
-        || actual.contains(&batch.source_key)
+        || outputs
+            .source_key
+            .is_some_and(|source| actual.contains(source))
     {
         return Err(stale());
     }
@@ -380,12 +459,13 @@ pub async fn verify_in_transaction(
     if batch.state != "admitted" {
         return Err(stale());
     }
-    let guards = targets_for_snapshot(tx, claim, &batch).await?;
+    let outputs = batch.outputs()?;
+    let guards = targets_for_outputs(tx, claim, &outputs).await?;
     let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
-    ownership::verify_zip_output_guards_in_transaction(
+    ownership::verify_zip_outputs_in_transaction(
         tx,
-        &batch.bucket,
-        &batch.source_key,
+        &outputs.bucket,
+        outputs.source_key,
         &keys,
         &guards,
     )
@@ -395,7 +475,7 @@ pub async fn verify_in_transaction(
 
 fn output_keys(
     items: &[ManifestItem],
-    source_key: &str,
+    source_key: Option<&str>,
     mutation_ids: &BTreeMap<String, String>,
 ) -> AppResult<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
@@ -405,7 +485,7 @@ fn output_keys(
         } = item
             && (!required(object_key)
                 || !required(cid)
-                || object_key == source_key
+                || Some(object_key.as_str()) == source_key
                 || !keys.insert(object_key.clone()))
         {
             return Err(invalid());
@@ -421,7 +501,7 @@ fn output_keys(
     Ok(keys)
 }
 
-/// Call inside one short transaction AFTER lock_bucket_for_ownership. The
+/// Call inside one short transaction after locking the captured buckets. The
 /// source-safe admission, complete final manifest, guards and batch transition
 /// either commit together or all roll back. Do not commit after an error.
 pub async fn admit_manifest_in_transaction(
@@ -434,17 +514,31 @@ pub async fn admit_manifest_in_transaction(
     if batch.state != "pending" || batch.input_sha256.is_none() {
         return Err(stale());
     }
-    let keys = output_keys(items, &batch.source_key, mutation_ids)?;
+    let outputs = batch.outputs()?;
+    let keys = output_keys(items, outputs.source_key, mutation_ids)?;
     let now = database_now(tx).await?;
-    let guards = ownership::admit_zip_outputs_without_source_in_transaction(
-        tx,
-        &batch.bucket,
-        &batch.source_key,
-        &keys,
-        mutation_ids,
-        now,
-    )
-    .await?;
+    let guards = if let Some(source) = outputs.source_key {
+        ownership::admit_zip_outputs_without_source_in_transaction(
+            tx,
+            &outputs.bucket,
+            source,
+            &keys,
+            mutation_ids,
+            now,
+        )
+        .await?
+    } else {
+        ownership::admit_content_mutations_in_transaction(
+            tx,
+            &outputs.bucket,
+            &keys,
+            mutation_ids,
+            None,
+            crate::import::SupersedeReason::DecompressZip,
+            now,
+        )
+        .await?
+    };
     use sea_orm::sea_query::{Alias, Query};
     ManifestItem::prepare_manifest_in_transaction(tx, &claim.batch_id, items).await?;
     for chunk in guards.chunks(100) {
@@ -460,7 +554,7 @@ pub async fn admit_manifest_in_transaction(
             .map(Alias::new),
         );
         for guard in chunk {
-            if guard.mutation_prefix.is_some() || guard.key == batch.source_key {
+            if guard.mutation_prefix.is_some() || Some(guard.key.as_str()) == outputs.source_key {
                 return Err(stale());
             }
             insert.values_panic([
@@ -552,7 +646,7 @@ pub async fn claim(
     };
     let tx = db.begin().await?;
     let batch = if initial.source == "import" {
-        if !ownership::try_lock_bucket_for_ownership(&tx, &initial.bucket).await? {
+        if !initial.lock_buckets(&tx, true).await? {
             return Ok(None);
         }
         let backend = tx.get_database_backend();
@@ -567,7 +661,7 @@ pub async fn claim(
         let Some(row) = row else { return Ok(None) };
         decode(row)?
     } else {
-        ownership::lock_bucket_for_ownership(&tx, &initial.bucket).await?;
+        initial.lock_buckets(&tx, false).await?;
         read(&tx, id).await?.ok_or_else(stale)?
     };
     let now = database_now(&tx).await?;
@@ -586,17 +680,18 @@ pub async fn claim(
         worker: batch.worker.clone().unwrap_or_default(),
     };
     let mut surviving_guards = Vec::new();
+    let outputs = batch.outputs()?;
     if batch.state == "admitted" {
         // Verify against the old epoch before rotating any target. A prefix
         // takeover or even one missing guard permanently fences the batch.
-        let guards = read_targets(&tx, &old).await;
+        let guards = targets_for_outputs(&tx, &old, &outputs).await;
         let verified = match guards {
             Ok(guards) => {
                 let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
-                let verified = ownership::verify_zip_output_guards_in_transaction(
+                let verified = ownership::verify_zip_outputs_in_transaction(
                     &tx,
-                    &batch.bucket,
-                    &batch.source_key,
+                    &outputs.bucket,
+                    outputs.source_key,
                     &keys,
                     &guards,
                 )
@@ -637,10 +732,10 @@ pub async fn claim(
     }
     if !rotated.is_empty() {
         let keys = rotated.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
-        ownership::verify_zip_output_guards_in_transaction(
+        ownership::verify_zip_outputs_in_transaction(
             &tx,
-            &batch.bucket,
-            &batch.source_key,
+            &outputs.bucket,
+            outputs.source_key,
             &keys,
             &rotated,
         )
@@ -671,21 +766,22 @@ pub async fn renew(db: &DatabaseConnection, claim: &Claim, lease_seconds: i64) -
         return Ok(false);
     };
     let tx = db.begin().await?;
-    ownership::lock_bucket_for_ownership(&tx, &initial.bucket).await?;
+    initial.lock_buckets(&tx, false).await?;
     let batch = read(&tx, &claim.batch_id).await?.ok_or_else(stale)?;
     let now = database_now(&tx).await?;
     if !claim_matches(&batch, claim, now) {
         return Ok(false);
     }
     if batch.state == "admitted" {
-        let guards = targets_for_snapshot(&tx, claim, &batch).await;
+        let outputs = batch.outputs()?;
+        let guards = targets_for_outputs(&tx, claim, &outputs).await;
         let renewed = match guards {
             Ok(guards) => {
                 let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
-                ownership::renew_zip_output_guards_in_transaction(
+                ownership::renew_zip_outputs_in_transaction(
                     &tx,
-                    &batch.bucket,
-                    &batch.source_key,
+                    &outputs.bucket,
+                    outputs.source_key,
                     &keys,
                     &guards,
                 )
@@ -724,7 +820,7 @@ pub async fn fence_if_lost(db: &DatabaseConnection, claim: &Claim) -> AppResult<
         return Ok(false);
     };
     let tx = db.begin().await?;
-    ownership::lock_bucket_for_ownership(&tx, &initial.bucket).await?;
+    initial.lock_buckets(&tx, false).await?;
     let batch = read(&tx, &claim.batch_id).await?.ok_or_else(stale)?;
     if batch.epoch != claim.epoch
         || batch.worker.as_deref() != Some(&claim.worker)
@@ -732,14 +828,15 @@ pub async fn fence_if_lost(db: &DatabaseConnection, claim: &Claim) -> AppResult<
     {
         return Ok(false);
     }
-    let guards = targets_for_snapshot(&tx, claim, &batch).await;
+    let outputs = batch.outputs()?;
+    let guards = targets_for_outputs(&tx, claim, &outputs).await;
     let verified = match guards {
         Ok(guards) => {
             let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
-            ownership::verify_zip_output_guards_in_transaction(
+            ownership::verify_zip_outputs_in_transaction(
                 &tx,
-                &batch.bucket,
-                &batch.source_key,
+                &outputs.bucket,
+                outputs.source_key,
                 &keys,
                 &guards,
             )
@@ -772,7 +869,8 @@ pub async fn complete_in_transaction(
         return Err(invalid());
     }
     let batch = live(tx, claim).await?;
-    let guards = targets_for_snapshot(tx, claim, &batch).await?;
+    let outputs = batch.outputs()?;
+    let guards = targets_for_outputs(tx, claim, &outputs).await?;
     let keys = guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>();
     let now = database_now(tx).await?;
     let changed = tx.execute(statement(tx,
@@ -783,10 +881,10 @@ pub async fn complete_in_transaction(
         return Err(stale());
     }
     crate::store::hot_unpin::release_zip_execution(tx, &batch.id, false).await?;
-    ownership::complete_zip_output_guards_in_transaction(
+    ownership::complete_zip_outputs_in_transaction(
         tx,
-        &batch.bucket,
-        &batch.source_key,
+        &outputs.bucket,
+        outputs.source_key,
         &keys,
         &guards,
         now,
@@ -800,7 +898,7 @@ pub async fn complete_in_transaction(
 pub async fn complete(db: &DatabaseConnection, claim: &Claim, result: &str) -> AppResult<()> {
     let batch = read(db, &claim.batch_id).await?.ok_or_else(stale)?;
     let tx = db.begin().await?;
-    ownership::lock_bucket_for_ownership(&tx, &batch.bucket).await?;
+    batch.lock_buckets(&tx, false).await?;
     if let Err(error) = complete_in_transaction(&tx, claim, result).await {
         tx.rollback().await?;
         fence_if_lost(db, claim).await?;

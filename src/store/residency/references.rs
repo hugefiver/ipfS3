@@ -43,7 +43,7 @@ pub(crate) async fn apply_hot_publication_verification<C: ConnectionTrait>(
         ));
     }
 
-    store_hot_receipt(txn, cid, node_identity, receipt)
+    store_receipt(txn, KuboTier::Hot, cid, node_identity, receipt)
         .await
         .map(|_| ())
 }
@@ -377,29 +377,31 @@ pub async fn mark_hot_verified_in_transaction(
     if version.storage_tier != "hot" {
         return Err(corrupt("verification owner is no longer hot"));
     }
-    store_hot_receipt(txn, &identity.cid, node_identity, receipt).await
+    store_receipt(txn, KuboTier::Hot, &identity.cid, node_identity, receipt).await
 }
 
-async fn store_hot_receipt<C: ConnectionTrait>(
+pub(super) async fn store_receipt<C: ConnectionTrait>(
     txn: &C,
+    tier: KuboTier,
     cid: &str,
     node_identity: &str,
     receipt: &str,
 ) -> AppResult<bool> {
     let written = txn.execute(Statement::from_sql_and_values(txn.get_database_backend(),
         "INSERT INTO physical_residencies(tier,cid,node_identity,verification_state,verification_receipt,verified_at,created_at,updated_at)
-         VALUES ('hot',$1,$2,'verified',$3,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+         VALUES ($1,$2,$3,'verified',$4,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
          ON CONFLICT(tier,cid) DO UPDATE SET node_identity=excluded.node_identity,
             verification_state='verified', verification_receipt=excluded.verification_receipt,
             verified_at=excluded.verified_at, updated_at=excluded.updated_at
-         WHERE physical_residencies.verification_state IN ('pending','failed')", [cid.into(),node_identity.into(),receipt.into()])).await?;
+         WHERE physical_residencies.verification_state IN ('pending','failed')", [tier.as_db_str().into(),cid.into(),node_identity.into(),receipt.into()])).await?;
     if written.rows_affected() == 1 {
         return Ok(true);
     }
-    let existing = physical_residency::Entity::find_by_id(("hot".to_owned(), cid.to_owned()))
-        .one(txn)
-        .await?
-        .ok_or_else(|| corrupt("verification physical residency is missing"))?;
+    let existing =
+        physical_residency::Entity::find_by_id((tier.as_db_str().to_owned(), cid.to_owned()))
+            .one(txn)
+            .await?
+            .ok_or_else(|| corrupt("verification physical residency is missing"))?;
     if existing.verification_state == "verified"
         && existing.node_identity.as_deref() == Some(node_identity)
         && existing.verification_receipt.as_deref() == Some(receipt)

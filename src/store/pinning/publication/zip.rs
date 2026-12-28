@@ -20,6 +20,7 @@ mod execution;
 mod input;
 mod legacy;
 mod objects;
+pub(crate) mod sync;
 
 pub use execution::ZipExecutionSettlement;
 pub use input::{LegacyZipInputProof, bind_legacy_import_input, read_legacy_import_input};
@@ -131,18 +132,6 @@ pub(super) async fn publish_captured_zip_with_limits(
     unreachable!("ZIP retry loop always returns")
 }
 
-fn objects<'a>(
-    request: &'a CapturedZipPublication,
-    source: Option<&'a PublicationObject>,
-) -> Vec<&'a PublicationObject> {
-    let mut objects = source
-        .into_iter()
-        .chain(&request.successes)
-        .collect::<Vec<_>>();
-    objects.sort_by(|a, b| (&a.bucket, &a.key).cmp(&(&b.bucket, &b.key)));
-    objects
-}
-
 fn validate(request: &CapturedZipPublication) -> AppResult<()> {
     if request.batch_id.is_empty()
         || request.source.is_some() != request.capture.controls().publish_source
@@ -171,7 +160,7 @@ fn validate(request: &CapturedZipPublication) -> AppResult<()> {
         _ => return Err(invalid()),
     }
     if let Some(source) = &request.source {
-        if source.key != request.capture.source_key() {
+        if source.bucket != request.capture.bucket() || source.key != request.capture.source_key() {
             return Err(invalid());
         }
         request
@@ -183,14 +172,21 @@ fn validate(request: &CapturedZipPublication) -> AppResult<()> {
         return Err(invalid());
     }
     let mut ids = BTreeSet::new();
-    let mut objects_by_key = BTreeMap::new();
+    let mut outputs = BTreeMap::new();
+    for object in &request.successes {
+        if object.bucket != request.capture.output_bucket()
+            || (object.bucket == request.capture.bucket()
+                && object.key == request.capture.source_key())
+            || outputs.insert(&object.key, object).is_some()
+        {
+            return Err(invalid());
+        }
+    }
     for object in request.source.iter().chain(&request.successes) {
-        if object.bucket != request.capture.bucket()
-            || object.logical_size < 0
+        if object.logical_size < 0
             || object.cid.is_empty()
             || object.id.is_empty()
             || !ids.insert(&object.id)
-            || objects_by_key.insert(&object.key, object).is_some()
         {
             return Err(invalid());
         }
@@ -201,9 +197,8 @@ fn validate(request: &CapturedZipPublication) -> AppResult<()> {
     let mut paths = BTreeSet::new();
     for file in &request.manifest.successful {
         if !paths.insert(&file.relative_path)
-            || file.object_key == request.capture.source_key()
-            || objects_by_key
-                .get(&file.object_key)
+            || outputs
+                .remove(&file.object_key)
                 .is_none_or(|object| object.cid != file.cid || object.logical_size != file.size)
         {
             return Err(invalid());
@@ -221,8 +216,7 @@ pub(super) async fn publish_in_transaction(
     parts: Option<&crate::store::multipart::SelectedParts>,
 ) -> AppResult<Vec<(String, PublicationResult)>> {
     validate(request)?;
-    crate::store::import::ownership::lock_bucket_for_ownership(tx, request.capture.bucket())
-        .await?;
+    crate::store::import::ownership::lock_zip_buckets(tx, &request.capture).await?;
     // Admission readers below run only after the bucket write/fence, before any frontier locks.
     let (admission, mpu_source) = match &request.authority {
         ZipPublicationAuthority::Legacy(authority) => {
@@ -251,7 +245,6 @@ pub(super) async fn publish_in_transaction(
         _ => None,
     };
     let mut maintenance = PublicationLease::start(tx, maintained_guard, &request.batch_id).await?;
-    let state = crate::store::bucket::lock_versioning_state(tx, request.capture.bucket()).await?;
     maintenance.checkpoint(tx).await?;
     let batch_before = capture::verify_batch(tx, request).await?;
     if let storage::RootOutcome::Verified { claim, .. } = &request.root_outcome {
@@ -265,12 +258,10 @@ pub(super) async fn publish_in_transaction(
     }
 
     let now = crate::store::database_clock::database_now(tx).await?;
-    let ordered = objects(request, mpu_source.as_ref().or(request.source.as_ref()));
     let (results, bindings, leases) = objects::publish_objects(
         tx,
         request,
-        ordered,
-        state,
+        mpu_source.as_ref().or(request.source.as_ref()),
         now,
         &mut maintenance,
         selection,
@@ -295,6 +286,7 @@ pub(super) async fn publish_in_transaction(
     storage::publish_locked(
         tx,
         &batch_before,
+        request.capture.output_bucket(),
         &entries,
         &bindings,
         request.source.is_some(),

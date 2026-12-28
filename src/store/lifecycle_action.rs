@@ -76,6 +76,21 @@ pub fn idempotency_key(action: &NewLifecycleAction) -> AppResult<String> {
     Ok(validate_action(action)?.idempotency_key)
 }
 
+pub(crate) async fn action_succeeded<C: ConnectionTrait>(
+    db: &C,
+    action: &NewLifecycleAction,
+) -> AppResult<bool> {
+    Ok(lifecycle_action::Entity::find()
+        .select_only()
+        .column(lifecycle_action::Column::Id)
+        .filter(lifecycle_action::Column::IdempotencyKey.eq(idempotency_key(action)?))
+        .filter(lifecycle_action::Column::State.eq(STATE_SUCCEEDED))
+        .into_tuple::<String>()
+        .one(db)
+        .await?
+        .is_some())
+}
+
 /// Returns the canonical serialized identity used to derive an action's durable idempotency key.
 /// The version representation is the byte-for-byte Phase A representation.
 pub(crate) fn canonical_action_bytes(action: &NewLifecycleAction) -> AppResult<Vec<u8>> {

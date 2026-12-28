@@ -10,6 +10,7 @@ use crate::{
         execution_error::{ensure_active, map_publication_error, terminal_failure},
         pipeline::{ImportArtifact, JobCancellation},
     },
+    pinning::zip_policy::CapturedZipIntent,
     state::AppState,
     store::{
         entities::{import_job, import_job_target},
@@ -45,6 +46,7 @@ pub(crate) struct ZipPublicationEntry {
 }
 
 pub(crate) struct ZipPublicationData<'a> {
+    pub capture: CapturedZipIntent,
     pub entries: &'a [ZipPublicationEntry],
     pub records: &'a [ZipResultRecord],
     pub manifest: Option<&'a FinalZipManifest>,
@@ -60,12 +62,12 @@ pub(crate) async fn publish_zip_import(
     cancellation: &JobCancellation,
 ) -> Result<PublicationResult, ImportExecutionError> {
     let ZipPublicationData {
+        capture,
         entries,
         records,
         manifest,
     } = data;
     ensure_active(cancellation)?;
-    let capture = crate::import::zip_capture::legacy_capture(job)?;
     let metadata: serde_json::Value = serde_json::from_str(&job.metadata_json).map_err(|_| {
         terminal_failure(
             ImportFailureCode::PublicationFailed,
@@ -92,12 +94,13 @@ pub(crate) async fn publish_zip_import(
         None,
         now,
     );
+    let archive_id = archive_object.id.clone();
     let successes = entries
         .iter()
         .map(|entry| {
             PublicationObject::from_put(
                 uuid::Uuid::new_v4().to_string(),
-                &job.bucket,
+                capture.output_bucket(),
                 &entry.entry.key,
                 entry.entry.cid.clone(),
                 entry.entry.size,
@@ -173,7 +176,7 @@ pub(crate) async fn publish_zip_import(
     }
     published
         .into_iter()
-        .find(|(key, _)| key == &job.key)
+        .find(|(_, result)| result.object_id == archive_id)
         .map(|(_, result)| result)
         .ok_or_else(|| {
             terminal_failure(
@@ -253,13 +256,13 @@ async fn freeze_with_guard(
         .chain(
             data.entries
                 .iter()
-                .map(|e| (job.bucket.clone(), e.entry.key.clone())),
+                .map(|e| (e.target.bucket.clone(), e.entry.key.clone())),
         )
         .collect::<Vec<_>>();
     crate::store::zip::import_intake::freeze_legacy_manifest(
         state.store.db(),
         guard,
-        &job.bucket,
+        &data.capture,
         &locations,
         &manifest.manifest_items(),
         &json,
@@ -274,17 +277,18 @@ pub(crate) async fn freeze_zip_import(
     job: &import_job::Model,
     claim: &ImportClaim,
     artifact: &ImportArtifact,
-    data: ZipPublicationData<'_>,
+    data: &ZipPublicationData<'_>,
     cancellation: &JobCancellation,
 ) -> Result<ImportPublicationGuard, ImportExecutionError> {
     let guard = publication_guard(state, job, claim, data.entries, cancellation).await?;
-    freeze_with_guard(state, job, artifact, &data, &guard, cancellation).await?;
+    freeze_with_guard(state, job, artifact, data, &guard, cancellation).await?;
     Ok(guard)
 }
 
 pub(crate) async fn recover_prepared_zip_import(
     state: &AppState,
     job: &import_job::Model,
+    capture: &CapturedZipIntent,
     claim: &ImportClaim,
     cancellation: &JobCancellation,
     reporter: &crate::import::progress::ProgressReporter,
@@ -308,8 +312,9 @@ pub(crate) async fn recover_prepared_zip_import(
         .get("legacy_prepared_import")
         .ok_or_else(missing)?
         .to_string();
-    let recovered = prepared::PreparedImport::decode(&json)?.restore(job, claim)?;
+    let recovered = prepared::PreparedImport::decode(&json)?.restore(capture, claim)?;
     let data = ZipPublicationData {
+        capture: capture.clone(),
         entries: &recovered.entries,
         records: &recovered.records,
         manifest: Some(&recovered.manifest),

@@ -18,6 +18,60 @@ use wiremock::{
 
 const CID: &str = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
+#[tokio::test]
+async fn signed_read_preconditions_precede_range_and_body_reads() {
+    let harness = cors::start_harness().await;
+    harness.seed_plain_object("source", CID, b"old").await;
+    let request = |method, headers| {
+        sigv4::send_sigv4(
+            method,
+            &harness.endpoint,
+            &harness.bucket,
+            "source",
+            &[],
+            vec![],
+            headers,
+            "test",
+        )
+    };
+    let head = request(Method::HEAD, HeaderMap::new()).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let date = head.headers()["last-modified"].to_str().unwrap();
+    let tag = format!("\"{CID}\"");
+    let weak = format!("W/{tag}");
+    let old = "Wed, 21 Oct 2015 07:28:00 GMT";
+    for method in [Method::GET, Method::HEAD] {
+        for (name, value, expected) in [
+            ("if-match", weak.as_str(), StatusCode::PRECONDITION_FAILED),
+            ("if-unmodified-since", old, StatusCode::PRECONDITION_FAILED),
+            ("if-none-match", weak.as_str(), StatusCode::NOT_MODIFIED),
+            ("if-none-match", "*", StatusCode::NOT_MODIFIED),
+            ("if-modified-since", date, StatusCode::NOT_MODIFIED),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_str(value).unwrap());
+            headers.insert("range", HeaderValue::from_static("bytes=100-110"));
+            let response = request(method.clone(), headers).await;
+            assert_eq!(response.status(), expected, "{method} {name}");
+            if expected == StatusCode::NOT_MODIFIED {
+                assert_eq!(response.headers()["etag"], tag);
+                assert_eq!(response.headers()["last-modified"], date);
+                assert!(!response.headers().contains_key("content-length"));
+                assert!(response.bytes().await.unwrap().is_empty());
+            }
+        }
+    }
+    assert_eq!(harness.kubo_request_count().await, 0);
+    let mut headers = HeaderMap::new();
+    headers.insert("if-match", HeaderValue::from_str(&tag).unwrap());
+    headers.insert("if-unmodified-since", HeaderValue::from_static(old));
+    headers.insert("if-none-match", HeaderValue::from_static("\"other\""));
+    headers.insert("if-modified-since", HeaderValue::from_str(date).unwrap());
+    let response = request(Method::GET, headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"old");
+}
+
 struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {

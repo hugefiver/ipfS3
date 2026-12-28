@@ -71,10 +71,11 @@ pub(super) async fn verify_ownership(
     {
         return Err(invalid());
     }
-    ownership::verify_zip_output_guards_in_transaction(
+    let output_bucket = request.capture.output_bucket();
+    ownership::verify_zip_outputs_in_transaction(
         tx,
-        &snapshot.bucket,
-        &snapshot.source_key,
+        output_bucket,
+        (output_bucket == snapshot.bucket).then_some(snapshot.source_key.as_str()),
         &guards.iter().map(|g| g.key.clone()).collect::<Vec<_>>(),
         &guards,
     )

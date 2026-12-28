@@ -112,7 +112,7 @@ impl KuboClient {
     }
 
     /// Reuse requires a completely local DAG, including roots still waiting for a primary pin.
-    pub(crate) async fn has_local_reuse_file(&self, cid: &str, size: i64) -> AppResult<bool> {
+    pub(crate) async fn local_reuse_file_size(&self, cid: &str) -> AppResult<Option<i64>> {
         let mut url = reqwest::Url::parse(&format!("{}/api/v0/files/stat", self.base_url()))
             .map_err(|_| AppError::kubo_rpc_detail("invalid Kubo RPC URL"))?;
         url.query_pairs_mut()
@@ -122,7 +122,7 @@ impl KuboClient {
         let response = self.http().post(url).send().await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok(None);
         }
         if !status.is_success() {
             #[derive(Deserialize)]
@@ -137,7 +137,7 @@ impl KuboClient {
                     || message.contains("could not find")
                     || message.contains("no link named")
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             return Err(AppError::kubo_rpc_status(status));
@@ -157,11 +157,12 @@ impl KuboClient {
             .as_deref()
             != Some(cid)
             || stat.locality.with_locality != Some(true)
+            || stat.size < 0
         {
             return Err(AppError::kubo_rpc_detail("invalid local DAG stat response"));
         }
         // Kubo omits Local when some child blocks are unavailable.
-        Ok(stat.locality.local == Some(true) && stat.kind == "file" && stat.size == size)
+        Ok((stat.locality.local == Some(true) && stat.kind == "file").then_some(stat.size))
     }
 
     pub(super) async fn verify_complete_local_dag(
@@ -213,6 +214,13 @@ pub(crate) async fn bounded_control_json<T: DeserializeOwned>(
 pub(super) async fn bounded_response_json<T: DeserializeOwned>(
     response: reqwest::Response,
 ) -> AppResult<T> {
+    limited_response_json(response, MAX_VERIFICATION_RESPONSE_BYTES).await
+}
+
+pub(super) async fn limited_response_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> AppResult<T> {
     if response.headers().contains_key("x-stream-error") {
         return Err(AppError::kubo_rpc_detail(
             "Kubo local verification stream reported failure",
@@ -220,7 +228,7 @@ pub(super) async fn bounded_response_json<T: DeserializeOwned>(
     }
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_VERIFICATION_RESPONSE_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
     {
         return Err(AppError::kubo_rpc_detail(
             "Kubo local verification response exceeds limit",
@@ -235,7 +243,7 @@ pub(super) async fn bounded_response_json<T: DeserializeOwned>(
         })?;
         match frame.into_data() {
             Ok(data) => {
-                if bytes.len().saturating_add(data.len()) > MAX_VERIFICATION_RESPONSE_BYTES {
+                if bytes.len().saturating_add(data.len()) > limit {
                     return Err(AppError::kubo_rpc_detail(
                         "Kubo local verification response exceeds limit",
                     ));

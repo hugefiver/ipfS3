@@ -81,6 +81,13 @@ async fn download_redirect_uses_the_authorized_version_and_validates_range() {
 
     for (query, preference, range, status, code) in [
         (
+            &[version[0], ("response-content-type", "text/html")][..],
+            "require",
+            None,
+            StatusCode::NOT_ACCEPTABLE,
+            "NotAcceptable",
+        ),
+        (
             &[version[0], ("partNumber", "1")][..],
             "require",
             None,

@@ -99,7 +99,7 @@ pub(crate) async fn stage_legacy_input_metadata(
 pub(crate) async fn freeze_legacy_manifest(
     db: &DatabaseConnection,
     guard: &ownership::ImportPublicationGuard,
-    bucket: &str,
+    capture: &crate::pinning::zip_policy::CapturedZipIntent,
     locations: &[(String, String)],
     items: &[super::ManifestItem],
     prepared_json: &str,
@@ -112,7 +112,8 @@ pub(crate) async fn freeze_legacy_manifest(
         return Err(AppError::StaleContentMutation);
     }
     let tx = db.begin().await?;
-    ownership::lock_bucket_for_ownership(&tx, bucket).await?;
+    let bucket = capture.bucket();
+    ownership::lock_zip_buckets(&tx, capture).await?;
     ownership::verify_publication_guard(&tx, guard, bucket, locations).await?;
     let batch = super::lock_batch(&tx, &guard.job_id).await?;
     if batch.source != "import"
@@ -283,10 +284,10 @@ async fn existing<C: ConnectionTrait>(db: &C, req: &Request) -> AppResult<Option
     {
         return Err(conflict());
     }
-    status_from_row(row).map(Some)
+    status_from_row(row).map(|(status, _)| Some(status))
 }
 
-fn status_from_row(row: sea_orm::QueryResult) -> AppResult<Status> {
+fn status_from_row(row: sea_orm::QueryResult) -> AppResult<(Status, String)> {
     let id: String = row.try_get("", "batch_id")?;
     let captured: String = row.try_get("", "captured_options")?;
     let accepted_xml = accepted_receipt(&id, &captured)?;
@@ -313,15 +314,18 @@ fn status_from_row(row: sea_orm::QueryResult) -> AppResult<Status> {
     } else {
         None
     };
-    Ok(Status {
-        id,
-        state,
-        accepted_xml,
-        expected_sha256: row.try_get("", "expected_sha256")?,
-        measured_sha256: measured,
-        root_status: row.try_get("", "root_status")?,
-        published_source,
-    })
+    Ok((
+        Status {
+            id,
+            state,
+            accepted_xml,
+            expected_sha256: row.try_get("", "expected_sha256")?,
+            measured_sha256: measured,
+            root_status: row.try_get("", "root_status")?,
+            published_source,
+        },
+        captured,
+    ))
 }
 
 fn accepted_receipt(id: &str, captured: &str) -> AppResult<String> {
@@ -432,9 +436,21 @@ pub async fn read_for_path(
     bucket: &str,
     key: &str,
 ) -> AppResult<Option<Status>> {
+    Ok(read_for_path_with_capture(db, id, owner, bucket, key)
+        .await?
+        .map(|(status, _)| status))
+}
+
+pub(crate) async fn read_for_path_with_capture(
+    db: &DatabaseConnection,
+    id: &str,
+    owner: &str,
+    bucket: &str,
+    key: &str,
+) -> AppResult<Option<(Status, String)>> {
     let row = db.query_one(sql(db,
-        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.batch_id=? AND r.owner=? AND r.bucket=? AND r.source_key=?",
-        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id WHERE r.batch_id=$1 AND r.owner=$2 AND r.bucket=$3 AND r.source_key=$4",
+        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id AND e.source='import' AND e.owner=r.owner AND e.bucket=r.bucket AND e.archive_key=r.source_key WHERE r.batch_id=? AND r.owner=? AND r.bucket=? AND r.source_key=?",
+        "SELECT r.batch_id,r.expected_sha256,r.job_state,r.receipt_metadata,e.v2_state AS state,e.input_sha256,e.captured_options,CASE WHEN e.root_attached THEN e.root_status END AS root_status FROM zip_v2_import_requests r JOIN zip_batches e ON e.execution_id=r.batch_id AND e.source='import' AND e.owner=r.owner AND e.bucket=r.bucket AND e.archive_key=r.source_key WHERE r.batch_id=$1 AND r.owner=$2 AND r.bucket=$3 AND r.source_key=$4",
         vec![id.into(),owner.into(),bucket.into(),key.into()])).await?;
     row.map(status_from_row).transpose()
 }

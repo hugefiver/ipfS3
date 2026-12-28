@@ -79,6 +79,7 @@ pub enum RootOutcome {
 async fn bind_versions(
     tx: &DatabaseTransaction,
     batch: &zip_batch::Model,
+    output_bucket: &str,
     entries: &[zip_manifest_entry::Model],
     bindings: &[VersionBinding],
     mut maintenance: Option<&mut super::publication_lease::PublicationLease<'_>>,
@@ -150,9 +151,9 @@ async fn bind_versions(
                 return Err(stale());
             };
             if kind != "object"
-                || version_bucket != &batch.bucket
+                || version_bucket != output_bucket
                 || version_key != key
-                || object_bucket != &batch.bucket
+                || object_bucket != output_bucket
                 || object_key != key
                 || Some(cid.as_str()) != entry.cid.as_deref()
                 || Some(*size) != entry.size
@@ -618,9 +619,20 @@ pub async fn publish(
 ) -> AppResult<()> {
     let batch = super::batch::locked_open_batch(tx, id).await?;
     let entries = manifest::entries(tx, id).await?;
+    let options: serde_json::Value =
+        serde_json::from_str(&batch.captured_options).map_err(|_| invalid())?;
+    let capture = options.get("zip_intent").unwrap_or(&options);
+    let output_bucket = if capture.get("destination").is_some() {
+        crate::store::pinning::publication::decode_zip_capture_json(&batch.captured_options)?
+            .output_bucket()
+            .to_owned()
+    } else {
+        batch.bucket.clone()
+    };
     publish_locked(
         tx,
         &batch,
+        &output_bucket,
         &entries,
         bindings,
         source_published,
@@ -635,6 +647,7 @@ pub async fn publish(
 pub(crate) async fn publish_locked(
     tx: &DatabaseTransaction,
     batch: &zip_batch::Model,
+    output_bucket: &str,
     entries: &[zip_manifest_entry::Model],
     bindings: &[VersionBinding],
     source_published: bool,
@@ -649,8 +662,15 @@ pub(crate) async fn publish_locked(
         return Err(stale());
     }
     verify_archive_binding(tx, batch, terminal_result, source_published).await?;
-    let (successes, failures) =
-        bind_versions(tx, batch, entries, bindings, maintenance.as_deref_mut()).await?;
+    let (successes, failures) = bind_versions(
+        tx,
+        batch,
+        output_bucket,
+        entries,
+        bindings,
+        maintenance.as_deref_mut(),
+    )
+    .await?;
     if let Some(lease) = maintenance {
         lease.checkpoint(tx).await?;
     }
@@ -658,7 +678,7 @@ pub(crate) async fn publish_locked(
     if let Some(old) = batch.root_cid.as_deref()
         && Some(old) != cid.as_deref()
     {
-        crate::store::hot_unpin::enqueue(tx, &batch.bucket, old).await?;
+        crate::store::hot_unpin::enqueue(tx, output_bucket, old).await?;
     }
     use sea_orm::sea_query::Expr;
     let changed = zip_batch::Entity::update_many()
@@ -698,8 +718,8 @@ pub(crate) async fn publish_locked(
         "SELECT b.bucket,{input} AS cid FROM zip_batches b WHERE b.id=$1
          UNION ALL SELECT b.bucket,CAST($2 AS TEXT) FROM zip_batches b WHERE b.id=$1
          UNION ALL SELECT b.bucket,r.prepared_archive_cid FROM zip_mpu_replays r JOIN zip_batches b ON b.id=r.batch_id WHERE b.id=$1
-         UNION ALL SELECT b.bucket,m.cid FROM zip_manifest_entries m JOIN zip_batches b ON b.id=m.batch_id
-         WHERE b.id=$1 AND m.version_row_id IS NULL"), vec![batch.id.as_str().into(),archive.into()]).await?;
+         UNION ALL SELECT CAST($3 AS TEXT),m.cid FROM zip_manifest_entries m
+         WHERE m.batch_id=$1 AND m.version_row_id IS NULL"), vec![batch.id.as_str().into(),archive.into(),output_bucket.into()]).await?;
     Ok(())
 }
 

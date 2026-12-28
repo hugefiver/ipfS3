@@ -10,6 +10,7 @@ use crate::pinning::{
     config::{ProviderKind, ProviderLimitMap, ValidatedPinningConfig, ValidatedProvider},
     filebase::build_filebase,
     identity::ProviderIdentity,
+    ipfs_rpc::IpfsRpcProvider,
     noop::NoopProvider,
     pinata::build_pinata_with_options,
     policy::{LeaseIntent, PinPolicyEvaluator},
@@ -48,6 +49,7 @@ pub struct PinningCoordinator {
     zip_output_rules: ValidatedZipOutputRules,
     policy: PinPolicyEvaluator,
     providers: HashMap<String, Arc<dyn PinningProvider>>,
+    pub(super) kubo_backups: HashMap<String, Arc<IpfsRpcProvider>>,
     request_intervals: HashMap<String, Duration>,
     work_wake: watch::Sender<()>,
 }
@@ -207,6 +209,7 @@ impl PinningCoordinator {
         let config = normalize_validated_config(config)?;
         let zip_output_rules = ValidatedZipOutputRules::from_config(zip, &config)?;
         let mut providers: HashMap<String, Arc<dyn PinningProvider>> = HashMap::new();
+        let mut kubo_backups = HashMap::new();
         let mut request_intervals = HashMap::new();
 
         for provider in &config.providers {
@@ -227,7 +230,13 @@ impl PinningCoordinator {
             request_intervals.insert(name.clone(), min_request_interval);
             let implementation: Arc<dyn PinningProvider> = match provider.kind {
                 ProviderKind::Cluster => build_cluster_provider(provider, kubo.clone())?,
-                ProviderKind::IpfsRpc => Arc::new(build_rpc_provider(provider, kubo.clone())?),
+                ProviderKind::IpfsRpc => {
+                    let rpc = Arc::new(build_rpc_provider(provider, kubo.clone())?);
+                    if provider.limits.enabled {
+                        kubo_backups.insert(name.clone(), rpc.clone());
+                    }
+                    rpc
+                }
                 ProviderKind::Filebase if provider.rpc.is_some() => {
                     Arc::new(build_rpc_provider(provider, kubo.clone())?)
                 }
@@ -266,6 +275,7 @@ impl PinningCoordinator {
                 optional_control: mode,
             },
             providers,
+            kubo_backups,
             request_intervals,
             work_wake: watch::channel(()).0,
         }))

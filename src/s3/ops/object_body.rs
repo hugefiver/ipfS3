@@ -4,6 +4,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use s3s::{S3Result, dto::StreamingBlob};
 
+use super::object::on_read::Recovery;
 use crate::error::INTERNAL_STORAGE_BACKEND_ERROR;
 
 /// Hold only the final response byte until upstream clean EOF. Earlier bytes
@@ -13,12 +14,21 @@ use crate::error::INTERNAL_STORAGE_BACKEND_ERROR;
 pub(super) async fn finish_get_body(
     mut body: StreamingBlob,
     length: u64,
+    recovery: Option<Box<Recovery>>,
 ) -> S3Result<StreamingBlob> {
+    let finish = move |success: bool| {
+        if let Some(read) = recovery {
+            read.finish(success);
+        }
+    };
     if length == 0 {
         while let Some(chunk) = body.next().await {
             match chunk {
                 Ok(bytes) if bytes.is_empty() => {}
-                _ => {
+                other => {
+                    if !matches!(other, Err(error) if authentication_failure(&*error)) {
+                        finish(false);
+                    }
                     return Err(s3s::s3_error!(
                         InternalError,
                         "internal storage backend error"
@@ -26,6 +36,7 @@ pub(super) async fn finish_get_body(
                 }
             }
         }
+        finish(true);
         return Ok(StreamingBlob::from(s3s::Body::empty()));
     }
 
@@ -36,6 +47,9 @@ pub(super) async fn finish_get_body(
             let bytes = match chunk {
                 Ok(bytes) => bytes,
                 Err(error) => {
+                    if !authentication_failure(&*error) {
+                        finish(false);
+                    }
                     yield Err(match error.downcast::<std::io::Error>() {
                         Ok(error) => *error,
                         Err(error) => std::io::Error::other(error),
@@ -47,6 +61,7 @@ pub(super) async fn finish_get_body(
                 continue;
             }
             if bytes.len() as u64 > remaining {
+                finish(false);
                 yield Err(std::io::Error::other(INTERNAL_STORAGE_BACKEND_ERROR));
                 return;
             }
@@ -63,8 +78,10 @@ pub(super) async fn finish_get_body(
             }
         }
         if let Some(tail) = tail {
+            finish(true);
             yield Ok(tail);
         } else {
+            finish(false);
             yield Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 INTERNAL_STORAGE_BACKEND_ERROR,
@@ -72,4 +89,10 @@ pub(super) async fn finish_get_body(
         }
     };
     Ok(StreamingBlob::wrap(stream))
+}
+
+fn authentication_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }

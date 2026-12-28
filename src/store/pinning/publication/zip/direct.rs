@@ -5,7 +5,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseTransaction, IsolationLevel, TransactionTrait,
 };
 
-use super::{PinTargetSpec, PublicationObject, objects};
+use super::{PinTargetSpec, PublicationObject, objects, sync};
 use crate::{
     access,
     error::{AppError, AppResult},
@@ -17,8 +17,7 @@ use crate::{
     },
     state::AppState,
     store::{
-        object_version::PublicationResult,
-        pinning::{resources, tags},
+        object_version::PublicationResult, pinning::resources,
         zip::publication_lease::PublicationLease,
     },
     zip::batch::FinalZipManifest,
@@ -26,16 +25,33 @@ use crate::{
 
 pub(crate) mod reuse;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReuseSource<'a> {
+    Bucket(&'a str),
+    Local,
+    Network,
+}
+
 pub(crate) struct Destination<'a> {
     pub user: &'a str,
     pub bucket: &'a str,
     pub key: &'a str,
     pub zip_prefix: Option<&'a str>,
-    pub network_incarnation: Option<&'a str>,
+    pub cross_bucket_zip: bool,
+    pub incarnation: &'a str,
+    pub reuse_source: ReuseSource<'a>,
     pub tags: &'a [ObjectTag],
+    pub sync: Option<&'a sync::Batch>,
 }
 
 impl Destination<'_> {
+    fn tags_for(&self, key: &str) -> &[ObjectTag] {
+        match self.sync {
+            Some(batch) => batch.files[key].tags.as_deref().unwrap_or_default(),
+            None => self.tags,
+        }
+    }
+
     pub(crate) fn authorize(&self, scope: &Scope<'_>, output: Option<&str>) -> AppResult<()> {
         let allows = |action, resource| {
             scope.allows(&Context {
@@ -47,7 +63,7 @@ impl Destination<'_> {
             })
         };
         let allowed = match (self.zip_prefix, output) {
-            (Some(_), Some(key)) if key == self.key => {
+            (Some(_), Some(key)) if !self.cross_bucket_zip && key == self.key => {
                 return Err(AppError::InvalidArgument(
                     "ZIP output collides with the source key".into(),
                 ));
@@ -59,8 +75,15 @@ impl Destination<'_> {
             (Some(prefix), None) => allows(Action::DecompressZip, Resource::Prefix(prefix)),
             (None, _) => {
                 allows(Action::PutObject, Resource::Object(self.key))
-                    && (self.network_incarnation.is_none()
-                        || allows(Action::ReuseNetworkCid, Resource::Object(self.key)))
+                    && match self.reuse_source {
+                        ReuseSource::Bucket(_) => true,
+                        ReuseSource::Local => {
+                            allows(Action::ImportObject, Resource::Object(self.key))
+                        }
+                        ReuseSource::Network => {
+                            allows(Action::ReuseNetworkCid, Resource::Object(self.key))
+                        }
+                    }
             }
         };
         if allowed {
@@ -74,6 +97,8 @@ impl Destination<'_> {
 pub(crate) struct Published {
     pub versions: Vec<(String, PublicationResult)>,
     pub warning: Option<WarningCode>,
+    pub unchanged: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 pub(crate) async fn publish(
@@ -83,7 +108,11 @@ pub(crate) async fn publish(
     manifest: &FinalZipManifest,
     hits: &reuse::Reusable,
 ) -> AppResult<Published> {
-    if state.pinning.effective_config().primary_pin_mode != crate::config::PrimaryPinMode::Async {
+    if dest.reuse_source == ReuseSource::Local {
+        crate::kubo::pin::pin_local_root(&state.kubo, &objects[0].cid).await?;
+    } else if state.pinning.effective_config().primary_pin_mode
+        != crate::config::PrimaryPinMode::Async
+    {
         let roots = objects
             .iter()
             .map(|object| object.cid.as_str())
@@ -139,50 +168,59 @@ async fn write(
     crate::store::import::ownership::lock_bucket_for_ownership(tx, dest.bucket).await?;
     let (scope, incarnation) =
         access::put_bucket_scope(state, tx, Some(dest.user), dest.bucket).await?;
-    if let Some(expected) = dest.network_incarnation
-        && incarnation.as_deref() != Some(expected)
-    {
+    if incarnation.as_deref() != Some(dest.incarnation) {
         return Err(AppError::StaleContentMutation);
     }
-    dest.authorize(&scope, None)?;
-    for object in files {
-        dest.authorize(&scope, Some(&object.key))?;
-    }
-    hits.reauthorize(tx, dest.bucket, &scope).await?;
     let mut ordered: Vec<_> = files.iter().collect();
+    let (unchanged, skipped) = if let Some(batch) = dest.sync {
+        let selection = batch.select(tx, dest.bucket, &scope).await?;
+        batch.check_conflicts(&selection)?;
+        ordered.retain(|o| selection.writes.contains(&o.key));
+        // A previously unchanged or skipped key now needs content we did not prepare.
+        if ordered.len() != selection.writes.len() {
+            return Err(AppError::StaleContentMutation);
+        }
+        let skipped = if batch.conflict == sync::Conflict::Skip {
+            selection.conflicts
+        } else {
+            Vec::new()
+        };
+        (selection.unchanged, skipped)
+    } else {
+        dest.authorize(&scope, None)?;
+        for object in files {
+            dest.authorize(&scope, Some(&object.key))?;
+        }
+        (Vec::new(), Vec::new())
+    };
+    if ordered.is_empty() && dest.sync.is_some() {
+        return Ok((
+            Published {
+                versions: Vec::new(),
+                unchanged,
+                skipped,
+                warning: None,
+            },
+            false,
+        ));
+    }
+    if let ReuseSource::Bucket(bucket) = dest.reuse_source {
+        let source_scope = if bucket == dest.bucket {
+            scope
+        } else {
+            access::bucket_scope(state, tx, Some(dest.user), bucket).await?
+        };
+        hits.reauthorize(tx, bucket, &source_scope).await?;
+    }
     ordered.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let now = crate::store::database_clock::database_now(tx).await?;
     let keys = ordered
         .iter()
         .map(|o| o.key.clone())
         .collect::<BTreeSet<_>>();
-    let guards = if dest.zip_prefix.is_some() {
-        let ids = ordered
-            .iter()
-            .map(|o| (o.key.clone(), o.id.clone()))
-            .collect();
-        ownership::admit_zip_outputs_without_source_in_transaction(
-            tx,
-            dest.bucket,
-            dest.key,
-            &keys,
-            &ids,
-            now,
-        )
-        .await?
-    } else {
-        vec![
-            ownership::admit_content_mutation_in_transaction(
-                tx,
-                dest.bucket,
-                dest.key,
-                None,
-                crate::import::SupersedeReason::PutObject,
-                now,
-            )
-            .await?,
-        ]
-    };
+    let source = (dest.zip_prefix.is_some() && !dest.cross_bucket_zip && dest.sync.is_none())
+        .then_some(dest.key);
+    ownership::admit_zip_outputs_in_transaction(tx, dest.bucket, source, &keys, now).await?;
     let versioning = crate::store::bucket::lock_versioning_state(tx, dest.bucket).await?;
     let mut maintenance = PublicationLease::start(tx, None, "").await?;
     let rows = objects::write_set(
@@ -198,8 +236,8 @@ async fn write(
     let mut decisions = Vec::with_capacity(files.len());
     let mut leases = Vec::new();
     let mut warning = None;
-    for (bound, guard) in rows.outputs.into_iter().zip(&guards) {
-        let origin = DecisionOrigin::new(dest.user, &guard.mutation_id);
+    for bound in rows.outputs {
+        let origin = DecisionOrigin::new(dest.user, &bound.object_id);
         let (policy, decision) = if dest.zip_prefix.is_some() {
             let lease = if state
                 .pinning
@@ -233,7 +271,7 @@ async fn write(
                 PublicationContext {
                     bucket: dest.bucket,
                     key: &bound.key,
-                    tags: dest.tags,
+                    tags: dest.tags_for(&bound.key),
                     is_decompress_zip: false,
                 },
                 origin,
@@ -260,32 +298,43 @@ async fn write(
         &mut maintenance,
     )
     .await?;
-    if !dest.tags.is_empty() {
-        tags::replace_object_tags(tx, &files[0].id, dest.tags).await?;
+    let tags = rows
+        .results
+        .iter()
+        .flat_map(|(key, result)| {
+            dest.tags_for(key)
+                .iter()
+                .map(move |tag| (&result.object_id, tag))
+        })
+        .collect::<Vec<_>>();
+    for chunk in tags.chunks(300) {
+        use crate::store::entities::object_tag;
+        use sea_orm::{EntityTrait, Set};
+        object_tag::Entity::insert_many(chunk.iter().map(|&(id, tag)| object_tag::ActiveModel {
+            object_id: Set(id.clone()),
+            key: Set(tag.key.clone()),
+            value: Set(tag.value.clone()),
+        }))
+        .exec_without_returning(tx)
+        .await?;
     }
     resources::attach_many(tx, &leases, state.pinning.provider_limits(), now).await?;
-    if state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Async {
-        let roots: Vec<_> = files.iter().map(|file| file.cid.as_str()).collect();
+    if dest.reuse_source != ReuseSource::Local
+        && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Async
+    {
+        let roots: Vec<_> = files
+            .iter()
+            .filter(|file| keys.contains(&file.key))
+            .map(|file| file.cid.as_str())
+            .collect();
         crate::store::primary_pins::enqueue(tx, &roots).await?;
-    }
-    if dest.zip_prefix.is_some() {
-        let keys: Vec<_> = keys.into_iter().collect();
-        ownership::complete_zip_output_guards_in_transaction(
-            tx,
-            dest.bucket,
-            dest.key,
-            &keys,
-            &guards,
-            now,
-        )
-        .await?;
-    } else {
-        ownership::complete_standard_mutation_in_transaction(tx, &guards[0], now).await?;
     }
     Ok((
         Published {
             versions: rows.results,
             warning,
+            unchanged,
+            skipped,
         },
         !leases.is_empty(),
     ))

@@ -14,15 +14,18 @@ pub(crate) async fn cancel_exact_incomplete_upload_in_transaction(
     target: &MultipartUploadTargetIdentity,
 ) -> AppResult<AbortExactIncompleteUploadResult> {
     let backend = tx.get_database_backend();
+    let output = hot_unpin::zip_output_bucket(backend);
     // Deleting the upload clears active_upload_id via the FK.
     let intake = tx
         .query_one(Statement::from_sql_and_values(
             backend,
-            "SELECT i.owner,i.token FROM zip_v2_mpu_intakes i
-             JOIN zip_v2_executions e ON e.id=i.execution_id AND e.source='mpu' AND e.owner=i.owner
-               AND e.token=i.token AND e.bucket=i.bucket AND e.source_key=i.archive_key
+            format!(
+                "SELECT i.owner,i.token,{output} AS output_bucket FROM zip_v2_mpu_intakes i
+             JOIN zip_v2_executions b ON b.id=i.execution_id AND b.source='mpu' AND b.owner=i.owner
+               AND b.token=i.token AND b.bucket=i.bucket AND b.source_key=i.archive_key
              WHERE i.active_upload_id=$1 AND i.execution_id=i.original_upload_id
-               AND i.bucket=$2 AND i.archive_key=$3 AND e.state IN ('pending','admitted','fenced')",
+               AND i.bucket=$2 AND i.archive_key=$3 AND b.state IN ('pending','admitted','fenced')"
+            ),
             [
                 target.upload_id.as_str().into(),
                 target.bucket.as_str().into(),
@@ -56,6 +59,7 @@ pub(crate) async fn cancel_exact_incomplete_upload_in_transaction(
     };
     let owner: String = intake.try_get("", "owner")?;
     let token: String = intake.try_get("", "token")?;
+    let output_bucket: String = intake.try_get("", "output_bucket")?;
     let mirror = tx
         .query_one(Statement::from_sql_and_values(
             backend,
@@ -82,12 +86,7 @@ pub(crate) async fn cancel_exact_incomplete_upload_in_transaction(
         ))
         .await?;
         if let Some(cid) = mirror.try_get::<Option<String>>("", "root_cid")? {
-            hot_unpin::release_from(
-                tx,
-                "SELECT b.bucket,$1 AS cid FROM zip_batches b WHERE b.id=$2",
-                vec![cid.into(), id.into()],
-            )
-            .await?;
+            hot_unpin::enqueue(tx, &output_bucket, &cid).await?;
         }
         let identity: String = mirror.try_get("", "input_identity")?;
         if identity != "pending" {
@@ -113,12 +112,12 @@ pub(crate) async fn cancel_exact_incomplete_upload_in_transaction(
         "UPDATE import_destinations SET mutation_id=NULL,mutation_prefix=NULL,updated_at=$1
          WHERE bucket=$2 AND owner_job_id IS NULL AND (key,mutation_id,generation) IN
            (SELECT object_key,mutation_id,expected_generation FROM zip_v2_targets WHERE batch_id=$3)",
-        [now.into(), target.bucket.as_str().into(), id.into()],
+        [now.into(), output_bucket.as_str().into(), id.into()],
     )).await?;
     tx.execute(Statement::from_sql_and_values(backend,
         "DELETE FROM standard_mutation_leases WHERE bucket=$1 AND (key,mutation_id,generation) IN
            (SELECT object_key,mutation_id,expected_generation FROM zip_v2_targets WHERE batch_id=$2)",
-        [target.bucket.as_str().into(), id.into()],
+        [output_bucket.into(), id.into()],
     )).await?;
     Ok(result)
 }

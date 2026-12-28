@@ -1330,6 +1330,31 @@ async fn legacy_sse_c_wrong_key_or_size_mismatch_never_claims() {
     let wrong_key =
         signed_get_with_headers(&harness, "legacy-wrong-key.bin", sse_c_headers_for([8; 32])).await;
     assert_s3_error(wrong_key, StatusCode::FORBIDDEN, "AccessDenied", "").await;
+    let repair = send_sigv4(
+        reqwest::Method::GET,
+        &harness.endpoint,
+        &harness.bucket,
+        "legacy-wrong-key.bin",
+        &[("ipfs3-on-read", "repair")],
+        Vec::new(),
+        sse_c_headers_for([8; 32]),
+        "test",
+    )
+    .await;
+    assert_s3_error(repair, StatusCode::FORBIDDEN, "AccessDenied", "").await;
+    let requests = harness.kubo.received_requests().await.unwrap();
+    let cats: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/api/v0/cat")
+        .collect();
+    assert_eq!(cats.len(), 2);
+    assert!(
+        cats[1]
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "offline" && v == "true")
+    );
+    assert!(!requests.iter().any(|r| r.url.path() == "/api/v0/pin/add"));
     let wrong_size = signed_head_with_headers(
         &harness,
         "legacy-wrong-size.bin",

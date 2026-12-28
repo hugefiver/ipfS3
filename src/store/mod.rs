@@ -10,15 +10,18 @@ pub mod lifecycle_action;
 pub mod lifecycle_config;
 pub mod lifecycle_scan;
 pub mod lifecycle_transition;
+pub(crate) mod manifest;
 pub mod migrations;
 pub mod multipart;
 pub mod object;
 pub mod object_version;
 pub mod pinning;
 pub mod primary_pins;
+mod recovery_tasks;
 pub mod residency;
 pub mod zip;
 
+pub(crate) use recovery_tasks::RecoveryTasks;
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
 /// Busy timeout applied to every SQLite connection. Without it, a concurrent
@@ -67,6 +70,7 @@ pub struct Store {
     db: DatabaseConnection,
     sqlite_put: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     participant: Option<std::sync::Arc<crate::maintenance::Participant>>,
+    recovery: std::sync::Arc<RecoveryTasks>,
     pub(crate) cors_absence: std::sync::Arc<crate::cors::absence::AbsenceCache>,
 }
 
@@ -77,6 +81,7 @@ impl Store {
                 .then(Default::default),
             db,
             participant: None,
+            recovery: Default::default(),
             cors_absence: Default::default(),
         }
     }
@@ -85,6 +90,7 @@ impl Store {
         &mut self,
     ) -> crate::error::AppResult<std::sync::Arc<crate::maintenance::Participant>> {
         let participant = crate::maintenance::Participant::join(self.db.clone()).await?;
+        self.recovery = participant.recovery.clone();
         self.participant = Some(participant.clone());
         Ok(participant)
     }

@@ -18,7 +18,7 @@ use crate::{
     residency::model::StorageClass,
     store::{
         entities::object_version,
-        lifecycle_action::{idempotency_key, insert_idempotent},
+        lifecycle_action::{action_succeeded, insert_idempotent},
         lifecycle_scan::scan_candidate_page,
         object_version::{BucketVersioningState, PublicVersionId, VersionKind},
         pinning::tags::list_object_tags,
@@ -80,6 +80,34 @@ pub fn next_utc_midnight_after_full_days(
 pub fn evaluate_candidate(
     context: &LifecycleEvaluationContext<'_>,
 ) -> AppResult<Option<NewLifecycleAction>> {
+    Ok(ranked_proposals(context)?
+        .next()
+        .map(|proposal| proposal.action))
+}
+
+/// Promotion restores STANDARD without changing the version or its lifecycle age.
+/// Only a success for this exact transition discharges its priority over a marker.
+pub(super) async fn effective_winner<C: ConnectionTrait>(
+    db: &C,
+    context: &LifecycleEvaluationContext<'_>,
+) -> AppResult<Option<NewLifecycleAction>> {
+    for proposal in ranked_proposals(context)? {
+        let action = proposal.action;
+        if matches!(
+            action.action_kind,
+            LifecycleActionKind::TransitionCurrent | LifecycleActionKind::TransitionNoncurrent
+        ) && action_succeeded(db, &action).await?
+        {
+            continue;
+        }
+        return Ok(Some(action));
+    }
+    Ok(None)
+}
+
+fn ranked_proposals(
+    context: &LifecycleEvaluationContext<'_>,
+) -> AppResult<std::vec::IntoIter<LifecycleProposal>> {
     if context.config_revision <= 0 {
         return Err(AppError::InvalidArgument(
             "lifecycle configuration revision must be positive".to_owned(),
@@ -88,7 +116,9 @@ pub fn evaluate_candidate(
 
     let candidate = match context.candidate {
         LifecycleCandidate::Version(candidate) => candidate,
-        LifecycleCandidate::MultipartUpload(target) => return evaluate_multipart(context, target),
+        LifecycleCandidate::MultipartUpload(target) => {
+            return Ok(rank(evaluate_multipart(context, target)?));
+        }
     };
     let context = &VersionEvaluationContext {
         candidate,
@@ -135,13 +165,13 @@ pub fn evaluate_candidate(
         }
     }
 
-    Ok(select_winner(proposals).map(|proposal| proposal.action))
+    Ok(rank(proposals))
 }
 
 fn evaluate_multipart(
     context: &LifecycleEvaluationContext<'_>,
     target: &MultipartUploadTargetIdentity,
-) -> AppResult<Option<NewLifecycleAction>> {
+) -> AppResult<Vec<LifecycleProposal>> {
     let mut proposals = Vec::new();
     for (ordinal, rule) in context.configuration.rules.iter().enumerate() {
         if rule.status != LifecycleRuleStatus::Enabled {
@@ -192,11 +222,7 @@ fn evaluate_multipart(
             effect_priority: 0,
         });
     }
-    proposals.sort_by(|left, right| {
-        (left.action.due_at, &left.stable_rule_identity)
-            .cmp(&(right.action.due_at, &right.stable_rule_identity))
-    });
-    Ok(proposals.into_iter().next().map(|proposal| proposal.action))
+    Ok(proposals)
 }
 
 /// Evaluates one bounded scan page using the scan claim's database clock and idempotently writes
@@ -242,7 +268,7 @@ pub async fn schedule_claimed_scan_page<C: ConnectionTrait>(
             configuration: &configuration,
             database_now: claim.database_now,
         };
-        if let Some(mut action) = evaluate_candidate(&context)? {
+        if let Some(action) = effective_winner(db, &context).await? {
             if matches!(
                 action.action_kind,
                 LifecycleActionKind::TransitionCurrent | LifecycleActionKind::TransitionNoncurrent
@@ -252,7 +278,6 @@ pub async fn schedule_claimed_scan_page<C: ConnectionTrait>(
                 // The bounded scan cycles again under the same config revision.
                 continue;
             }
-            action.idempotency_key = idempotency_key(&action)?;
             insert_idempotent(db, action, claim.database_now).await?;
         }
     }
@@ -463,9 +488,9 @@ fn proposal(
     }
 }
 
-fn select_winner(mut proposals: Vec<LifecycleProposal>) -> Option<LifecycleProposal> {
+fn rank(mut proposals: Vec<LifecycleProposal>) -> std::vec::IntoIter<LifecycleProposal> {
     proposals.sort_by(|left, right| proposal_sort_key(left).cmp(&proposal_sort_key(right)));
-    proposals.into_iter().next()
+    proposals.into_iter()
 }
 
 fn proposal_sort_key(proposal: &LifecycleProposal) -> (u8, DateTime<Utc>, &str) {
@@ -1202,7 +1227,8 @@ mod tests {
             stable_rule_identity: "id:current".to_owned(),
         };
         assert_eq!(
-            super::select_winner(vec![current, permanent])
+            super::rank(vec![current, permanent])
+                .next()
                 .unwrap()
                 .action
                 .action_kind,

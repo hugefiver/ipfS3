@@ -57,6 +57,22 @@ async fn source_only_publishes_the_verified_archive_and_replays_its_exact_receip
     ] {
         headers.insert(name, HeaderValue::from_str(value).unwrap());
     }
+    let invalid = support::sigv4::send_sigv4(
+        reqwest::Method::POST,
+        &harness.endpoint,
+        &harness.bucket,
+        "archive.zip",
+        &[
+            ("uploads", ""),
+            ("decompress-zip", "out/"),
+            ("ipfs3-zip-target-bucket", &harness.bucket),
+        ],
+        vec![],
+        headers.clone(),
+        "test",
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     let create = support::sigv4::send_sigv4(
         reqwest::Method::POST,
         &harness.endpoint,
@@ -443,6 +459,119 @@ async fn source_and_entries_complete_publishes_real_source_and_output_in_every_v
             assert_eq!(kubo_cat_calls(&harness).await, cat_calls);
         }
     }
+}
+
+#[tokio::test]
+async fn signed_cross_bucket_complete_keeps_equal_keys_distinct_and_binds_replays() {
+    let archive = legal_single_entry_zip();
+    let harness = start_harness_with_root_default(
+        KuboScript {
+            add_replies: vec![AddReply::Ok(ARCHIVE), AddReply::Ok(OUTPUT)],
+            cat_bodies: [
+                ("QmPart".into(), archive.clone()),
+                (ARCHIVE.into(), archive.clone()),
+            ]
+            .into(),
+        },
+        false,
+    )
+    .await;
+    let db = harness.state.store.db();
+    store::bucket::create(db, "assets", None).await.unwrap();
+    store::bucket::set_versioning_state(db, &harness.bucket, BucketVersioningState::Enabled)
+        .await
+        .unwrap();
+    let key = "out/file.txt";
+    let create = async |target: &str| {
+        support::sigv4::send_sigv4(
+            reqwest::Method::POST,
+            &harness.endpoint,
+            &harness.bucket,
+            key,
+            &[
+                ("uploads", ""),
+                ("decompress-zip", "out/"),
+                ("ipfs3-zip-target-bucket", target),
+            ],
+            vec![],
+            source_and_entries_headers("separate-buckets"),
+            "test",
+        )
+        .await
+    };
+    let created = create("assets").await;
+    let status = created.status();
+    let xml = created.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{xml}");
+    let id = xml
+        .split_once("<UploadId>")
+        .unwrap()
+        .1
+        .split_once("</UploadId>")
+        .unwrap()
+        .0;
+    assert_eq!(create(&harness.bucket).await.status(), StatusCode::CONFLICT);
+    assert_eq!(create("assets").await.text().await.unwrap(), xml);
+    store::multipart::upsert_part(db, id, 1, "QmPart", archive.len() as i64, "QmPart")
+        .await
+        .unwrap();
+    let finish = async |endpoint: &str, target: Option<&str>| {
+        let mut query = vec![("uploadId", id)];
+        if let Some(target) = target {
+            query.push(("ipfs3-zip-target-bucket", target));
+        }
+        support::sigv4::send_sigv4(
+            reqwest::Method::POST,
+            endpoint,
+            &harness.bucket,
+            key,
+            &query,
+            complete_body(None),
+            HeaderMap::new(),
+            "test",
+        )
+        .await
+    };
+    assert_eq!(
+        finish(&harness.endpoint, Some(&harness.bucket))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(harness.captured_add_file_bytes().is_empty());
+    let first = finish(&harness.endpoint, None).await;
+    let status = first.status();
+    let headers = first.headers().clone();
+    let receipt = first.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let version = headers["x-amz-version-id"].to_str().unwrap();
+    uuid::Uuid::parse_str(version).unwrap();
+    assert!(receipt.contains(&format!("<VersionId>{version}</VersionId>")));
+    assert_eq!(
+        store::object::get_latest(db, &harness.bucket, key)
+            .await
+            .unwrap()
+            .cid,
+        ARCHIVE
+    );
+    assert_eq!(
+        store::object::get_latest(db, "assets", key)
+            .await
+            .unwrap()
+            .cid,
+        OUTPUT
+    );
+    let calls = harness.kubo.received_requests().await.unwrap().len();
+    let restarted =
+        support::decompress::start_s3_server(harness.state.clone(), Arc::default()).await;
+    assert_eq!(
+        finish(&restarted.endpoint, Some("other")).await.status(),
+        StatusCode::CONFLICT
+    );
+    let replay = finish(&restarted.endpoint, Some("assets")).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.text().await.unwrap(), receipt);
+    assert_eq!(harness.kubo.received_requests().await.unwrap().len(), calls);
 }
 
 async fn rollback_before_source_and_entries_publication(harness: &TestHarness, id: &str) {

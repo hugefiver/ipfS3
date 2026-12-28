@@ -36,7 +36,7 @@ async fn plain_put(
 ) -> AppResult<PublicationResult> {
     let state =
         crate::store::bucket::lock_plain_publication_state(tx, "bucket", token, key).await?;
-    write_locked(tx, state, key, size).await
+    write_locked(tx, state, key, size, None).await
 }
 
 async fn write_locked(
@@ -44,6 +44,7 @@ async fn write_locked(
     state: PublicationState,
     key: &str,
     size: i64,
+    condition: Option<&conditions::WriteCondition>,
 ) -> AppResult<PublicationResult> {
     publish_locked_object(
         tx,
@@ -56,6 +57,7 @@ async fn write_locked(
         None,
         &limits(),
         None,
+        condition,
     )
     .await
     .map(|(result, _)| result)
@@ -92,6 +94,28 @@ async fn compete(first: &DatabaseConnection, second: &DatabaseConnection) {
         object_version::Entity::find().count(first).await.unwrap(),
         1
     );
+
+    limit(first, None).await;
+    set_versioning(first, BucketVersioningState::Enabled).await;
+    let create = async |db: &DatabaseConnection| -> AppResult<()> {
+        let tx = db.begin().await?;
+        let state =
+            crate::store::bucket::lock_plain_publication_state(&tx, "bucket", &token, "same")
+                .await?;
+        let condition = conditions::WriteCondition::NoneMatch(s3s::dto::ETagCondition::Any);
+        write_locked(&tx, state, "same", 3, Some(&condition)).await?;
+        Ok(tx.commit().await?)
+    };
+    let (a, b) = tokio::join!(create(first), create(second));
+    let error = match (a, b) {
+        (Ok(_), Err(error)) | (Err(error), Ok(_)) => s3s::S3Error::from(error),
+        results => panic!("expected one conditional publication: {results:?}"),
+    };
+    assert_eq!(
+        error.status_code(),
+        Some(http::StatusCode::PRECONDITION_FAILED)
+    );
+    assert_eq!(versions_for(first, "same").await.len(), 1);
 }
 
 #[tokio::test]
@@ -197,7 +221,7 @@ async fn sqlite_plain_fence_reserves_writer_without_updating_bucket() {
         .unwrap_err();
     assert!(err.to_string().contains("database is locked"), "{err}");
     admin.rollback().await.unwrap();
-    write_locked(&publisher, state, "a", 5).await.unwrap();
+    write_locked(&publisher, state, "a", 5, None).await.unwrap();
     publisher.commit().await.unwrap();
     assert_eq!(used(&first).await, 0);
     first
@@ -267,7 +291,7 @@ async fn postgres_quota_enable_waits_for_committed_versions_and_fences_new_publi
             result
         });
         wait_for_pg_waiter(&publisher).await;
-        let first = write_locked(&publisher, state, "same-key", 2)
+        let first = write_locked(&publisher, state, "same-key", 2, None)
             .await
             .unwrap();
         publisher.commit().await.unwrap();

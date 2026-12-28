@@ -22,8 +22,8 @@ use crate::error::AppError;
 pub const MAX_DIRECTORY_BLOCK_BYTES: usize = 2 * 1024 * 1024;
 const SHARD_THRESHOLD_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_FILES: usize = 10_000;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DEPTH: usize = 64;
 const MAX_RPC_RESPONSE_BYTES: usize = 64 * 1024;
 const BUILD_DEADLINE: Duration = Duration::from_secs(300);
 const DIRECTORY_DATA: &[u8] = &[0x08, 0x01]; // protobuf UnixFS Data { Type: Directory (1) }

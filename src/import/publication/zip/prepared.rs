@@ -6,12 +6,9 @@ use crate::{
         ImportClaim, ImportExecutionError, ImportFailureCode, execution_error::terminal_failure,
         pipeline::ImportArtifact,
     },
-    store::{
-        entities::import_job,
-        import::{
-            ownership::{ExpectedImportTarget, ImportPublicationGuard},
-            results::ZipResultRecord,
-        },
+    store::import::{
+        ownership::{ExpectedImportTarget, ImportPublicationGuard},
+        results::ZipResultRecord,
     },
     zip::{
         batch::{FinalZipManifest, ManifestFailure, ManifestFile},
@@ -133,7 +130,7 @@ impl PreparedImport {
 
     pub(super) fn restore(
         self,
-        job: &import_job::Model,
+        capture: &crate::pinning::zip_policy::CapturedZipIntent,
         claim: &ImportClaim,
     ) -> Result<RestoredImport, ImportExecutionError> {
         let guard = ImportPublicationGuard {
@@ -150,18 +147,24 @@ impl PreparedImport {
                 })
                 .collect(),
         };
-        if guard.targets.iter().any(|t| t.bucket != job.bucket)
-            || !guard.targets.iter().any(|t| t.key == job.key)
+        let is_archive = |t: &ExpectedImportTarget| {
+            t.bucket == capture.bucket() && t.key == capture.source_key()
+        };
+        if !guard.targets.iter().any(is_archive) || guard.targets.len() != self.successes.len() + 1
         {
             return Err(invalid());
         }
+        let mut outputs = guard
+            .targets
+            .iter()
+            .filter(|t| !is_archive(t) && t.bucket == capture.output_bucket())
+            .map(|t| (t.key.as_str(), t))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let mut entries = Vec::with_capacity(self.successes.len());
         let mut manifest = FinalZipManifest::default();
         for (relative_path, object_key, cid, size) in self.successes {
-            let target = guard
-                .targets
-                .iter()
-                .find(|t| t.key == object_key)
+            let target = outputs
+                .remove(object_key.as_str())
                 .ok_or_else(invalid)?
                 .clone();
             entries.push(ZipPublicationEntry {

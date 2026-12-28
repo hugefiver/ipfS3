@@ -1,12 +1,15 @@
 pub mod add;
+pub(crate) mod car;
 pub mod cat;
 pub mod client;
 pub mod directory;
 mod directoryproof;
 pub mod health;
+pub(crate) mod ipns;
 pub mod pin;
 pub mod routing;
 pub mod tier_copy;
+pub(crate) mod unixfs;
 pub(crate) mod unpin_batch;
 pub mod verification;
 

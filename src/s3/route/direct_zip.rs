@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::TryStreamExt;
-use http::{HeaderMap, HeaderValue, Method, Uri, header};
+use http::{HeaderValue, Method, Uri, header};
 use s3s::{Body, S3Request, S3Response, S3Result};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -16,7 +16,7 @@ use crate::{
     state::AppState,
     store::pinning::publication::{
         PublicationObject,
-        zip::direct::{self, Destination, reuse},
+        zip::direct::{self, Destination, ReuseSource, reuse},
     },
     zip::{
         batch::{FinalZipManifest, ManifestFile},
@@ -25,8 +25,10 @@ use crate::{
 };
 
 mod manifest;
+pub(super) use manifest::validate_export_paths;
 mod network;
-mod rebuild;
+pub(crate) mod rebuild;
+pub(crate) mod sync;
 use manifest::{File, Manifest};
 
 pub(super) fn matches(uri: &Uri) -> bool {
@@ -34,21 +36,14 @@ pub(super) fn matches(uri: &Uri) -> bool {
         || query::query_key_is_present(uri, "ipfs3-zip-direct")
         || query::query_key_is_present(uri, "ipfs3-reuse-cid")
         || query::query_key_is_present(uri, "ipfs3-reuse-source")
+        || query::query_key_is_present(uri, "ipfs3-reuse-bucket")
 }
 
 fn invalid() -> s3s::S3Error {
     s3s::s3_error!(InvalidRequest, "invalid or conflicting direct ZIP controls")
 }
 
-fn json(value: &impl serde::Serialize) -> S3Result<S3Response<Body>> {
-    let body = serde_json::to_vec(value).map_err(|_| s3s::s3_error!(InternalError))?;
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    Ok(S3Response::with_headers(Body::from(body), headers))
-}
+use super::json;
 
 pub(super) async fn call(
     state: &AppState,
@@ -63,6 +58,16 @@ pub(super) async fn call(
     if req.region.is_none() || req.service.as_deref() != Some("s3") {
         return Err(s3s::s3_error!(AccessDenied, "S3 SigV4 is required"));
     }
+    check_headers(&req)?;
+    let user = object::principal_id(state, &req)?;
+    let (bucket, key) = super::decompress_zip::parse_path_bucket_key(&req.uri)?;
+    if rebuild {
+        return rebuild::call(state, req, &bucket, &user).await;
+    }
+    upload(state, imports, req, user, bucket, key).await
+}
+
+fn check_headers(req: &S3Request<Body>) -> S3Result<()> {
     if req
         .headers
         .get_all("x-amz-content-sha256")
@@ -85,8 +90,6 @@ pub(super) async fn call(
             "direct ZIP requests do not support AWS chunked signing or trailers"
         ));
     }
-    let user = object::principal_id(state, &req)?;
-    let (bucket, key) = super::decompress_zip::parse_path_bucket_key(&req.uri)?;
     crate::s3::http::reject_write_conditions(&req.headers, false)?;
     crate::s3::ops::storage_class::require_standard_write_headers(&req.headers)?;
     if req.headers.keys().any(|h| {
@@ -96,22 +99,33 @@ pub(super) async fn call(
     }) {
         return Err(invalid());
     }
-    if rebuild {
-        return rebuild::call(state, req, &bucket, &user).await;
-    }
+    Ok(())
+}
+
+async fn upload(
+    state: &AppState,
+    imports: &ImportCoordinator,
+    req: S3Request<Body>,
+    user: String,
+    bucket: String,
+    key: String,
+) -> S3Result<S3Response<Body>> {
     let (mut mode, mut prefix, mut reuse_cid) = (None, None, None);
-    let mut network = false;
+    let pairs = query::authenticated_business_query_pairs(&req.uri)?;
+    let target = crate::zip::options::target_bucket(&pairs)?;
+    let mut source = None;
     let mut seen = BTreeSet::new();
-    for (name, value) in query::authenticated_business_query_pairs(&req.uri)? {
-        if !seen.insert(name.clone()) {
+    for (name, value) in &pairs {
+        if !seen.insert(name) {
             return Err(invalid());
         }
         match name.as_str() {
             "ipfs3-zip-direct" if matches!(value.as_str(), "full" | "preflight" | "commit") => {
-                mode = Some(value)
+                mode = Some(value.as_str())
             }
+            "ipfs3-zip-target-bucket" => {}
             "decompress-zip" => {
-                let normalized = crate::zip::sanitize::normalize_target_prefix(&value)?;
+                let normalized = crate::zip::sanitize::normalize_target_prefix(value)?;
                 if normalized.len() > 1024
                     || normalized.chars().any(char::is_control)
                     || value.contains("//")
@@ -120,13 +134,27 @@ pub(super) async fn call(
                 }
                 prefix = Some(normalized)
             }
-            "ipfs3-reuse-cid" => reuse_cid = Some(manifest::parse_cid(&value)?),
-            "ipfs3-reuse-source" if value == "network" => network = true,
+            "ipfs3-reuse-cid" => reuse_cid = Some(manifest::parse_cid(value)?),
+            "ipfs3-reuse-source" if source.is_none() => {
+                source = Some(match value.as_str() {
+                    "network" => ReuseSource::Network,
+                    "local" => ReuseSource::Local,
+                    _ => return Err(invalid()),
+                })
+            }
+            "ipfs3-reuse-bucket"
+                if source.is_none() && crate::zip::options::valid_bucket_name(value) =>
+            {
+                source = Some(ReuseSource::Bucket(value))
+            }
             "x-id" if value == "PutObject" => {}
             _ => return Err(invalid()),
         }
     }
-    if network
+    if target.is_some() && (prefix.is_none() || mode.is_none() || reuse_cid.is_some()) {
+        return Err(invalid());
+    }
+    if source.is_some()
         && (reuse_cid.is_none()
             || mode.is_some()
             || prefix.is_some()
@@ -137,21 +165,26 @@ pub(super) async fn call(
     {
         return Err(invalid());
     }
+    let cross_bucket_zip = target.is_some_and(|name| name != bucket);
+    let bucket = target.unwrap_or(&bucket);
     let (scope, incarnation) =
-        access::put_bucket_scope(state, state.store.db(), Some(&user), &bucket).await?;
+        access::put_bucket_scope(state, state.store.db(), Some(&user), bucket).await?;
     let incarnation =
-        incarnation.ok_or_else(|| crate::error::AppError::NoSuchBucket(bucket.clone()))?;
+        incarnation.ok_or_else(|| crate::error::AppError::NoSuchBucket(bucket.to_owned()))?;
     let tags = super::decompress_zip::parse_publication_tags(&req.headers)?;
     let dest = Destination {
         user: &user,
-        bucket: &bucket,
+        bucket,
         key: &key,
         zip_prefix: prefix.as_deref(),
-        network_incarnation: network.then_some(&incarnation),
+        cross_bucket_zip,
+        incarnation: &incarnation,
+        reuse_source: source.unwrap_or(ReuseSource::Bucket(bucket)),
         tags: &tags,
+        sync: None,
     };
     let mut reader = StreamReader::new(req.input.map_err(io::Error::other));
-    let (mode, prefix) = match (mode.as_deref(), prefix.as_deref(), reuse_cid) {
+    let (mode, prefix) = match (mode, prefix.as_deref(), reuse_cid) {
         (None, None, Some(cid)) => {
             crate::zip::options::parse_authenticated_zip_controls(
                 &req.headers,
@@ -172,22 +205,38 @@ pub(super) async fn call(
                     "CID reuse requires an empty body"
                 ));
             }
-            let (size, hits) = if network {
-                (
+            let (size, hits) = match dest.reuse_source {
+                ReuseSource::Network => (
                     network::fetch(state, imports, &cid).await?,
                     reuse::Reusable::default(),
-                )
-            } else {
-                let hits =
-                    reuse::probe(state, &bucket, &user, BTreeSet::from([cid.as_str()])).await?;
-                (hits.size(&cid).ok_or_else(reuse::miss)?, hits)
+                ),
+                ReuseSource::Local => {
+                    if !imports.enabled() {
+                        return Err(s3s::s3_error!(NotImplemented, "CID imports are disabled"));
+                    }
+                    let size = state
+                        .kubo
+                        .local_reuse_file_size(&cid)
+                        .await?
+                        .ok_or_else(reuse::miss)?;
+                    if size as u64 > imports.config().raw.max_download_bytes {
+                        return Err(s3s::s3_error!(EntityTooLarge));
+                    }
+                    (size, reuse::Reusable::default())
+                }
+                ReuseSource::Bucket(source_bucket) => {
+                    let hits =
+                        reuse::probe(state, source_bucket, &user, BTreeSet::from([cid.as_str()]))
+                            .await?;
+                    (hits.size(&cid).ok_or_else(reuse::miss)?, hits)
+                }
             };
             let files = [File {
                 path: key.clone(),
                 cid: cid.clone(),
                 size,
             }];
-            let (mut objects, manifest) = outputs(&bucket, "", &files);
+            let (mut objects, manifest) = outputs(bucket, "", &files);
             objects[0].content_type = req
                 .headers
                 .get(header::CONTENT_TYPE)
@@ -223,7 +272,7 @@ pub(super) async fn call(
         if mode == "preflight" {
             let hits = reuse::probe(
                 state,
-                &bucket,
+                bucket,
                 &user,
                 manifest.files.iter().map(|f| f.cid.as_str()).collect(),
             )
@@ -238,12 +287,69 @@ pub(super) async fn call(
         }
         Some(manifest)
     };
-    let expected: Option<HashMap<_, _>> = requested.as_ref().map(|m| {
+    let expected = requested.as_ref().map(|m| {
         m.files
             .iter()
-            .map(|file| (file.path.as_str(), file))
+            .map(|file| (file.path.as_str(), (file.cid.as_str(), file.size)))
             .collect()
     });
+    let extracted = read_archive(state, prefix, reader, expected, |path| {
+        dest.authorize(&scope, Some(&format!("{prefix}{path}")))?;
+        Ok(())
+    })
+    .await?;
+    let (manifest, hits) = if let Some(manifest) = requested {
+        let uploaded: BTreeSet<_> = extracted
+            .iter()
+            .map(|entry| &entry.key[prefix.len()..])
+            .collect();
+        let omitted: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|f| !uploaded.contains(f.path.as_str()))
+            .collect();
+        let hits = reuse::probe(
+            state,
+            bucket,
+            &user,
+            omitted.iter().map(|f| f.cid.as_str()).collect(),
+        )
+        .await?;
+        if omitted
+            .iter()
+            .any(|file| hits.size(&file.cid) != Some(file.size))
+        {
+            return Err(reuse::miss().into());
+        }
+        (manifest, hits)
+    } else {
+        (
+            Manifest {
+                files: extracted
+                    .iter()
+                    .map(|entry| File {
+                        path: entry.key[prefix.len()..].to_owned(),
+                        cid: entry.cid.clone(),
+                        size: entry.size,
+                    })
+                    .collect(),
+            },
+            reuse::Reusable::default(),
+        )
+    };
+    let (objects, rows) = outputs(bucket, prefix, &manifest.files);
+    direct::publish(state, &dest, &objects, &rows, &hits).await?;
+    json(&manifest)
+}
+
+async fn read_archive(
+    state: &AppState,
+    prefix: &str,
+    reader: impl tokio::io::AsyncRead + Unpin + Send,
+    expected: Option<HashMap<&str, (&str, i64)>>,
+    authorize: impl Fn(&str) -> S3Result<()> + Send + Sync,
+) -> S3Result<Vec<crate::zip::response::ExtractedEntry>> {
+    let limits = state.pinning.zip_extraction_limits();
     let (stream, progress) =
         ZipInputBudget::new(ReaderStream::new(reader), limits.max_archive_bytes());
     let extracted = crate::zip::direct::extract(
@@ -272,7 +378,7 @@ pub(super) async fn call(
                 }
             }
             if !directory {
-                dest.authorize(&scope, Some(&format!("{prefix}{path}")))?;
+                authorize(path)?;
             }
             Ok(())
         },
@@ -281,51 +387,17 @@ pub(super) async fn call(
     if !progress.clean_eof() {
         return Err(s3s::s3_error!(IncompleteBody));
     }
-    let uploaded: HashMap<_, _> = extracted
-        .iter()
-        .map(|entry| (&entry.key[prefix.len()..], entry))
-        .collect();
-    let (manifest, hits) = if let Some(manifest) = requested {
-        let mut omitted = BTreeSet::new();
-        for file in &manifest.files {
-            match uploaded.get(file.path.as_str()) {
-                Some(entry) if entry.cid == file.cid && entry.size == file.size => {}
-                Some(_) => {
-                    return Err(s3s::s3_error!(
-                        InvalidRequest,
-                        "uploaded file differs from manifest"
-                    ));
-                }
-                None => {
-                    omitted.insert(file.cid.as_str());
-                }
+    if let Some(expected) = expected {
+        for entry in &extracted {
+            if expected[&entry.key[prefix.len()..]] != (entry.cid.as_str(), entry.size) {
+                return Err(s3s::s3_error!(
+                    InvalidRequest,
+                    "uploaded file differs from manifest"
+                ));
             }
         }
-        let hits = reuse::probe(state, &bucket, &user, omitted).await?;
-        if manifest.files.iter().any(|file| {
-            !uploaded.contains_key(file.path.as_str()) && hits.size(&file.cid) != Some(file.size)
-        }) {
-            return Err(reuse::miss().into());
-        }
-        (manifest, hits)
-    } else {
-        (
-            Manifest {
-                files: extracted
-                    .iter()
-                    .map(|entry| File {
-                        path: entry.key[prefix.len()..].to_owned(),
-                        cid: entry.cid.clone(),
-                        size: entry.size,
-                    })
-                    .collect(),
-            },
-            reuse::Reusable::default(),
-        )
-    };
-    let (objects, rows) = outputs(&bucket, prefix, &manifest.files);
-    direct::publish(state, &dest, &objects, &rows, &hits).await?;
-    json(&manifest)
+    }
+    Ok(extracted)
 }
 
 fn outputs(

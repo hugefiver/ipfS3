@@ -51,7 +51,12 @@ pub fn start(
                 }
             }
         };
-        tokio::join!(watch, schedule);
+        // HTTP drain may be waiting for a repair, so cancel it before leave().
+        let stop_recoveries = async {
+            stop.cancelled().await;
+            participant.recovery.shutdown().await;
+        };
+        tokio::join!(watch, schedule, stop_recoveries);
     })
 }
 

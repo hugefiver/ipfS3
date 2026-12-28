@@ -858,6 +858,7 @@ impl DecompressZipRoute {
         &self,
         req: S3Request<Body>,
     ) -> S3Result<S3Response<Body>> {
+        super::require_signed_zip_target(&req)?;
         if req.method == Method::PUT {
             return self.call_put(req).await;
         }
@@ -887,9 +888,10 @@ impl DecompressZipRoute {
         max_decompressed_bytes: u64,
     ) -> S3Result<S3Response<Body>> {
         let tags = parse_publication_tags(&req.headers)?;
+        let query = crate::s3::query::decoded_query_pairs(&req.uri)?;
         let controls = crate::zip::options::parse_authenticated_zip_controls(
             &req.headers,
-            &crate::s3::query::decoded_query_pairs(&req.uri)?,
+            &query,
             &tags,
             true,
             self.state.pinning.zip_root_default(),
@@ -897,11 +899,25 @@ impl DecompressZipRoute {
         .ok_or_else(|| s3s::s3_error!(InternalError, "missing ZIP controls"))?;
         let (bucket, key) = parse_path_bucket_key(&req.uri)?;
         let scope = access::scope(&self.state, &req, Some(&bucket)).await?;
+        let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
+        let destination = super::zip_destination(
+            &self.state,
+            &principal,
+            &bucket,
+            crate::zip::options::target_bucket(&query)?,
+            Action::DecompressZip,
+            controls.target_prefix.as_deref().unwrap_or_default(),
+            Some(&tags),
+        )
+        .await?;
         super::authorize_zip(
             &scope,
             Action::DecompressZip,
             &key,
-            controls.target_prefix.as_deref(),
+            controls
+                .target_prefix
+                .as_deref()
+                .filter(|_| destination.is_none()),
             match &controls.options {
                 crate::zip::options::ZipOptions::Legacy => None,
                 crate::zip::options::ZipOptions::V2(options) => Some(options),
@@ -915,7 +931,15 @@ impl DecompressZipRoute {
             return_result_xml: controls.result_enabled,
         };
         if matches!(&controls.options, crate::zip::options::ZipOptions::V2(_)) {
-            return v2::put(&self.state, req, parsed, controls, max_decompressed_bytes).await;
+            return v2::put(
+                &self.state,
+                req,
+                parsed,
+                controls,
+                max_decompressed_bytes,
+                destination,
+            )
+            .await;
         }
         crate::s3::http::reject_write_conditions(&req.headers, false)?;
         crate::s3::ops::storage_class::require_standard_write_headers(&req.headers)?;
@@ -927,9 +951,8 @@ impl DecompressZipRoute {
         }
 
         let root_enabled = controls.root.enabled();
-        let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
         let batch_id = uuid::Uuid::new_v4().to_string();
-        let zip_intent = crate::pinning::zip_policy::capture_zip_intent(
+        let zip_intent = crate::pinning::zip_policy::capture_zip_intent_for_destination(
             self.state.pinning.effective_config(),
             self.state.pinning.decompress_zip_config(),
             self.state.pinning.control_mode(),
@@ -941,6 +964,7 @@ impl DecompressZipRoute {
             },
             &controls,
             DecisionOrigin::new(&principal, &batch_id),
+            destination,
         )
         .map_err(|_| invalid_pinning_argument("invalid ZIP intent capture"))?;
         let warning = zip_intent.source_decision().warning;
@@ -952,7 +976,18 @@ impl DecompressZipRoute {
             .map(str::to_owned);
         let metadata = crate::s3::ops::object::extract_custom_metadata(&req.headers);
 
-        let mutation_guard =
+        let mutation_guard = if zip_intent.destination().is_some() {
+            crate::store::import::ownership::admit_content_mutation_with_id(
+                self.state.store.db(),
+                &parsed.bucket,
+                &parsed.key,
+                &batch_id,
+                None,
+                crate::import::SupersedeReason::DecompressZip,
+                chrono::Utc::now(),
+            )
+            .await?
+        } else {
             crate::store::import::ownership::admit_content_and_prefix_mutation_with_id(
                 self.state.store.db(),
                 &parsed.bucket,
@@ -962,7 +997,8 @@ impl DecompressZipRoute {
                 crate::import::SupersedeReason::DecompressZip,
                 chrono::Utc::now(),
             )
-            .await?;
+            .await?
+        };
 
         crate::store::import::ownership::run_mutation(
             self.state.store.db(),
@@ -1037,7 +1073,9 @@ impl DecompressZipRoute {
                 )
                 .await?;
 
-                reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+                if zip_intent.destination().is_none() {
+                    reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+                }
 
                 let manifest = crate::zip::batch::final_zip_manifest(
                     &outcome.entries,
@@ -1068,7 +1106,7 @@ impl DecompressZipRoute {
                     None,
                     chrono::Utc::now(),
                 );
-                let entries = publication_entries(&parsed.bucket, &published);
+                let entries = publication_entries(zip_intent.output_bucket(), &published);
                 let source_id = archive_object.id.clone();
                 let terminal_result =
                     batch_terminal_result(&batch_id, &archive.cid, &manifest, &root_outcome);
@@ -1142,12 +1180,17 @@ impl DecompressZipRoute {
     }
 
     async fn call_complete(&self, mut req: S3Request<Body>) -> S3Result<S3Response<Body>> {
-        crate::s3::http::reject_write_conditions(&req.headers, false)?;
+        let condition =
+            crate::store::pinning::publication::conditions::parse(&req.headers, None, None)?;
+        if condition.is_some() && access::has_zip_controls(&req.headers, &req.uri) {
+            crate::s3::http::reject_write_conditions(&req.headers, false)?;
+        }
         crate::s3::ops::storage_class::require_standard_write_headers(&req.headers)?;
         let (bucket, key) = parse_path_bucket_key(&req.uri)?;
-        let upload_id = crate::s3::query::decoded_query_pairs(&req.uri)?
-            .into_iter()
-            .filter_map(|(name, value)| (name == "uploadId").then_some(value))
+        let query = crate::s3::query::decoded_query_pairs(&req.uri)?;
+        let upload_id = query
+            .iter()
+            .filter_map(|(name, value)| (name == "uploadId").then_some(value.clone()))
             .next_back()
             .ok_or_else(|| s3s::s3_error!(InvalidArgument, "uploadId is required"))?;
 
@@ -1157,9 +1200,13 @@ impl DecompressZipRoute {
         let v2_intake =
             crate::store::multipart::v2_zip::read_by_upload(self.state.store.db(), &upload_id)
                 .await?;
+        if v2_intake.is_some() {
+            crate::s3::http::reject_write_conditions(&req.headers, false)?;
+        }
         let legacy_capture = if v2_intake.is_none() {
             let batch = crate::store::zip::read(self.state.store.db(), &upload_id).await?;
             if let Some(batch) = batch {
+                crate::s3::http::reject_write_conditions(&req.headers, false)?;
                 if batch.source != "mpu"
                     || batch.owner != principal
                     || batch.bucket != bucket
@@ -1170,6 +1217,15 @@ impl DecompressZipRoute {
                 let options: serde_json::Value = serde_json::from_str(&batch.captured_options)
                     .map_err(|_| mpu_zip_conflict())?;
                 let intent = replay_controls::saved_intent(&options)?;
+                let destination = intent.as_ref().and_then(|i| i.destination()).cloned();
+                let output_bucket = destination
+                    .as_ref()
+                    .map_or(bucket.as_str(), |d| d.bucket.as_str());
+                if crate::zip::options::target_bucket(&query)?
+                    .is_some_and(|target| target != output_bucket)
+                {
+                    return Err(mpu_zip_conflict());
+                }
                 let prefix = options
                     .get("target_prefix")
                     .and_then(serde_json::Value::as_str)
@@ -1203,7 +1259,7 @@ impl DecompressZipRoute {
                 // receipt is checked below, rather than using current defaults.
                 replay_controls::verify(
                     &req.headers,
-                    &crate::s3::query::decoded_query_pairs(&req.uri)?,
+                    &query,
                     &crate::zip::options::ZipOptions::Legacy,
                     prefix,
                     options
@@ -1217,15 +1273,13 @@ impl DecompressZipRoute {
                         "ZIP multipart cannot use server-side encryption"
                     ));
                 }
-                Some((prefix.to_owned(), options))
+                Some((prefix.to_owned(), options, destination))
             } else {
                 None
             }
         } else {
             None
         };
-        // GatewayRoute is called only after s3s verifies SigV4. Do not require
-        // an Authorization *header*: query-presigned SigV4 is authenticated too.
         if v2_intake.is_none() {
             match crate::store::zip::BatchAdmission::replay_lookup(
                 self.state.store.db(),
@@ -1239,29 +1293,45 @@ impl DecompressZipRoute {
             {
                 Ok(found) => {
                     if let Some(receipt) = found.completed() {
+                        crate::s3::http::reject_write_conditions(&req.headers, false)?;
                         let scope = access::scope(&self.state, &req, Some(&bucket))
                             .await?
                             .without_public_grants();
-                        if !scope.is_unrestricted() {
-                            let (prefix, captured) = legacy_capture.ok_or_else(mpu_zip_conflict)?;
+                        if !scope.is_unrestricted()
+                            || legacy_capture
+                                .as_ref()
+                                .is_some_and(|(_, _, target)| target.is_some())
+                        {
+                            let (prefix, captured, target) =
+                                legacy_capture.ok_or_else(mpu_zip_conflict)?;
                             let tags: Vec<ObjectTag> = serde_json::from_value(
                                 captured.get("tags").cloned().ok_or_else(mpu_zip_conflict)?,
                             )
                             .map_err(|_| mpu_zip_conflict())?;
+                            if let Some(target) = &target {
+                                super::zip_destination(
+                                    &self.state,
+                                    &principal,
+                                    &bucket,
+                                    Some(&target.bucket),
+                                    Action::CompleteMultipartUpload,
+                                    &prefix,
+                                    Some(&tags),
+                                )
+                                .await?;
+                            }
                             super::authorize_zip(
                                 &scope,
                                 Action::CompleteMultipartUpload,
                                 &key,
-                                Some(&prefix),
+                                target.is_none().then_some(prefix.as_str()),
                                 None,
                                 Some(&tags),
                             )?;
                         }
-                        let requested_result = crate::s3::query::decoded_query_pairs(&req.uri)?
-                            .into_iter()
-                            .find_map(|(name, value)| {
-                                (name == "decompress-zip-result").then_some(value)
-                            });
+                        let requested_result = query.iter().find_map(|(name, value)| {
+                            (name == "decompress-zip-result").then_some(value)
+                        });
                         if let Some(requested) = requested_result
                             && (requested == "true")
                                 != receipt.response_xml.contains("<DecompressZipResult>")
@@ -1301,7 +1371,7 @@ impl DecompressZipRoute {
             return v2_mpu::complete(&self.state, inner_req, intake, &principal).await;
         }
         let completed =
-            crate::s3::ops::multipart::complete_multipart_upload_inner(&self.state, inner_req)
+            crate::s3::ops::multipart::complete_with_condition(&self.state, inner_req, condition)
                 .await?;
 
         let lease = completed
@@ -1367,7 +1437,12 @@ impl DecompressZipRoute {
                     )
                     .await?;
 
-                    reject_archive_key_collision(&completed.key, &outcome.entries)?;
+                    let capture = completed.zip_intent.as_ref().ok_or_else(|| {
+                        s3s::s3_error!(OperationAborted, "ZIP capture needs_attention")
+                    })?;
+                    if capture.destination().is_none() {
+                        reject_archive_key_collision(&completed.key, &outcome.entries)?;
+                    }
                     let manifest = crate::zip::batch::final_zip_manifest(
                         &outcome.entries,
                         &outcome.failures,
@@ -1387,7 +1462,7 @@ impl DecompressZipRoute {
                         build_zip_root(&self.state, &batch_id, &manifest, root_enabled).await;
                     let published = final_entries(&manifest);
                     let failures = outcome.failures;
-                    let entries = publication_entries(&completed.bucket, &published);
+                    let entries = publication_entries(capture.output_bucket(), &published);
                     let terminal_result = batch_terminal_result(
                         &batch_id,
                         &completed.root_cid,
@@ -1434,9 +1509,7 @@ impl DecompressZipRoute {
                         source_tags: completed.tags.clone(),
                         successes: entries,
                         manifest,
-                        capture: completed.zip_intent.clone().ok_or_else(|| {
-                            s3s::s3_error!(OperationAborted, "ZIP capture needs_attention")
-                        })?,
+                        capture: capture.clone(),
                         authority: ZipPublicationAuthority::Legacy(Box::new(LegacyZipAuthority {
                             standard_guard: Some(completed.mutation_guard.clone()),
                             upload_target: Some(completed.upload_target.clone()),
@@ -2447,6 +2520,28 @@ mod tests {
                 .to_string()
                 .contains("failed to read CompleteMultipartUpload XML: broken body")
         );
+    }
+
+    #[tokio::test]
+    async fn sigv2_cannot_select_zip_target_on_put_or_complete() {
+        let (route, _, kubo) = route_with_mock_kubo(Vec::new(), Vec::new()).await;
+        for (method, query, v2) in [
+            (Method::PUT, "decompress-zip=out/", false),
+            (Method::PUT, "decompress-zip=out/", true),
+            (Method::POST, "uploadId=abc", false),
+        ] {
+            let uri = format!("/bucket/archive.zip?{query}&ipfs3%2Dzip-target-bucket=assets");
+            let mut req = signed_route_request(method, &uri, Body::empty());
+            req.region = None;
+            req.service = None;
+            if v2 {
+                req.headers
+                    .insert(crate::zip::options::ZIP_CONTRACT, "v2".parse().unwrap());
+            }
+            let error = route.call(req).await.unwrap_err();
+            assert_eq!(error.code().as_str(), "AccessDenied");
+        }
+        assert!(kubo.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

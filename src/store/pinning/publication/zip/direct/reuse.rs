@@ -22,11 +22,14 @@ struct Source {
 }
 
 #[derive(Default)]
-pub(crate) struct Reusable(BTreeMap<String, Source>);
+pub(crate) struct Reusable {
+    sources: BTreeMap<String, Source>,
+    local_node: String,
+}
 
 impl Reusable {
     pub(crate) fn size(&self, cid: &str) -> Option<i64> {
-        self.0.get(cid).map(|source| source.size)
+        self.sources.get(cid).map(|source| source.size)
     }
 
     pub(super) async fn reauthorize(
@@ -39,13 +42,20 @@ impl Reusable {
             db,
             bucket,
             scope,
-            self.0.keys().map(String::as_str).collect(),
+            self.sources.keys().map(String::as_str).collect(),
         )
         .await?;
-        if self.0.iter().any(|(cid, selected)| {
-            !current
-                .get(cid)
-                .is_some_and(|sources| sources.contains(selected))
+        if self.sources.iter().any(|(cid, selected)| {
+            !current.get(cid).is_some_and(|sources| {
+                sources.iter().any(|source| {
+                    // Backfill may verify a pending root on the probed node while we pin it.
+                    source == selected
+                        || (selected.node.is_none()
+                            && source.node.as_ref() == Some(&self.local_node)
+                            && source.spelling == selected.spelling
+                            && source.size == selected.size)
+                })
+            })
         }) {
             return Err(miss());
         }
@@ -79,34 +89,31 @@ pub(crate) async fn probe(
     let scope = crate::access::bucket_scope(state, &tx, Some(user), bucket).await?;
     let sources = authorized(&tx, bucket, &scope, cids).await?;
     tx.commit().await?;
-    let node = if sources.values().flatten().any(|src| src.node.is_some()) {
-        Some(state.kubo.local_node_identity().await?)
-    } else {
-        None
-    };
-    let node = node.as_deref();
+    if sources.is_empty() {
+        return Ok(Reusable::default());
+    }
+    let local_node = state.kubo.local_node_identity().await?;
+    let node = &local_node;
     let hits = futures_util::stream::iter(sources)
-        .map(|(cid, candidates)| async move {
-            let mut checked_size = None;
-            for source in candidates {
-                if source.node.is_some() && source.node.as_deref() != node {
-                    continue;
-                }
-                if checked_size == Some(source.size) {
-                    continue;
-                }
-                if state.kubo.has_local_reuse_file(&cid, source.size).await? {
-                    return Ok::<_, AppError>(Some((cid, source)));
-                }
-                checked_size = Some(source.size);
+        .map(|(cid, mut candidates)| async move {
+            candidates.retain(|source| source.node.as_ref().is_none_or(|id| id == node));
+            if candidates.is_empty() {
+                return Ok::<_, AppError>(None);
             }
-            Ok(None)
+            let size = state.kubo.local_reuse_file_size(&cid).await?;
+            Ok(candidates
+                .into_iter()
+                .find(|source| Some(source.size) == size)
+                .map(|source| (cid, source)))
         })
         .buffer_unordered(8)
         .try_filter_map(|entry| async { Ok(entry) })
         .try_collect()
         .await?;
-    Ok(Reusable(hits))
+    Ok(Reusable {
+        sources: hits,
+        local_node,
+    })
 }
 
 async fn authorized(

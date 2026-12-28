@@ -17,6 +17,7 @@ use crate::{
     access,
     error::AppError,
     iam::Action,
+    pinning::zip_policy::{CapturedZipIntent, ZipDestination, capture_zip_intent_for_destination},
     state::AppState,
     store::{
         pinning::publication::{
@@ -340,7 +341,7 @@ async fn recover_pending_manifest(
     archive: &crate::s3::ops::object::StoredObject,
     sha: &str,
     parsed: &ParsedDecompressPut,
-    publish_extracted: bool,
+    intent: &CapturedZipIntent,
     max_decompressed_bytes: u64,
     cancel: &CancellationToken,
 ) -> S3Result<crate::zip::batch::FinalZipManifest> {
@@ -352,7 +353,7 @@ async fn recover_pending_manifest(
     let (stream, tail) = open_bound_zip(state, &archive.cid, sha, archive.size, cancel.clone())
         .await
         .map_err(proof_error)?;
-    let outcome = if publish_extracted {
+    let outcome = if intent.controls().publish_extracted {
         let outcome = tokio::select! {
             result = crate::zip::extract::extract_zip_stream_with_limits(
                 state, &parsed.target_prefix, stream,
@@ -372,7 +373,9 @@ async fn recover_pending_manifest(
     tail.finish().await.map_err(proof_error)?;
     if let Some(outcome) = outcome {
         let outcome = outcome?;
-        reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+        if intent.destination().is_none() {
+            reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+        }
         Ok(crate::zip::batch::final_zip_manifest(
             &outcome.entries,
             &outcome.failures,
@@ -395,6 +398,7 @@ fn request_contract(
     parsed: &ParsedDecompressPut,
     options: &ZipV2Options,
     principal: &str,
+    destination: Option<&ZipDestination>,
 ) -> S3Result<String> {
     let mut tags = super::parse_publication_tags(&req.headers)?;
     tags.sort_by(|left, right| left.key.cmp(&right.key));
@@ -405,7 +409,7 @@ fn request_contract(
         .transpose()
         .map_err(|_| failure("invalid ZIP Content-Type"))?;
     let metadata = crate::s3::ops::object::extract_custom_metadata(&req.headers);
-    let controls = serde_json::json!({
+    let mut controls = serde_json::json!({
         "contract_version": 1, "source": "direct",
         "principal": principal, "bucket": parsed.bucket, "source_key": parsed.key,
         "target_prefix": parsed.target_prefix,
@@ -415,6 +419,9 @@ fn request_contract(
         "result_version": options.result_version,
         "tags": tags, "content_type": content_type, "metadata": metadata,
     });
+    if let Some(target) = destination {
+        controls["output_bucket"] = serde_json::json!(target.bucket);
+    }
     serde_json::to_string(&controls)
         .map_err(|_| s3s::s3_error!(InternalError, "ZIP v2 contract encoding failed"))
 }
@@ -761,6 +768,7 @@ pub(super) async fn put(
     parsed: ParsedDecompressPut,
     controls: crate::zip::options::ParsedZipControls,
     max_decompressed_bytes: u64,
+    destination: Option<ZipDestination>,
 ) -> S3Result<S3Response<Body>> {
     crate::s3::http::reject_write_conditions(&req.headers, false)?;
     crate::s3::ops::storage_class::require_standard_write_headers(&req.headers)?;
@@ -796,9 +804,14 @@ pub(super) async fn put(
                 .map_err(|_| conflict())?;
         let options = super::replay_controls::direct_options(&controls, &historical.options)
             .map_err(|_| conflict())?;
-        let canonical =
-            serde_json::from_str(&request_contract(&req, &parsed, &options, &principal)?)
-                .map_err(|_| conflict())?;
+        let canonical = serde_json::from_str(&request_contract(
+            &req,
+            &parsed,
+            &options,
+            &principal,
+            destination.as_ref(),
+        )?)
+        .map_err(|_| conflict())?;
         let contract_expected = super::replay_controls::verify_direct_contract(
             &req.headers,
             &canonical,
@@ -822,7 +835,7 @@ pub(super) async fn put(
         )
     } else {
         let id = uuid::Uuid::new_v4().to_string();
-        let capture = crate::pinning::zip_policy::capture_zip_intent(
+        let capture = capture_zip_intent_for_destination(
             state.pinning.effective_config(),
             state.pinning.decompress_zip_config(),
             state.pinning.control_mode(),
@@ -834,10 +847,11 @@ pub(super) async fn put(
             },
             &controls,
             crate::pinning::decision::DecisionOrigin::new(&principal, &id),
+            destination.clone(),
         )
         .map_err(|_| super::invalid_pinning_argument("invalid ZIP intent capture"))?;
         let options = capture.v2_options().ok_or_else(conflict)?;
-        let contract = request_contract(&req, &parsed, &options, &principal)?;
+        let contract = request_contract(&req, &parsed, &options, &principal, destination.as_ref())?;
         let captured =
             serde_json::json!({"options": options, "target_prefix": parsed.target_prefix,
             "zip_intent": capture})
@@ -911,6 +925,9 @@ pub(super) async fn put(
             return Err(error);
         }
     };
+    if intent.as_ref().and_then(CapturedZipIntent::destination) != destination.as_ref() {
+        return Err(conflict());
+    }
     if let Some(capture) = &intent
         && (capture.bucket() != parsed.bucket
             || capture.source_key() != parsed.key
@@ -1052,7 +1069,7 @@ pub(super) async fn put(
             &archive,
             &sha,
             &parsed,
-            options.publish_extracted,
+            &intent,
             max_decompressed_bytes,
             &lease.cancelled,
         )
@@ -1114,7 +1131,9 @@ pub(super) async fn put(
                 result = crate::zip::extract::extract_zip_stream_with_limits(state, &parsed.target_prefix, archive_stream, limits) => result?,
                 _ = lease.cancelled.cancelled() => return Err(conflict()),
             };
-            reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+            if intent.destination().is_none() {
+                reject_archive_key_collision(&parsed.key, &outcome.entries)?;
+            }
             crate::zip::batch::final_zip_manifest(
                 &outcome.entries,
                 &outcome.failures,
@@ -1129,7 +1148,9 @@ pub(super) async fn put(
         recovered_source_guard
     } else {
         let tx = state.store.db().begin().await.map_err(AppError::from)?;
-        crate::store::import::ownership::lock_bucket_for_ownership(&tx, &parsed.bucket).await?;
+        crate::store::import::ownership::lock_zip_buckets(&tx, &intent)
+            .await
+            .map_err(store_error)?;
         let items = manifest.manifest_items();
         let ids = manifest
             .successful
@@ -1138,12 +1159,17 @@ pub(super) async fn put(
             .collect::<BTreeMap<_, _>>();
         let admission = async {
             let source_guard = if options.publish_source {
+                let output_keys = if intent.destination().is_none() {
+                    ids.keys().cloned().collect()
+                } else {
+                    Default::default()
+                };
                 Some(
                     crate::store::import::ownership::admit_zip_v2_source_in_transaction(
                         &tx,
                         &parsed.bucket,
                         &parsed.key,
-                        &ids.keys().cloned().collect(),
+                        &output_keys,
                         &format!("zip-v2-source:{id}"),
                         chrono::Utc::now(),
                     )
@@ -1197,7 +1223,7 @@ pub(super) async fn put(
         .map(|file| {
             publication::PublicationObject::from_put(
                 uuid::Uuid::new_v4().to_string(),
-                &parsed.bucket,
+                intent.output_bucket(),
                 &file.object_key,
                 file.cid.clone(),
                 file.size,
@@ -1354,26 +1380,42 @@ pub(super) async fn status(state: &AppState, req: S3Request<Body>) -> S3Result<S
         } else {
             None
         };
-        if !scope.is_unrestricted() {
-            if let Some(intake) = &v2_mpu_intake {
-                let options = intake.options().map_err(|_| conflict())?;
-                super::super::authorize_zip(
-                    &scope,
+        if let Some(intake) = &v2_mpu_intake {
+            let options = intake.options().map_err(|_| conflict())?;
+            let intent = intake.zip_intent().map_err(|_| conflict())?;
+            let destination = intent.as_ref().and_then(CapturedZipIntent::destination);
+            super::super::authorize_zip(
+                &scope,
+                Action::GetDecompressZipStatus,
+                &key,
+                destination
+                    .is_none()
+                    .then_some(intake.target_prefix.as_str()),
+                Some(&options),
+                None,
+            )?;
+            if let Some(target) = destination {
+                super::super::zip_destination(
+                    state,
+                    &principal,
+                    &bucket,
+                    Some(&target.bucket),
                     Action::GetDecompressZipStatus,
-                    &key,
-                    Some(&intake.target_prefix),
-                    Some(&options),
+                    &intake.target_prefix,
                     None,
-                )?;
-            } else {
-                super::super::authorize_zip_status(
-                    &scope,
-                    Action::GetDecompressZipStatus,
-                    &key,
-                    &legacy.batch.captured_options,
-                    false,
-                )?;
+                )
+                .await?;
             }
+        } else {
+            super::super::authorize_zip_status(
+                (state, &principal, &bucket),
+                &scope,
+                Action::GetDecompressZipStatus,
+                &key,
+                &legacy.batch.captured_options,
+                false,
+            )
+            .await?;
         }
         let settled_zero_status = if legacy.batch.source == "mpu"
             && v2_mpu_intake.is_some()
@@ -1433,12 +1475,14 @@ pub(super) async fn status(state: &AppState, req: S3Request<Body>) -> S3Result<S
         ));
     };
     super::super::authorize_zip_status(
+        (state, &principal, &bucket),
         &scope,
         Action::GetDecompressZipStatus,
         &key,
         &found.captured_options,
         true,
-    )?;
+    )
+    .await?;
     if found.state == "completed" {
         if let Some(root) = zip::snapshot(state.store.db(), id).await?
             && root.batch.state == "published"

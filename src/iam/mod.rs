@@ -68,6 +68,7 @@ enum BucketGrant {
     ReadWrite,
 }
 
+#[derive(Clone)]
 pub struct Scope<'a> {
     grant: BucketGrant,
     owner: bool,

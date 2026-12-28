@@ -31,8 +31,7 @@ pub(super) struct NewObject<'a> {
 pub(super) async fn publish_objects(
     tx: &DatabaseTransaction,
     request: &CapturedZipPublication,
-    ordered: Vec<&PublicationObject>,
-    state: BucketVersioningState,
+    archive: Option<&PublicationObject>,
     now: DateTime<Utc>,
     maintenance: &mut PublicationLease<'_>,
     selection: &CapturedZipIntent,
@@ -41,9 +40,20 @@ pub(super) async fn publish_objects(
     Vec<VersionBinding>,
     Vec<ZipSelectedLease>,
 )> {
-    let rows = write_set(
+    let bucket = request.capture.output_bucket();
+    let (separate, combined) = match archive {
+        Some(source) if source.bucket != bucket => (Some(source), None),
+        _ => (None, archive),
+    };
+    let mut ordered = combined
+        .into_iter()
+        .chain(&request.successes)
+        .collect::<Vec<_>>();
+    ordered.sort_by(|a, b| a.key.cmp(&b.key));
+    let state = crate::store::bucket::lock_versioning_state(tx, bucket).await?;
+    let mut rows = write_set(
         tx,
-        request.capture.bucket(),
+        bucket,
         ordered,
         &request.manifest,
         state,
@@ -51,6 +61,23 @@ pub(super) async fn publish_objects(
         maintenance,
     )
     .await?;
+    if let Some(source) = separate {
+        let state = crate::store::bucket::lock_versioning_state(tx, &source.bucket).await?;
+        // The archive never belongs to the output manifest, even for equal keys.
+        let archive_rows = write_set(
+            tx,
+            &source.bucket,
+            vec![source],
+            &Default::default(),
+            state,
+            now,
+            maintenance,
+        )
+        .await?;
+        rows.source = archive_rows.source;
+        rows.fresh.extend(archive_rows.fresh);
+        rows.results.extend(archive_rows.results);
+    }
     let WrittenSet {
         fresh,
         results,

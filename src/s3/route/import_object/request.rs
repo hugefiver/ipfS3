@@ -23,6 +23,7 @@ pub(super) struct ParsedSubmitQuery {
     pub bucket: String,
     pub key: String,
     pub zip_query: (Option<String>, bool, bool),
+    pub target_bucket: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -68,7 +69,7 @@ pub(super) fn parse_submit_query(uri: &Uri) -> S3Result<ParsedSubmitQuery> {
     for (name, value) in &query {
         match name.as_str() {
             "ipfs3-import" if import_value.is_none() => import_value = Some(value.as_str()),
-            "decompress-zip" => {}
+            "decompress-zip" | "ipfs3-zip-target-bucket" => {}
             _ => return Err(invalid_import()),
         }
     }
@@ -79,6 +80,7 @@ pub(super) fn parse_submit_query(uri: &Uri) -> S3Result<ParsedSubmitQuery> {
         bucket,
         key,
         zip_query: crate::zip::options::parse_authenticated_zip_query(&query)?,
+        target_bucket: crate::zip::options::target_bucket(&query)?.map(str::to_owned),
     })
 }
 
@@ -243,6 +245,7 @@ pub(super) struct V2ImportContract<'a> {
     pub bucket: &'a str,
     pub key: &'a str,
     pub prefix: &'a str,
+    pub target_bucket: Option<&'a str>,
     pub expected: Option<&'a str>,
     pub options: &'a ZipV2Options,
     pub object_content_type: Option<&'a str>,
@@ -266,7 +269,7 @@ pub(super) fn v2_import_contract(request: &V2ImportContract<'_>) -> S3Result<(St
         .map(|t| (&t.key, &t.value))
         .collect::<std::collections::BTreeMap<_, _>>();
     // root_enabled is a captured server default, not an incoming signed field.
-    let contract = serde_json::to_string(&(
+    let mut contract = serde_json::json!([
         "import-zip-v2",
         request.principal,
         request.bucket,
@@ -283,9 +286,11 @@ pub(super) fn v2_import_contract(request: &V2ImportContract<'_>) -> S3Result<(St
         request.object_content_type,
         metadata,
         tags,
-    ))
-    .map_err(|_| invalid_import())?;
-    Ok((contract, descriptor))
+    ]);
+    if let Some(target) = request.target_bucket {
+        contract.as_array_mut().unwrap().push(target.into());
+    }
+    Ok((contract.to_string(), descriptor))
 }
 
 pub(super) fn request_fingerprint(
@@ -309,30 +314,21 @@ pub(super) fn request_fingerprint(
 /// A ZIP request's captured default/override is part of the signed admission
 /// identity, not re-evaluated from the current process configuration on replay.
 pub(super) fn request_zip_fingerprint(
-    source: &ImportSource,
-    principal: &str,
-    object_content_type: Option<&str>,
-    metadata: &HashMap<String, String>,
-    tags: &[ObjectTag],
-    decompress_prefix: &str,
+    prior: &str,
     capture: ZipRootCapture,
+    target_bucket: Option<&str>,
 ) -> S3Result<String> {
-    let prior = request_fingerprint(
-        source,
-        principal,
-        object_content_type,
-        metadata,
-        tags,
-        Some(decompress_prefix),
-    )?;
     // The configured default is not a request field: changing it must not
     // invalidate a signed client-token replay of the original captured job.
     let signed_override = match capture {
         ZipRootCapture::Configured(_) => None,
         ZipRootCapture::Tagged(value) => Some(value),
     };
-    let canonical = serde_json::to_vec(&("import-zip-root-v1", prior, signed_override))
-        .map_err(|_| invalid_import())?;
+    let canonical = match target_bucket {
+        Some(target) => serde_json::to_vec(&("import-zip-root-v1", prior, signed_override, target)),
+        None => serde_json::to_vec(&("import-zip-root-v1", prior, signed_override)),
+    }
+    .map_err(|_| invalid_import())?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
 }
 

@@ -301,18 +301,19 @@ pub(crate) async fn delete_locked_upload(
         ))
         .await?;
     }
+    let output = super::hot_unpin::zip_output_bucket(backend);
     super::hot_unpin::release_from(
         tx,
         &format!(
             "WITH staged AS (
-               SELECT b.id,b.bucket,b.token,b.input_identity,b.manifest_prepared {batch}
+               SELECT b.id,b.bucket,b.token,b.input_identity,b.manifest_prepared,{output} AS output_bucket {batch}
              )
              SELECT u.bucket,p.cid FROM multipart_parts p
              JOIN multipart_uploads u ON u.upload_id=p.upload_id WHERE u.upload_id=$1
              UNION ALL SELECT s.bucket,r.prepared_archive_cid FROM staged s
              JOIN zip_mpu_replays r ON r.batch_id=s.id
              WHERE s.token=s.id AND s.input_identity=s.id AND r.archive_cid IS NULL
-             UNION ALL SELECT s.bucket,m.cid FROM staged s
+             UNION ALL SELECT s.output_bucket,m.cid FROM staged s
              JOIN zip_manifest_entries m ON m.batch_id=s.id
              WHERE s.manifest_prepared AND m.version_row_id IS NULL"
         ),
@@ -1072,6 +1073,19 @@ mod tests {
         tx.rollback().await.unwrap();
         assert!(hot_candidates(&db).await.is_empty());
 
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared(r#"UPDATE zip_batches SET captured_options='{"destination":{"bucket":"other-bucket","incarnation":"other"}}' WHERE id='upload-1'"#).await.unwrap();
+        delete_upload(&tx, &target.upload_id).await.unwrap();
+        assert_eq!(
+            hot_candidates(&tx).await,
+            [
+                ("other-bucket".to_owned(), "QmLegacyEntry".to_owned()),
+                ("test-bucket".to_owned(), "QmLegacyArchive".to_owned()),
+                ("test-bucket".to_owned(), "QmOld".to_owned()),
+            ]
+        );
+        tx.rollback().await.unwrap();
+
         assert_eq!(
             abort_with_bucket_lock(&db, &target).await,
             AbortExactIncompleteUploadResult::Applied
@@ -1091,6 +1105,11 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_active_zip_upload_releases_its_execution_staging() {
+        check_cancelled_staging("test-bucket").await;
+        check_cancelled_staging("assets").await;
+    }
+
+    async fn check_cancelled_staging(output_bucket: &str) {
         let db = setup_with_hot_unpin().await;
         seed_upload_and_part(&db).await;
         db.execute_unprepared(
@@ -1111,6 +1130,18 @@ mod tests {
         )
         .await
         .unwrap();
+        if output_bucket == "assets" {
+            db.execute_unprepared(r#"INSERT INTO buckets(name) VALUES ('assets');
+                INSERT INTO hot_unpin_buckets(bucket) VALUES ('assets');
+                UPDATE zip_batches SET captured_options='{"zip_intent":{"destination":{"bucket":"assets","incarnation":"assets-id"}}}',
+                    epoch=1,worker='worker',lease_until='2999-01-01T00:00:00Z';
+                INSERT INTO zip_v2_targets(batch_id,object_key,mutation_id,expected_generation,epoch)
+                    VALUES ('upload-1','out/entry','entry-guard',1,1);
+                INSERT INTO import_destinations(bucket,key,generation,mutation_id,updated_at)
+                    VALUES ('assets','out/entry',1,'entry-guard',CURRENT_TIMESTAMP);
+                INSERT INTO standard_mutation_leases(bucket,key,mutation_id,generation,lease_until)
+                    VALUES ('assets','out/entry','entry-guard',1,'2999-01-01T00:00:00Z');"#).await.unwrap();
+        }
         let target = upload_target(&db, "upload-1").await;
         let tx = db.begin().await.unwrap();
         crate::store::import::ownership::lock_bucket_for_ownership(&tx, &target.bucket)
@@ -1138,11 +1169,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(execution.state, "fenced");
-        assert_eq!(
-            hot_candidates(&db).await,
-            ["QmArtifact", "QmEntry", "QmOld", "QmRoot"]
-                .map(|cid| ("test-bucket".to_owned(), cid.to_owned()))
-        );
+        let mut expected = [
+            ("test-bucket".to_owned(), "QmArtifact".to_owned()),
+            (output_bucket.to_owned(), "QmEntry".to_owned()),
+            ("test-bucket".to_owned(), "QmOld".to_owned()),
+            (output_bucket.to_owned(), "QmRoot".to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(hot_candidates(&db).await, expected);
+        if output_bucket == "assets" {
+            assert!(db.query_one(Statement::from_string(db.get_database_backend(),
+                "SELECT 1 FROM import_destinations WHERE mutation_id='entry-guard' UNION ALL SELECT 1 FROM standard_mutation_leases WHERE mutation_id='entry-guard'"))
+                .await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use crate::{
             same_action_definition,
         },
         config::from_canonical_json,
-        evaluator::{LifecycleEvaluationContext, evaluate_candidate},
+        evaluator::{LifecycleEvaluationContext, effective_winner},
         model::{
             ClaimedLifecycleAction, LifecycleCandidate, LifecycleTargetIdentity,
             VersionLifecycleCandidate,
@@ -64,15 +64,19 @@ pub(crate) async fn revalidate_transition(
         .filter(object_version::Column::Sequence.gt(target.sequence))
         .count(txn)
         .await?;
-    let expected = evaluate_candidate(&LifecycleEvaluationContext {
-        candidate: &candidate,
-        tags: &tags,
-        public_version_count,
-        newer_noncurrent_count,
-        config_revision: row.revision,
-        configuration: &configuration,
-        database_now: database_now(txn).await?,
-    })?;
+    let expected = effective_winner(
+        txn,
+        &LifecycleEvaluationContext {
+            candidate: &candidate,
+            tags: &tags,
+            public_version_count,
+            newer_noncurrent_count,
+            config_revision: row.revision,
+            configuration: &configuration,
+            database_now: database_now(txn).await?,
+        },
+    )
+    .await?;
     if !expected
         .as_ref()
         .is_some_and(|expected| action_matches_expected(action, expected))

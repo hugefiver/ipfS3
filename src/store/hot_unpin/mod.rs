@@ -7,7 +7,8 @@ use crate::{error::AppResult, kubo::KuboClient};
 mod events;
 mod holders;
 pub(crate) use events::{
-    confirm_repin, legacy_input_cid, reacquire, release_from, release_import, release_zip_execution,
+    confirm_repin, legacy_input_cid, reacquire, release_from, release_import,
+    release_zip_execution, zip_output_bucket,
 };
 #[cfg(test)]
 mod tests;

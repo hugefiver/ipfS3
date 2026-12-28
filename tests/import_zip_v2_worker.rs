@@ -69,6 +69,10 @@ async fn submit(harness: &ImportHarness, token: &str, source: &str) -> String {
 }
 
 async fn wait_for_state(harness: &ImportHarness, id: &str) -> &'static str {
+    wait_for_key_state(harness, id, "archive.zip").await
+}
+
+async fn wait_for_key_state(harness: &ImportHarness, id: &str, key: &str) -> &'static str {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let status = import_intake::read_for_path(
@@ -76,7 +80,7 @@ async fn wait_for_state(harness: &ImportHarness, id: &str) -> &'static str {
                 id,
                 "test",
                 &harness.bucket,
-                "archive.zip",
+                key,
             )
             .await
             .unwrap()
@@ -138,6 +142,83 @@ async fn admit_one_output(harness: &ImportHarness, id: &str, archive: &[u8]) -> 
     .unwrap();
     tx.commit().await.unwrap();
     claim
+}
+
+#[tokio::test]
+async fn signed_cross_bucket_import_binds_destination_and_preserves_archive_receipt() {
+    let harness = start_import_harness(ImportHarnessConfig::default()).await;
+    let db = harness.state.store.db();
+    store::bucket::create(db, "assets", None).await.unwrap();
+    let archive = legal_single_entry_zip();
+    let archive_size = archive.len();
+    harness.set_cat_body(CID, archive);
+    let key = "out/file.txt";
+    let submit_to = |target: &'static str, extract: &'static str| {
+        let harness = &harness;
+        async move {
+            let mut controls = headers("cross-bucket-v2");
+            controls.insert(
+                "x-ipfs3-zip-publish-source",
+                HeaderValue::from_static("true"),
+            );
+            controls.insert(
+                "x-ipfs3-zip-publish-extracted",
+                HeaderValue::from_static(extract),
+            );
+            send_sigv4(
+                reqwest::Method::POST,
+                &harness.endpoint,
+                &harness.bucket,
+                key,
+                &[
+                    ("ipfs3-import", ""),
+                    ("decompress-zip", "out/"),
+                    ("ipfs3-zip-target-bucket", target),
+                ],
+                cid_xml().into_bytes(),
+                controls,
+                "test",
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        submit_to("assets", "false").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let accepted = submit_to("assets", "true").await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let id = accepted.headers()["x-ipfs3-import-job-id"]
+        .to_str()
+        .unwrap();
+    assert_eq!(wait_for_key_state(&harness, id, key).await, "ready");
+    let poll = get_import_status(&harness, &harness.bucket, key, id, None, None).await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    let xml = String::from_utf8(poll.into_body()).unwrap();
+    assert!(xml.contains(&format!("<ETag>{CID}</ETag><Size>{archive_size}</Size>")));
+    assert_eq!(
+        store::object::get_latest(db, &harness.bucket, key)
+            .await
+            .unwrap()
+            .cid,
+        CID
+    );
+    assert_eq!(
+        store::object::get_latest(db, "assets", key)
+            .await
+            .unwrap()
+            .size,
+        18
+    );
+    let replay = submit_to("assets", "true").await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(replay.headers()["x-ipfs3-import-job-id"], id);
+    assert_eq!(
+        submit_to("test-bkt", "true").await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(harness.kubo_call_count("/api/v0/add").await, 1);
+    harness.shutdown().await;
 }
 
 #[tokio::test]

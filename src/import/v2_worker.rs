@@ -401,7 +401,10 @@ async fn execute_inner(
         let (entries, failures) = if options.publish_extracted {
             let outcome = extract_artifact(
                 state,
-                &snapshot.source_key,
+                intent
+                    .destination()
+                    .is_none()
+                    .then_some(snapshot.source_key.as_str()),
                 &prefix,
                 &cid,
                 &digest,
@@ -436,16 +439,24 @@ async fn execute_inner(
             })
             .collect::<BTreeMap<_, _>>();
         let tx = db.begin().await.map_err(|_| RunError::Retry)?;
-        ownership::lock_bucket_for_ownership(&tx, &snapshot.bucket)
+        ownership::lock_zip_buckets(&tx, &intent)
             .await
-            .map_err(|_| RunError::Retry)?;
+            .map_err(|error| match error {
+                AppError::StaleContentMutation | AppError::NoSuchBucket(_) => RunError::Fenced,
+                _ => RunError::Retry,
+            })?;
         let source_guard = if options.publish_source {
+            let same_bucket_outputs = if intent.destination().is_none() {
+                mutation_ids.keys().cloned().collect()
+            } else {
+                BTreeSet::new()
+            };
             Some(
                 ownership::admit_zip_v2_source_in_transaction(
                     &tx,
                     &snapshot.bucket,
                     &snapshot.source_key,
-                    &mutation_ids.keys().cloned().collect(),
+                    &same_bucket_outputs,
                     &format!("zip-v2-source:{}", claim.batch_id),
                     crate::store::database_clock::database_now(&tx)
                         .await
@@ -571,7 +582,7 @@ async fn execute_inner(
             });
             successes.push(PublicationObject::from_put(
                 uuid::Uuid::new_v4().to_string(),
-                &snapshot.bucket,
+                intent.output_bucket(),
                 key,
                 cid.clone(),
                 size,
@@ -735,7 +746,7 @@ fn classify_source(error: &V2SourceError) -> RunError {
 
 struct UniqueOutputs<'a> {
     seen: BTreeSet<String>,
-    source_key: &'a str,
+    source_key: Option<&'a str>,
 }
 
 #[async_trait::async_trait]
@@ -743,7 +754,7 @@ impl ExtractionObserver for UniqueOutputs<'_> {
     type Error = std::io::Error;
 
     async fn entry_started(&mut self, key: &str) -> Result<(), Self::Error> {
-        if key == self.source_key || !self.seen.insert(key.to_owned()) {
+        if Some(key) == self.source_key || !self.seen.insert(key.to_owned()) {
             return Err(std::io::Error::other("duplicate ZIP output"));
         }
         Ok(())
@@ -761,7 +772,7 @@ impl ExtractionObserver for UniqueOutputs<'_> {
 
 async fn extract_artifact(
     state: &Arc<AppState>,
-    source_key: &str,
+    source_key: Option<&str>,
     prefix: &str,
     cid: &str,
     digest: &str,

@@ -7,12 +7,14 @@ mod config;
 mod error;
 mod profile;
 mod provider;
+mod recovery;
 mod streaming;
 mod transport;
 
 pub use config::{RpcProviderConfig, RpcProviderOptions, RpcProviderRegistry};
 pub(crate) use config::{validate_endpoint, validate_env_reference};
 pub use profile::{RpcAuth, RpcProfile, RpcStrategy};
+pub(crate) use recovery::recover;
 pub use transport::RpcTimeouts;
 
 use crate::{

@@ -45,18 +45,34 @@ pub(super) async fn verify_ownership(
         return Err(invalid());
     }
     if let Some(guard) = &authority.standard_guard {
+        let keys = request
+            .successes
+            .iter()
+            .map(|s| s.key.clone())
+            .collect::<Vec<_>>();
+        let output_bucket = request.capture.output_bucket();
         ownership::verify_standard_mutation_guard(
             tx,
             guard,
             &source.bucket,
             &source.key,
-            &request
-                .successes
-                .iter()
-                .map(|s| s.key.clone())
-                .collect::<Vec<_>>(),
+            if output_bucket == source.bucket {
+                &keys
+            } else {
+                &[]
+            },
         )
         .await?;
+        if output_bucket != source.bucket && !keys.is_empty() {
+            ownership::admit_zip_outputs_in_transaction(
+                tx,
+                output_bucket,
+                None,
+                &keys.into_iter().collect(),
+                crate::store::database_clock::database_now(tx).await?,
+            )
+            .await?;
+        }
         if authority.upload_target.is_none()
             && request.capture.origin().request_id != guard.mutation_id
         {
@@ -147,8 +163,9 @@ pub(in crate::store::pinning::publication) async fn publish_legacy_in_transactio
     replay: Option<&ZipCompletedReplay>,
     current_limits: &crate::pinning::config::ProviderLimitMap,
 ) -> AppResult<PublicationResult> {
-    // Read only after acquiring bucket, even for this compatibility adapter.
-    ownership::lock_bucket_for_ownership(tx, &request.object.bucket).await?;
+    // Read the lock set before taking either PostgreSQL bucket lock. The locked
+    // batch is checked against this capture again by verify_batch.
+    super::super::acquire_sqlite_publication_write_intent(tx, &request.object.bucket).await?;
     let row = zip_batch::Entity::find_by_id(&batch.batch_id)
         .one(tx)
         .await?

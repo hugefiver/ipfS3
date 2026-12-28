@@ -26,7 +26,7 @@ use crate::{
     pinning::{
         decision::{DecisionEffect, DecisionOrigin, ExtensionDecision},
         policy::PublicationContext,
-        zip_policy::{ZipCaptureContext, capture_zip_intent},
+        zip_policy::{ZipCaptureContext, capture_zip_intent_for_destination},
     },
     state::AppState,
     store::entities::import_job,
@@ -65,6 +65,7 @@ impl ImportObjectRoute {
         &self,
         req: S3Request<Body>,
     ) -> S3Result<S3Response<Body>> {
+        super::require_signed_zip_target(&req)?;
         if !self.coordinator.enabled() {
             return Err(AppError::ImportDisabled.into());
         }
@@ -106,7 +107,7 @@ impl ImportObjectRoute {
         let mut expected_sha256 = None;
         if let ZipOptions::V2(options) = &zip_options {
             validate_v2_import_headers(options, client_token.as_deref())?;
-            if !is_zip {
+            if !is_zip || (parsed_query.target_bucket.is_some() && !options.publish_extracted) {
                 return Err(s3s::s3_error!(
                     InvalidRequest,
                     "unsupported ZIP v2 import publication mode"
@@ -115,11 +116,27 @@ impl ImportObjectRoute {
         }
 
         let scope = access::scope(&self.state, &req, Some(&parsed_query.bucket)).await?;
+        let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
+        let destination = if let Some(prefix) = decompress_prefix {
+            super::zip_destination(
+                &self.state,
+                &principal,
+                &parsed_query.bucket,
+                parsed_query.target_bucket.as_deref(),
+                Action::ImportObject,
+                prefix,
+                Some(&tags),
+            )
+            .await?
+        } else {
+            None
+        };
+        let target = destination.as_ref().map(|d| d.bucket.as_str());
         super::authorize_zip(
             &scope,
             Action::ImportObject,
             &parsed_query.key,
-            decompress_prefix,
+            decompress_prefix.filter(|_| destination.is_none()),
             match &zip_options {
                 ZipOptions::Legacy => None,
                 ZipOptions::V2(options) => Some(options),
@@ -133,7 +150,6 @@ impl ImportObjectRoute {
             ParsedImportSource::Cid(cid) => ImportSource::Cid(cid),
             ParsedImportSource::Url(url) => ImportSource::Url(url),
         };
-        let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
         if let ZipOptions::V2(mut options) = zip_options {
             let prefix = decompress_prefix.expect("v2 prefix validated");
             let saved = execution::read_by_identity(
@@ -172,6 +188,7 @@ impl ImportObjectRoute {
                     if intent.origin().principal_id != principal
                         || intent.origin().request_id != id
                         || intent.bucket() != parsed_query.bucket
+                        || intent.destination().map(|d| d.bucket.as_str()) != target
                         || intent.source_key() != parsed_query.key
                         || intent.target_prefix() != prefix
                         || intent.v2_options().as_ref() != Some(&old)
@@ -179,19 +196,24 @@ impl ImportObjectRoute {
                     {
                         return Err(AppError::ImportIdempotencyConflict.into());
                     }
+                } else if target.is_some() {
+                    return Err(AppError::ImportIdempotencyConflict.into());
                 }
                 let original: serde_json::Value = serde_json::from_str(&saved.request_contract)
                     .map_err(|_| AppError::ImportIdempotencyConflict)?;
                 let array = original
                     .as_array()
-                    .filter(|array| array.len() == 16 && array[0] == "import-zip-v2")
+                    .filter(|array| {
+                        array.len() == 16 + usize::from(target.is_some())
+                            && array[0] == "import-zip-v2"
+                    })
                     .ok_or(AppError::ImportIdempotencyConflict)?;
                 expected_sha256 = serde_json::from_value(array[6].clone())
                     .map_err(|_| AppError::ImportIdempotencyConflict)?;
                 options = old;
                 None
             } else {
-                let intent = capture_zip_intent(
+                let intent = capture_zip_intent_for_destination(
                     self.state.pinning.effective_config(),
                     self.state.pinning.decompress_zip_config(),
                     self.state.pinning.control_mode(),
@@ -203,6 +225,7 @@ impl ImportObjectRoute {
                     },
                     controls.as_ref().expect("v2 controls validated"),
                     DecisionOrigin::new(&principal, &id),
+                    destination.clone(),
                 )
                 .map_err(|_| {
                     AppError::InvalidPinningRequest("invalid ZIP intent capture".into())
@@ -216,6 +239,7 @@ impl ImportObjectRoute {
                 bucket: &parsed_query.bucket,
                 key: &parsed_query.key,
                 prefix,
+                target_bucket: target,
                 expected: expected_sha256.as_deref(),
                 options: &options,
                 object_content_type: object_content_type.as_deref(),
@@ -299,16 +323,8 @@ impl ImportObjectRoute {
             &tags,
             decompress_prefix,
         )?;
-        let request_fingerprint = match (decompress_prefix, root_capture) {
-            (Some(prefix), Some(capture)) => request_zip_fingerprint(
-                &source,
-                &principal,
-                object_content_type.as_deref(),
-                &metadata,
-                &tags,
-                prefix,
-                capture,
-            )?,
+        let request_fingerprint = match root_capture {
+            Some(capture) => request_zip_fingerprint(&prior_fingerprint, capture, target)?,
             _ => prior_fingerprint.clone(),
         };
 
@@ -324,7 +340,7 @@ impl ImportObjectRoute {
             {
                 Ok(Some(existing)) => return accepted_response(&req.uri, &existing),
                 Ok(None) => {}
-                Err(AppError::ImportIdempotencyConflict) => {
+                Err(AppError::ImportIdempotencyConflict) if target.is_none() => {
                     if is_zip {
                         match ownership::preflight_idempotent_submission(
                             self.state.store.db(),
@@ -398,7 +414,7 @@ impl ImportObjectRoute {
         let zip_intent =
             if let (Some(prefix), Some(controls)) = (decompress_prefix, controls.as_ref()) {
                 Some(
-                    capture_zip_intent(
+                    capture_zip_intent_for_destination(
                         self.state.pinning.effective_config(),
                         self.state.pinning.decompress_zip_config(),
                         self.state.pinning.control_mode(),
@@ -410,6 +426,7 @@ impl ImportObjectRoute {
                         },
                         controls,
                         DecisionOrigin::new(&principal, &job_id),
+                        destination,
                     )
                     .map_err(|_| {
                         AppError::InvalidPinningRequest("invalid ZIP intent capture".into())
@@ -480,7 +497,7 @@ impl ImportObjectRoute {
         let parsed = parse_status_query(&req.uri)?;
         let principal = crate::s3::ops::object::principal_id(&self.state, &req)?;
         let scope = access::scope(&self.state, &req, Some(&parsed.bucket)).await?;
-        if let Some(status) = import_intake::read_for_path(
+        if let Some((status, capture)) = import_intake::read_for_path_with_capture(
             self.state.store.db(),
             &parsed.job_id,
             &principal,
@@ -489,24 +506,15 @@ impl ImportObjectRoute {
         )
         .await?
         {
-            if !scope.is_unrestricted() {
-                let capture = execution::read(self.state.store.db(), &parsed.job_id)
-                    .await?
-                    .filter(|row| {
-                        row.source == "import"
-                            && row.owner == principal
-                            && row.bucket == parsed.bucket
-                            && row.source_key == parsed.key
-                    })
-                    .ok_or(AppError::NoSuchImportJob)?;
-                super::authorize_zip_status(
-                    &scope,
-                    Action::GetImportStatus,
-                    &parsed.key,
-                    &capture.captured_options,
-                    true,
-                )?;
-            }
+            super::authorize_zip_status(
+                (&self.state, &principal, &parsed.bucket),
+                &scope,
+                Action::GetImportStatus,
+                &parsed.key,
+                &capture,
+                true,
+            )
+            .await?;
             if parsed.continuation_sequence.is_some() {
                 return Err(AppError::InvalidImportRequest.into());
             }
@@ -520,11 +528,28 @@ impl ImportObjectRoute {
         )
         .await?
         .ok_or(AppError::NoSuchImportJob)?;
+        let mut prefix = job.decompress_prefix.as_deref();
+        if let Some(json) = &job.zip_intent_json {
+            let intent = crate::store::pinning::publication::decode_zip_capture_json(json)?;
+            if let Some(destination) = intent.destination() {
+                super::zip_destination(
+                    &self.state,
+                    &principal,
+                    &parsed.bucket,
+                    Some(&destination.bucket),
+                    Action::GetImportStatus,
+                    intent.target_prefix(),
+                    None,
+                )
+                .await?;
+                prefix = None;
+            }
+        }
         super::authorize_zip(
             &scope,
             Action::GetImportStatus,
             &parsed.key,
-            job.decompress_prefix.as_deref(),
+            prefix,
             None,
             None,
         )?;

@@ -9,6 +9,52 @@ use wiremock::{
     matchers::{method, path, query_param},
 };
 
+#[tokio::test]
+async fn shutdown_unblocks_repair_waiters_before_http_drain_and_leave() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut store = Store::open(db.clone()).await.unwrap();
+    let participant = store.join_repo().await.unwrap();
+    let stop = CancellationToken::new();
+    let worker = start(
+        participant.clone(),
+        db.clone(),
+        KuboClient::new("http://127.0.0.1:1".into()),
+        MaintenanceConfig::default(),
+        stop.clone(),
+    );
+    let (started, running) = tokio::sync::oneshot::channel();
+    let mut repair = store
+        .spawn_repair("version".into(), async move {
+            started.send(()).unwrap();
+            std::future::pending().await
+        })
+        .unwrap();
+    running.await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (result, closed) = tokio::join!(worker, repair.changed());
+        result.unwrap();
+        assert!(closed.is_err());
+        assert!(
+            store
+                .spawn_repair("late".into(), std::future::pending())
+                .is_none()
+        );
+        assert!(
+            db.query_one(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT instance FROM repo_gateways"
+            ))
+            .await
+            .unwrap()
+            .is_some()
+        );
+        participant.leave().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn scenario(db: DatabaseConnection, peer: DatabaseConnection) {
     store::run_migrations(&db).await.unwrap();
     let mut left = Store::new(db.clone());

@@ -24,7 +24,10 @@ const V2_HEADERS: [&str; 5] = [
 
 mod controls;
 pub use controls::{ParsedZipControls, parse_authenticated_zip_controls};
-pub(crate) use controls::{parse_authenticated_zip_query, parse_authenticated_zip_tagging};
+pub(crate) use controls::{
+    parse_authenticated_zip_query, parse_authenticated_zip_tagging, target_bucket,
+    valid_bucket_name,
+};
 mod historical;
 pub use historical::{HistoricalZipOptions, decode_historical_zip_options};
 
@@ -324,6 +327,36 @@ mod tests {
             http::header::AUTHORIZATION,
             HeaderValue::from_str(&auth).unwrap(),
         );
+    }
+
+    #[test]
+    fn target_bucket_requires_valid_unique_name_and_extraction() {
+        let target = |name: &str| ("ipfs3-zip-target-bucket".to_owned(), name.to_owned());
+        let prefix = ("decompress-zip".to_owned(), "out/".to_owned());
+        let parse = |headers: &HeaderMap, pairs: &[(String, String)]| {
+            parse_authenticated_zip_controls(headers, pairs, &[], true, false)
+        };
+        let legacy = HeaderMap::new();
+        let pairs = [prefix.clone(), target("assets-1.prod")];
+        assert_eq!(target_bucket(&pairs).unwrap(), Some("assets-1.prod"));
+        assert!(parse(&legacy, &pairs).is_ok());
+        assert!(parse(&headers("true", "false", "source"), &pairs).is_err());
+        assert!(parse(&legacy, &[target("assets")]).is_err());
+        assert!(target_bucket(&[target("assets"), target("assets")]).is_err());
+        for name in [
+            "",
+            "ab",
+            "A.b",
+            "a/b",
+            "a..b",
+            "-abc",
+            "abc.",
+            "127.0.0.1",
+            &"a".repeat(64),
+        ] {
+            assert!(target_bucket(&[target(name)]).is_err(), "{name}");
+            assert!(parse(&legacy, &[prefix.clone(), target(name)]).is_err());
+        }
     }
 
     #[test]

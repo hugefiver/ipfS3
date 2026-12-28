@@ -37,6 +37,7 @@ pub(crate) struct Car {
     root: Cid,
     limits: StructuralLimits,
     directory_limits: Option<DirectoryCarLimits>,
+    unixfs_only: bool,
     root_kind: Option<DirectoryRootKind>,
     header: bool,
     length: Option<usize>,
@@ -48,6 +49,23 @@ pub(crate) struct Car {
     block_count: u64,
 }
 impl Car {
+    pub(crate) fn new_unixfs(root: &str, max_car_bytes: u64) -> Result<Self, Failure> {
+        let mut car = Self::new(
+            root,
+            ClusterTransferLimits {
+                max_car_bytes,
+                ..Default::default()
+            },
+        )?;
+        car.unixfs_only = true;
+        Ok(car)
+    }
+
+    pub(crate) fn finish_import(&self) -> Result<(u64, u64), Failure> {
+        self.finish()?;
+        Ok((self.block_count, self.payload_bytes))
+    }
+
     pub fn new(root: &str, limits: ClusterTransferLimits) -> Result<Self, Failure> {
         Self::with_limits(
             root,
@@ -80,6 +98,7 @@ impl Car {
             root: cbor::canonical(root),
             limits,
             directory_limits,
+            unixfs_only: false,
             root_kind: None,
             header: false,
             length: None,
@@ -161,8 +180,14 @@ impl Car {
         }
         let links = match cid.codec() {
             0x55 => Vec::new(),
-            0x70 => dagpb::links(payload)?,
-            0x71 => cbor::links(payload)?,
+            0x70 => {
+                let links = dagpb::links(payload)?;
+                if self.unixfs_only {
+                    validate_unixfs(unixfs_data(payload)?)?;
+                }
+                links
+            }
+            0x71 if !self.unixfs_only => cbor::links(payload)?,
             _ => return Err(cbor::invalid()),
         };
         let record_metadata = links
@@ -236,7 +261,7 @@ fn data<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
 /// The hashed PBNode has already passed dagpb::links. Inspect its actual UnixFS
 /// Data message, not files/stat Type or a caller's directory flag. No payload is
 /// retained after this one bounded block is parsed.
-fn directory_root_kind(mut node: &[u8]) -> Result<DirectoryRootKind, Failure> {
+fn unixfs_data(mut node: &[u8]) -> Result<&[u8], Failure> {
     let mut unixfs = None;
     while !node.is_empty() {
         match number(&mut node)? {
@@ -247,7 +272,31 @@ fn directory_root_kind(mut node: &[u8]) -> Result<DirectoryRootKind, Failure> {
             _ => return Err(cbor::invalid()),
         }
     }
-    let mut bytes = unixfs.ok_or_else(cbor::invalid)?;
+    unixfs.ok_or_else(cbor::invalid)
+}
+
+fn validate_unixfs(mut bytes: &[u8]) -> Result<(), Failure> {
+    let mut kind = None;
+    while !bytes.is_empty() {
+        match number(&mut bytes)? {
+            8 if kind.is_none() => kind = Some(number(&mut bytes)?),
+            18 | 34 | 66 => {
+                data(&mut bytes)?;
+            }
+            24 | 32 | 40 | 48 | 56 => {
+                number(&mut bytes)?;
+            }
+            _ => return Err(cbor::invalid()),
+        }
+    }
+    match kind {
+        Some(0 | 1 | 2 | 5) => Ok(()),
+        _ => Err(cbor::invalid()),
+    }
+}
+
+fn directory_root_kind(node: &[u8]) -> Result<DirectoryRootKind, Failure> {
+    let mut bytes = unixfs_data(node)?;
     let mut seen = BTreeSet::new();
     let mut kind = None;
     let mut bitmap = None;

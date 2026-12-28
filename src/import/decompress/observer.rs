@@ -24,8 +24,8 @@ use crate::{
 
 pub(super) struct ImportExtractionObserver<'a> {
     state: &'a AppState,
-    job_bucket: &'a str,
-    archive_key: &'a str,
+    output_bucket: &'a str,
+    archive_key: Option<&'a str>,
     claim: &'a ImportClaim,
     cancellation: &'a JobCancellation,
     reporter: &'a ProgressReporter,
@@ -39,16 +39,18 @@ pub(super) struct ImportExtractionObserver<'a> {
 impl<'a> ImportExtractionObserver<'a> {
     pub fn new(
         state: &'a AppState,
-        job_bucket: &'a str,
-        archive_key: &'a str,
+        capture: &'a crate::pinning::zip_policy::CapturedZipIntent,
         claim: &'a ImportClaim,
         cancellation: &'a JobCancellation,
         reporter: &'a ProgressReporter,
     ) -> Self {
         Self {
             state,
-            job_bucket,
-            archive_key,
+            output_bucket: capture.output_bucket(),
+            archive_key: capture
+                .destination()
+                .is_none()
+                .then_some(capture.source_key()),
             claim,
             cancellation,
             reporter,
@@ -87,7 +89,7 @@ impl ExtractionObserver for ImportExtractionObserver<'_> {
 
     async fn entry_started(&mut self, key: &str) -> Result<(), Self::Error> {
         ensure_active(self.cancellation)?;
-        if key == self.archive_key || !self.seen.insert(key.to_owned()) {
+        if Some(key) == self.archive_key || !self.seen.insert(key.to_owned()) {
             return Err(terminal_failure(
                 ImportFailureCode::InvalidArchive,
                 "ZIP output key collides with another import destination",
@@ -102,7 +104,7 @@ impl ExtractionObserver for ImportExtractionObserver<'_> {
         let generation = claim_extracted_target(
             self.state.store.db(),
             self.claim,
-            self.job_bucket,
+            self.output_bucket,
             key,
             Utc::now(),
         )
@@ -130,7 +132,7 @@ impl ExtractionObserver for ImportExtractionObserver<'_> {
         self.successful.push(ZipPublicationEntry {
             entry: entry.clone(),
             target: ExpectedImportTarget {
-                bucket: self.job_bucket.to_owned(),
+                bucket: self.output_bucket.to_owned(),
                 key: key.clone(),
                 generation,
             },
@@ -158,7 +160,7 @@ impl ExtractionObserver for ImportExtractionObserver<'_> {
             release_extracted_target(
                 self.state.store.db(),
                 self.claim,
-                self.job_bucket,
+                self.output_bucket,
                 key,
                 generation,
                 Utc::now(),

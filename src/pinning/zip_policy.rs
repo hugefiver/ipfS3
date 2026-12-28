@@ -13,6 +13,7 @@ mod select;
 pub use capture::{
     CapturedZipControls, CapturedZipIntent, ZipCaptureContext, ZipContract, capture_zip_intent,
 };
+pub(crate) use capture::{ZipDestination, capture_zip_intent_for_destination};
 pub use historical::{decode_legacy_v1_intent, decode_legacy_v2_intent};
 pub use rules::{ValidatedZipOutputRules, validate_zip_config};
 pub use select::{ZipBoundOutput, ZipIntentSelection, ZipSelectedLease, select_zip_intents};

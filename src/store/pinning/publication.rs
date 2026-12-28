@@ -36,6 +36,8 @@ use crate::{
 
 use super::{resources, tags};
 use crate::config::PrimaryPinMode;
+pub(crate) mod batch;
+pub(crate) mod conditions;
 mod hot_receipt;
 pub(crate) mod zip;
 mod zip_v2;
@@ -357,6 +359,7 @@ pub(crate) async fn publish_plain_put(
     request: PublicationRequest,
     incarnation: String,
     captured: DecidedPublish<'_>,
+    condition: Option<conditions::WriteCondition>,
 ) -> AppResult<PublicationResult> {
     validate_request(&request)?;
     captured.validate(&request)?;
@@ -368,6 +371,7 @@ pub(crate) async fn publish_plain_put(
         let limits = snapshot.limits.clone();
         let pin_decision = pin_decision.clone();
         let incarnation = incarnation.clone();
+        let condition = condition.clone();
         // Queue for SQLite's sole writer before checking out a connection. Waiting
         // PUTs otherwise occupy the read pool while SQLite sleeps in busy_timeout.
         let _writer = match &store.sqlite_put {
@@ -392,6 +396,7 @@ pub(crate) async fn publish_plain_put(
                         None,
                         &limits,
                         Some(pin_decision),
+                        condition.as_ref(),
                     )
                     .await?;
                     if pin_mode == PrimaryPinMode::Async {
@@ -485,6 +490,7 @@ pub async fn publish_decided_standard_object_with_hot_receipt(
 pub(crate) struct UploadCommit {
     pub target: MultipartUploadTargetIdentity,
     pub parts: Option<SelectedParts>,
+    pub condition: Option<conditions::WriteCondition>,
 }
 
 impl From<&MultipartUploadTargetIdentity> for UploadCommit {
@@ -492,6 +498,7 @@ impl From<&MultipartUploadTargetIdentity> for UploadCommit {
         Self {
             target: target.clone(),
             parts: None,
+            condition: None,
         }
     }
 }
@@ -1154,12 +1161,33 @@ pub(crate) async fn delete_version_with_admission(
     authorize_tags: Option<impl Fn(&[ObjectTag]) -> AppResult<()> + Send + Sync>,
     now: DateTime<Utc>,
 ) -> AppResult<DeleteVersionResult> {
+    delete_selected_version(db, bucket, key, selector, None, authorize_tags, now).await
+}
+
+pub(crate) async fn delete_selected_version(
+    db: &DatabaseConnection,
+    bucket: &str,
+    key: &str,
+    selector: VersionSelector,
+    expected_current: Option<&str>,
+    authorize_tags: Option<impl Fn(&[ObjectTag]) -> AppResult<()> + Send + Sync>,
+    now: DateTime<Utc>,
+) -> AppResult<DeleteVersionResult> {
     for retry in 0..=MAX_TRANSACTION_RETRIES {
         let txn = db.begin().await?;
         let result = async {
             lock_bucket_for_ownership(&txn, bucket).await?;
             let state = crate::store::bucket::get_versioning_state(&txn, bucket).await?;
             let current = crate::store::object_version::lock_current_row(&txn, bucket, key).await?;
+            if let Some(expected) = expected_current {
+                let current_id = match &current {
+                    Some(row) => row.object_id.clone(),
+                    None => crate::store::object::lock_legacy_current_id(&txn, bucket, key).await?,
+                };
+                if current_id.as_deref() != Some(expected) {
+                    return Err(AppError::StaleContentMutation);
+                }
+            }
             if let Some(authorize_tags) = &authorize_tags {
                 // Tagging locks the same version row before writing tags. In a suspended
                 // bucket a simple delete displaces the null slot, even if it is not current.
@@ -1770,6 +1798,7 @@ async fn publish_in_transaction_with_batch(
         hot_receipt,
         decided.map_or(limits, |snapshot| &snapshot.limits),
         pin_decision,
+        upload_commit.and_then(|upload| upload.condition.as_ref()),
     )
     .await?;
     if let Some(upload) = upload {
@@ -1806,10 +1835,14 @@ async fn publish_locked_object(
     hot_receipt: Option<&HotPublicationReceipt>,
     limits: &ProviderLimitMap,
     pin_decision: Option<String>,
+    condition: Option<&conditions::WriteCondition>,
 ) -> AppResult<(PublicationResult, DateTime<Utc>)> {
     let object = &request.object;
     let current =
         crate::store::object_version::lock_current_row(db, &object.bucket, &object.key).await?;
+    if let Some(condition) = condition {
+        condition.check(db, object, current.as_ref()).await?;
+    }
     if let Some(receipt) = hot_receipt {
         crate::store::residency::apply_hot_publication_verification(
             db,

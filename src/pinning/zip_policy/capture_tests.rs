@@ -129,6 +129,84 @@ fn r25_same_policy_v1_v2_default_is_per_exact_output_and_selection_is_pure() {
 }
 
 #[test]
+fn cross_bucket_capture_resolves_manual_and_automatic_outputs_at_the_destination() {
+    let config = fixture();
+    let zip = enabled();
+    let tags = [
+        ObjectTag::new("ipfs-s3:pin", "true"),
+        ObjectTag::new("ipfs-s3:content", "decompressed"),
+    ];
+    let destination = ZipDestination {
+        bucket: "photos".into(),
+        incarnation: "photos-id".into(),
+    };
+    let controls = parse_authenticated_zip_controls(
+        &HeaderMap::new(),
+        &[
+            ("decompress-zip".into(), "exports/".into()),
+            ("ipfs3-zip-target-bucket".into(), destination.bucket.clone()),
+        ],
+        &tags,
+        true,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    let capture = capture_zip_intent_for_destination(
+        &config,
+        &zip,
+        OptionalPinControlMode::Strict,
+        ZipCaptureContext {
+            bucket: "archives",
+            source_key: "exports/archive.zip",
+            target_prefix: "exports/",
+            tags: &tags,
+        },
+        &controls,
+        DecisionOrigin::new("tenant", "admission"),
+        Some(destination.clone()),
+    )
+    .unwrap();
+    let decoded =
+        CapturedZipIntent::decode_json(&serde_json::to_string(&capture).unwrap()).unwrap();
+    assert_eq!(decoded.destination(), Some(&destination));
+    let current = decoded
+        .resolve_current(&config, &zip, OptionalPinControlMode::Strict)
+        .unwrap();
+    let source = ZipBoundOutput {
+        bucket: "archives".into(),
+        ..bound("exports/archive.zip", "source")
+    };
+    let mut outputs = [bound(&source.key, "extracted")];
+    let files = manifest(&outputs);
+    for known in [None, Some(&files)] {
+        assert_eq!(current.io_provider_candidates(known).len(), 2);
+    }
+    let selected = select_zip_intents(&current, &files, Some(&source), &outputs).unwrap();
+    assert_eq!(selected.leases.len(), 2);
+    assert!(
+        selected
+            .leases
+            .iter()
+            .all(|lease| lease.owner == outputs[0])
+    );
+    assert!(
+        selected
+            .leases
+            .iter()
+            .any(|lease| lease.intent.source == LeaseSource::Manual)
+    );
+    assert!(
+        selected
+            .leases
+            .iter()
+            .any(|lease| lease.intent.source == LeaseSource::Automatic)
+    );
+    outputs[0].bucket = "elsewhere".into();
+    assert!(select_zip_intents(&current, &files, Some(&source), &outputs).is_err());
+}
+
+#[test]
 fn manual_decompressed_uses_each_successful_owner_without_copying_source_control() {
     let config = fixture();
     let tags = [
@@ -297,6 +375,13 @@ fn current_config_edits_change_execution_without_rewriting_capture_receipts() {
     let captured = capture(&config, &enabled(), true, &[], &[]).unwrap();
     let frozen = serde_json::to_string(&captured).unwrap();
     let decoded = CapturedZipIntent::decode_json(&frozen).unwrap();
+    assert_eq!(decoded.output_bucket(), decoded.bucket());
+    assert!(
+        serde_json::to_value(&decoded)
+            .unwrap()
+            .get("destination")
+            .is_none()
+    );
     config.policies[0].default_duration =
         crate::pinning::config::LeaseDuration::parse("90m").unwrap();
     config.policies[0].max_duration = crate::pinning::config::LeaseDuration::parse("3h").unwrap();

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Duration as ChronoDuration;
@@ -15,13 +15,15 @@ use crate::{
         Store,
         residency::{
             checkpoint_residency_backfill_in_transaction, claim_residency_backfill,
-            mark_hot_verified_in_transaction, pending_hot_residency_page,
+            mark_hot_verified_in_transaction, other_bucket_pending_hot, pending_hot_residency_page,
             record_residency_backfill_progress, release_residency_backfill_in_transaction,
         },
     },
 };
 
-const PAGE_SIZE: u64 = 2;
+const PAGE_SIZE: u64 = 64;
+const VERIFICATION_CONCURRENCY: usize = 2;
+const RECENT_ATTEMPTS: usize = 256;
 const CLAIM_LEASE: ChronoDuration = ChronoDuration::minutes(30);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -171,6 +173,10 @@ async fn process_claim<V: ResidencyVerifier>(
     settings: &WorkerSettings,
 ) -> AppResult<ProcessOutcome> {
     let mut pending = FuturesUnordered::new();
+    let mut buffered = VecDeque::new();
+    let mut after_bucket = String::new();
+    let mut probe_in_flight = false;
+    let mut recent = VecDeque::new();
     let mut cursor = claim.cursor.clone();
     let mut discovered = 0u64;
     let mut checkpointed = 0;
@@ -185,22 +191,57 @@ async fn process_claim<V: ResidencyVerifier>(
     );
     tokio::pin!(lease);
     loop {
-        if !exhausted {
-            let available = settings.page_size - pending.len() as u64;
-            let page = pending_hot_residency_page(store.db(), cursor.as_ref(), available).await?;
-            exhausted = page.complete;
-            for item in page.items {
-                discovered += 1;
-                let position = discovered;
-                let previous = cursor.replace(ResidencyBackfillCursor {
-                    version_row_id: item.identity.version_row_id.clone(),
-                });
-                outstanding.push((position, previous));
-                pending.push(async move {
-                    let receipt = verifier.verify_local_residency(&item.identity.cid).await;
-                    (position, item.identity, receipt)
-                });
+        while pending.len() < VERIFICATION_CONCURRENCY {
+            if buffered.is_empty() && !exhausted {
+                let page =
+                    pending_hot_residency_page(store.db(), cursor.as_ref(), settings.page_size)
+                        .await?;
+                exhausted = page.complete;
+                // Leave at least one verification slot for the ordered scan.
+                if !probe_in_flight && let Some(first) = page.items.first() {
+                    let candidates = other_bucket_pending_hot(
+                        store.db(),
+                        &first.identity.version_row_id,
+                        &mut after_bucket,
+                    )
+                    .await?;
+                    if let Some(extra) = candidates.into_iter().find(|candidate| {
+                        let id = &candidate.identity.version_row_id;
+                        !recent.contains(id)
+                            && !page
+                                .items
+                                .iter()
+                                .any(|item| &item.identity.version_row_id == id)
+                            && !outstanding.iter().any(|(_, _, active)| active == id)
+                    }) {
+                        buffered.push_back((extra, false));
+                    }
+                }
+                buffered.extend(page.items.into_iter().map(|item| (item, true)));
             }
+            let Some((item, primary)) = buffered.pop_front() else {
+                break;
+            };
+            let id = &item.identity.version_row_id;
+            let previous = cursor.clone();
+            if primary {
+                cursor = Some(ResidencyBackfillCursor {
+                    version_row_id: id.clone(),
+                });
+                // A speculative probe may have reached this row before the scan.
+                if recent.contains(id) || outstanding.iter().any(|(_, _, active)| active == id) {
+                    continue;
+                }
+            } else {
+                probe_in_flight = true;
+            }
+            discovered += 1;
+            let position = discovered;
+            outstanding.push((position, previous, id.clone()));
+            pending.push(async move {
+                let receipt = verifier.verify_local_residency(&item.identity.cid).await;
+                (position, item.identity, receipt, primary)
+            });
         }
         let result = tokio::select! {
             biased;
@@ -208,16 +249,23 @@ async fn process_claim<V: ResidencyVerifier>(
             _ = &mut lease => return Ok(ProcessOutcome::Contended),
             result = pending.next() => result,
         };
-        let Some((position, identity, receipt)) = result else {
+        let Some((position, identity, receipt, primary)) = result else {
             break;
         };
-        outstanding.retain(|(index, _)| *index != position);
+        if !primary {
+            probe_in_flight = false;
+        }
+        outstanding.retain(|(index, _, _)| *index != position);
+        if recent.len() == RECENT_ATTEMPTS {
+            recent.pop_front();
+        }
+        recent.push_back(identity.version_row_id.clone());
         let (prefix, safe_cursor) = outstanding
             .first()
-            .map_or((discovered, cursor.as_ref()), |(first, previous)| {
+            .map_or((discovered, cursor.as_ref()), |(first, previous, _)| {
                 (first - 1, previous.as_ref())
             });
-        let checkpoint = if prefix - checkpointed >= settings.page_size {
+        let checkpoint = if prefix - checkpointed >= VERIFICATION_CONCURRENCY as u64 {
             checkpointed = prefix;
             safe_cursor
         } else {
@@ -345,6 +393,10 @@ mod tests {
     }
 
     async fn seed_pending(store: &Store, suffix: &str, cid: &str) {
+        seed_in_bucket(store, "bucket", suffix, cid).await;
+    }
+
+    async fn seed_in_bucket(store: &Store, bucket: &str, suffix: &str, cid: &str) {
         let now = crate::store::database_clock::database_now(store.db())
             .await
             .unwrap();
@@ -353,7 +405,7 @@ mod tests {
         let key = format!("key-{suffix}");
         object::ActiveModel {
             id: Set(object_id.clone()),
-            bucket: Set("bucket".to_owned()),
+            bucket: Set(bucket.to_owned()),
             key: Set(key.clone()),
             cid: Set(cid.to_owned()),
             size: Set(1),
@@ -372,7 +424,7 @@ mod tests {
         .unwrap();
         object_version::ActiveModel {
             id: Set(version_id.clone()),
-            bucket: Set("bucket".to_owned()),
+            bucket: Set(bucket.to_owned()),
             key: Set(key),
             version_id: Set(None),
             kind: Set("object".to_owned()),
@@ -455,6 +507,67 @@ mod tests {
                 cid: cid.to_owned(),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn late_buckets_get_a_turn_on_both_sides_of_the_bulk_cursor() {
+        let store = test_store().await;
+        for n in 0..12 {
+            seed_pending(&store, &format!("m{n:02}"), &format!("bulk-{n}")).await;
+        }
+        let verifier = ScriptedVerifier {
+            failures: Mutex::new(HashMap::from([(CID_A.to_owned(), 1)])),
+            calls: Mutex::new(Vec::new()),
+        };
+        let mut settings = test_settings("worker-a");
+        settings.page_size = 2;
+        let token = CancellationToken::new();
+        struct LateWrites {
+            store: Store,
+            verifier: ScriptedVerifier,
+            inserted: tokio::sync::OnceCell<()>,
+        }
+        #[async_trait]
+        impl ResidencyVerifier for LateWrites {
+            async fn verify_local_residency(
+                &self,
+                cid: &str,
+            ) -> AppResult<LocalResidencyVerificationReceipt> {
+                self.inserted
+                    .get_or_init(|| async {
+                        for (bucket, suffix, late_cid) in
+                            [("late-a", "a", CID_A), ("late-z", "z", CID_B)]
+                        {
+                            crate::store::bucket::create(self.store.db(), bucket, None)
+                                .await
+                                .unwrap();
+                            seed_in_bucket(&self.store, bucket, suffix, late_cid).await;
+                        }
+                    })
+                    .await;
+                self.verifier.verify_local_residency(cid).await
+            }
+        }
+        let late = LateWrites {
+            store: store.clone(),
+            verifier,
+            inserted: tokio::sync::OnceCell::new(),
+        };
+        assert_eq!(
+            process_one(&store, &late, &token, &settings).await.unwrap(),
+            ProcessOutcome::Idle
+        );
+        let calls = late.verifier.calls.lock().await;
+        assert_eq!(calls.len(), 14);
+        assert!(calls[..10].iter().any(|cid| cid == CID_A));
+        assert!(calls[..10].iter().any(|cid| cid == CID_B));
+        assert_eq!(calls.iter().filter(|cid| cid.as_str() == CID_A).count(), 1);
+        drop(calls);
+        wait_verified(&store, "version-z").await;
+        process_one(&store, &late.verifier, &token, &settings)
+            .await
+            .unwrap();
+        wait_verified(&store, "version-a").await;
     }
 
     #[tokio::test]

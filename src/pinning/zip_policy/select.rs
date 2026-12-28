@@ -93,9 +93,9 @@ pub fn select_zip_intents(
     for output in successful {
         ensure!(
             valid(output)
-                && output.bucket == capture.bucket
+                && output.bucket == capture.output_bucket()
                 && output.key.starts_with(&capture.target_prefix)
-                && output.key != capture.source_key
+                && (output.bucket != capture.bucket || output.key != capture.source_key)
                 && !output.key.ends_with('/')
                 && keys.insert(&output.key)
                 && ids.insert(&output.object_id)

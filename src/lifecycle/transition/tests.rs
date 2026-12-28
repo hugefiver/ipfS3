@@ -14,6 +14,7 @@ use wiremock::{
 use super::*;
 
 mod exhaustion;
+mod promotion;
 use crate::{
     config::{LifecycleWorkerConfig, ValidatedLifecycleConfig},
     error::AppError,
@@ -463,7 +464,11 @@ async fn verify_hot(db: &DatabaseConnection, version: &object_version::Model) {
             CID,
         ),
         HOT_NODE,
-        "verified-hot-fixture",
+        &serde_json::to_string(&LocalResidencyVerificationReceipt {
+            node_identity: HOT_NODE.into(),
+            cid: CID.into(),
+        })
+        .unwrap(),
     )
     .await
     .unwrap();

@@ -450,6 +450,7 @@ async fn observer_wait_is_shutdown_cancel_safe_and_publishes_nothing() {
         let result = decompress_import_with_context(
             &execution_state,
             &job,
+            crate::import::zip_capture::legacy_capture(&job).unwrap(),
             artifact(archive.len()),
             &claim,
             &execution_cancellation,
@@ -627,6 +628,7 @@ async fn parser_and_limit_failures_are_terminal_and_publish_nothing() {
         let error = decompress_import_with_context(
             &state,
             &job,
+            crate::import::zip_capture::legacy_capture(&job).unwrap(),
             artifact(body.len()),
             &claim,
             &cancellation,
@@ -780,6 +782,7 @@ async fn superseded_output_prevents_archive_entries_and_result_rows_from_publish
         let result = decompress_import_with_context(
             &execution_state,
             &execution_job,
+            crate::import::zip_capture::legacy_capture(&execution_job).unwrap(),
             artifact(archive_size),
             &execution_claim,
             &cancellation,
@@ -929,6 +932,7 @@ async fn midstream_kubo_cat_failure_is_retryable_without_publication() {
         decompress_import_with_context(
             &state,
             &job,
+            crate::import::zip_capture::legacy_capture(&job).unwrap(),
             artifact(archive.len()),
             &claim,
             &cancellation,

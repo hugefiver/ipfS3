@@ -10,6 +10,7 @@ use tokio_util::io::StreamReader;
 use super::{File, invalid, manifest, reuse};
 use crate::{kubo::KuboClient, rate_limit::DownloadBudget, s3::query, state::AppState};
 
+pub(crate) mod prefix;
 mod records;
 #[cfg(test)]
 mod tests;
@@ -22,16 +23,7 @@ pub(super) async fn call(
 ) -> S3Result<S3Response<Body>> {
     let pairs = query::authenticated_business_query_pairs(&req.uri)?;
     if !matches!(pairs.as_slice(), [(name, value)] if name == query::ZIP_REBUILD && value.is_empty())
-        || req.headers.keys().any(|name| {
-            let name = name.as_str();
-            name.starts_with("x-ipfs3-")
-                || name.starts_with("x-amz-meta-")
-                || name.starts_with("x-amz-grant-")
-                || matches!(
-                    name,
-                    "range" | "x-amz-acl" | "x-amz-tagging" | "x-amz-storage-class"
-                )
-        })
+        || conflicting_headers(&req.headers)
     {
         return Err(invalid());
     }
@@ -61,11 +53,33 @@ pub(super) async fn call(
             return Err(reuse::miss().into());
         }
     }
-    let body = StreamingBlob::wrap(archive(
-        state.kubo.clone().with_local_reads_only(),
+    Ok(response(
+        state,
         manifest.files,
-    ));
-    let body = match req.extensions.get::<DownloadBudget>() {
+        req.extensions.get::<DownloadBudget>(),
+    ))
+}
+
+fn conflicting_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name.starts_with("x-ipfs3-")
+            || name.starts_with("x-amz-meta-")
+            || name.starts_with("x-amz-grant-")
+            || matches!(
+                name,
+                "range" | "x-amz-acl" | "x-amz-tagging" | "x-amz-storage-class"
+            )
+    })
+}
+
+fn response(
+    state: &AppState,
+    files: Vec<File>,
+    budget: Option<&DownloadBudget>,
+) -> S3Response<Body> {
+    let body = StreamingBlob::wrap(archive(state.kubo.clone().with_local_reads_only(), files));
+    let body = match budget {
         Some(budget) => budget.wrap(body),
         None => body,
     };
@@ -74,7 +88,7 @@ pub(super) async fn call(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/zip"),
     );
-    Ok(S3Response::with_headers(body.into(), headers))
+    S3Response::with_headers(body.into(), headers)
 }
 
 fn archive(kubo: KuboClient, files: Vec<File>) -> impl Stream<Item = io::Result<Bytes>> {

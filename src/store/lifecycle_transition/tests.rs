@@ -17,6 +17,8 @@ const CID: &str = "bafy-transition-store-test";
 const HOT_NODE: &str = "hot-node";
 const COLD_NODE: &str = "cold-node";
 
+mod recovery;
+
 #[tokio::test]
 async fn settled_receipt_does_not_permanently_prevent_empty_bucket_deletion() {
     let db = db().await;
@@ -71,7 +73,7 @@ async fn seed_claim(
     store::residency::attach_hot_in_transaction(
         &txn,
         &VersionResidencyIdentity::new("version", "object", CID),
-        &PhysicalVerification::verified(HOT_NODE, "hot-receipt"),
+        &PhysicalVerification::verified(HOT_NODE, serde_json::to_string(&hot_receipt()).unwrap()),
     )
     .await
     .unwrap();
@@ -136,6 +138,13 @@ async fn prepared_saga(
 fn receipt() -> TierCopyReceipt {
     TierCopyReceipt {
         node_identity: COLD_NODE.to_owned(),
+        cid: CID.to_owned(),
+    }
+}
+
+fn hot_receipt() -> TierCopyReceipt {
+    TierCopyReceipt {
+        node_identity: HOT_NODE.to_owned(),
         cid: CID.to_owned(),
     }
 }

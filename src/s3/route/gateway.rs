@@ -12,6 +12,16 @@ use crate::{
 
 #[derive(Clone, Copy)]
 enum RouteKind {
+    Recovery,
+    Snapshot,
+    Sync,
+    DirectoryImport,
+    Export,
+    Car,
+    Search,
+    Usage,
+    PrefixZip,
+    Batch,
     TagSearch,
     DirectoryRoot,
     DirectZip,
@@ -22,6 +32,7 @@ enum RouteKind {
 
 pub struct GatewayRoute {
     state: Arc<AppState>,
+    site: Option<super::snapshot::ipns::Site>,
     imports: ImportObjectRoute,
     decompress: DecompressZipRoute,
 }
@@ -37,6 +48,7 @@ impl GatewayRoute {
         root_default: bool,
     ) -> Self {
         Self {
+            site: super::snapshot::ipns::Site::configured(),
             imports: ImportObjectRoute::with_root_default(state.clone(), coordinator, root_default),
             decompress: DecompressZipRoute::new(state.clone()),
             state,
@@ -50,7 +62,28 @@ impl GatewayRoute {
         headers: &HeaderMap,
         extensions: &mut http::Extensions,
     ) -> Option<RouteKind> {
-        if super::direct_zip::matches(uri) {
+        use crate::s3::query::{ZIP_PREFIX, query_key_is_present};
+        if query_key_is_present(uri, "ipfs3-recovery") {
+            Some(RouteKind::Recovery)
+        } else if query_key_is_present(uri, "ipfs3-snapshot") {
+            Some(RouteKind::Snapshot)
+        } else if query_key_is_present(uri, "ipfs3-sync") {
+            Some(RouteKind::Sync)
+        } else if query_key_is_present(uri, "ipfs3-import-directory") {
+            Some(RouteKind::DirectoryImport)
+        } else if query_key_is_present(uri, "ipfs3-export") {
+            Some(RouteKind::Export)
+        } else if query_key_is_present(uri, "ipfs3-import-car") {
+            Some(RouteKind::Car)
+        } else if query_key_is_present(uri, "ipfs3-search") {
+            Some(RouteKind::Search)
+        } else if query_key_is_present(uri, "ipfs3-usage") {
+            Some(RouteKind::Usage)
+        } else if query_key_is_present(uri, ZIP_PREFIX) {
+            Some(RouteKind::PrefixZip)
+        } else if query_key_is_present(uri, "ipfs3-batch") {
+            Some(RouteKind::Batch)
+        } else if super::direct_zip::matches(uri) {
             Some(RouteKind::DirectZip)
         } else if super::tag_search::matches(uri) {
             Some(RouteKind::TagSearch)
@@ -97,6 +130,29 @@ impl S3Route for GatewayRoute {
             .remove::<RouteKind>()
             .or_else(|| self.classify(&req.method, &req.uri, &req.headers, &mut req.extensions));
         match route {
+            Some(RouteKind::Recovery) => {
+                crate::s3::ops::object::recovery::call(&self.state, req).await
+            }
+            Some(RouteKind::Snapshot) => {
+                super::snapshot::call(&self.state, self.site.as_ref(), req).await
+            }
+            Some(RouteKind::Sync) => super::direct_zip::sync::call(&self.state, req).await,
+            Some(RouteKind::DirectoryImport) => {
+                super::content_import::call(&self.state, &self.imports.coordinator, req).await
+            }
+            Some(RouteKind::Export) if crate::s3::query::car_export(&req.uri) => {
+                super::car::call(&self.state, &self.imports.coordinator, req).await
+            }
+            Some(RouteKind::Export) => super::snapshot::export(&self.state, req).await,
+            Some(RouteKind::Car) => {
+                super::car::call(&self.state, &self.imports.coordinator, req).await
+            }
+            Some(RouteKind::Search) => super::search::call(&self.state, req).await,
+            Some(RouteKind::Usage) => super::usage::call(&self.state, req).await,
+            Some(RouteKind::PrefixZip) => {
+                super::direct_zip::rebuild::prefix::call(&self.state, req).await
+            }
+            Some(RouteKind::Batch) => crate::s3::ops::object::batch::call(&self.state, req).await,
             Some(RouteKind::TagSearch) => super::tag_search::call(&self.state, req).await,
             Some(RouteKind::DirectoryRoot) => super::directory_root::call(&self.state, req).await,
             Some(RouteKind::DirectZip) => {

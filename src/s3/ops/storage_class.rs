@@ -49,7 +49,7 @@ struct Physical {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ObjectIdentity<'a> {
+pub(crate) struct ObjectIdentity<'a> {
     pub id: &'a str,
     pub bucket: &'a str,
     pub key: &'a str,
@@ -119,7 +119,7 @@ pub(crate) async fn begin_read_snapshot(db: &DatabaseConnection) -> AppResult<Da
 }
 
 /// The caller owns the read snapshot, including the selected listing rows.
-pub(super) async fn classes_in_snapshot<C: ConnectionTrait>(
+pub(crate) async fn classes_in_snapshot<C: ConnectionTrait>(
     db: &C,
     objects: &[ObjectIdentity<'_>],
 ) -> AppResult<HashMap<String, ResidencyStorageClass>> {

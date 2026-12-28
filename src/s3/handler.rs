@@ -214,6 +214,13 @@ impl S3 for S3Impl {
         super::ops::object::get_object(&self.state, req).await
     }
 
+    async fn get_object_attributes(
+        &self,
+        req: S3Request<GetObjectAttributesInput>,
+    ) -> S3Result<S3Response<GetObjectAttributesOutput>> {
+        super::ops::object::attributes::get_object_attributes(&self.state, req).await
+    }
+
     async fn select_object_content(
         &self,
         req: S3Request<SelectObjectContentInput>,
@@ -318,6 +325,13 @@ impl S3 for S3Impl {
         req: S3Request<UploadPartInput>,
     ) -> S3Result<S3Response<UploadPartOutput>> {
         super::ops::multipart::upload_part(&self.state, req).await
+    }
+
+    async fn upload_part_copy(
+        &self,
+        req: S3Request<UploadPartCopyInput>,
+    ) -> S3Result<S3Response<UploadPartCopyOutput>> {
+        super::ops::object::part_copy::upload_part_copy(&self.state, req).await
     }
 
     async fn complete_multipart_upload(

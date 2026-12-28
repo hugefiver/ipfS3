@@ -22,10 +22,7 @@ use crate::store::pinning::publication::{
     ZipPublicationRequest,
 };
 
-use super::object::{
-    ByteCounter, determine_encryption_mode, extract_custom_metadata, extract_sse_c_key,
-    unwrap_stored_key,
-};
+use super::object::{ByteCounter, determine_encryption_mode, extract_sse_c_key, unwrap_stored_key};
 
 // Only unsigned HTTP Create emits this prefix; signed uploads use bare UUIDs.
 const ANONYMOUS_UPLOAD_PREFIX: &str = "anon-";
@@ -77,6 +74,7 @@ pub async fn create_multipart_upload(
     state: &Arc<AppState>,
     req: S3Request<CreateMultipartUploadInput>,
 ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
+    crate::s3::route::require_signed_zip_target(&req)?;
     super::storage_class::require_standard_write(req.input.storage_class.as_ref())?;
     let bucket = &req.input.bucket;
     let key = &req.input.key;
@@ -93,6 +91,7 @@ pub async fn create_multipart_upload(
         state.pinning.zip_root_default(),
     )?;
     let decompress_zip_target = controls.as_ref().and_then(|c| c.target_prefix.clone());
+    let target_bucket = crate::zip::options::target_bucket(&query)?.filter(|name| *name != bucket);
     let decompress_zip_result = controls.as_ref().is_none_or(|c| c.result_enabled);
     let zip_options = controls
         .as_ref()
@@ -116,7 +115,9 @@ pub async fn create_multipart_upload(
         &scope,
         Action::CreateMultipartUpload,
         key,
-        decompress_zip_target.as_deref(),
+        decompress_zip_target
+            .as_deref()
+            .filter(|_| target_bucket.is_none()),
         match &zip_options {
             crate::zip::options::ZipOptions::Legacy => None,
             crate::zip::options::ZipOptions::V2(options) => Some(options),
@@ -142,7 +143,7 @@ pub async fn create_multipart_upload(
         ));
     }
     let enc_mode = determine_encryption_mode(&req.headers)?;
-    let metadata = extract_custom_metadata(&req.headers);
+    let metadata = super::object::properties::multipart(&req)?;
     let object_id = uuid::Uuid::new_v4().to_string();
     let id = uuid::Uuid::new_v4();
     let upload_id = if subject.is_some() {
@@ -151,6 +152,21 @@ pub async fn create_multipart_upload(
         format!("{ANONYMOUS_UPLOAD_PREFIX}{id}")
     };
     let principal = subject.unwrap_or(access::ANONYMOUS_ORIGIN).to_owned();
+    let resolve_destination = async || match (target_bucket, decompress_zip_target.as_deref()) {
+        (Some(target), Some(prefix)) => {
+            crate::s3::route::zip_destination(
+                state,
+                &principal,
+                bucket,
+                Some(target),
+                Action::CreateMultipartUpload,
+                prefix,
+                Some(&tags),
+            )
+            .await
+        }
+        _ => Ok(None),
+    };
     if let crate::zip::options::ZipOptions::V2(requested_options) = zip_options {
         let prefix = decompress_zip_target
             .as_deref()
@@ -194,11 +210,11 @@ pub async fn create_multipart_upload(
                     "ZIP capture needs_attention: missing original multipart intent"
                 )
             })?;
-            if intent.controls().targets_explicit != controls.targets_explicit {
-                return Err(s3s::s3_error!(
-                    OperationAborted,
-                    "ZIP multipart Create request conflict"
-                ));
+            if intent.output_bucket() != target_bucket.unwrap_or(bucket)
+                || intent.destination() != resolve_destination().await?.as_ref()
+                || intent.controls().targets_explicit != controls.targets_explicit
+            {
+                return Err(crate::error::AppError::ZipIdempotencyConflict.into());
             }
             (
                 intent,
@@ -206,7 +222,7 @@ pub async fn create_multipart_upload(
                 original.captured_config,
             )
         } else {
-            let intent = crate::pinning::zip_policy::capture_zip_intent(
+            let intent = crate::pinning::zip_policy::capture_zip_intent_for_destination(
                 state.pinning.effective_config(),
                 state.pinning.decompress_zip_config(),
                 state.pinning.control_mode(),
@@ -218,6 +234,7 @@ pub async fn create_multipart_upload(
                 },
                 controls,
                 DecisionOrigin::new(&principal, &upload_id),
+                resolve_destination().await?,
             )
             .map_err(|_| invalid_pinning_argument("invalid ZIP intent capture"))?;
             let captured_config = serde_json::json!({
@@ -229,7 +246,7 @@ pub async fn create_multipart_upload(
         let options = zip_intent
             .v2_options()
             .ok_or_else(|| s3s::s3_error!(InternalError, "invalid ZIP v2 capture"))?;
-        let contract = serde_json::to_string(&serde_json::json!({
+        let mut contract = serde_json::json!({
             "version": 2,
             "owner": &principal,
             "bucket": bucket,
@@ -243,8 +260,11 @@ pub async fn create_multipart_upload(
             "content_type": &content_type,
             "metadata": &metadata,
             "tags": &normalized_tags,
-        }))
-        .map_err(|_| s3s::s3_error!(InternalError, "invalid ZIP v2 request contract"))?;
+        });
+        if let Some(target) = target_bucket {
+            contract["target_bucket"] = target.into();
+        }
+        let contract = contract.to_string();
         if saved
             .as_ref()
             .is_some_and(|saved| saved.request_contract != contract)
@@ -302,7 +322,7 @@ pub async fn create_multipart_upload(
     }
     let zip_intent = match (decompress_zip_target.as_deref(), controls.as_ref()) {
         (Some(prefix), Some(controls)) => Some(
-            crate::pinning::zip_policy::capture_zip_intent(
+            crate::pinning::zip_policy::capture_zip_intent_for_destination(
                 state.pinning.effective_config(),
                 state.pinning.decompress_zip_config(),
                 state.pinning.control_mode(),
@@ -314,6 +334,7 @@ pub async fn create_multipart_upload(
                 },
                 controls,
                 DecisionOrigin::new(&principal, &upload_id),
+                resolve_destination().await?,
             )
             .map_err(|_| invalid_pinning_argument("invalid ZIP intent capture"))?,
         ),
@@ -568,11 +589,38 @@ pub async fn upload_part(
     state: &Arc<AppState>,
     req: S3Request<UploadPartInput>,
 ) -> S3Result<S3Response<UploadPartOutput>> {
-    let bucket = &req.input.bucket;
-    let key = &req.input.key;
-    let upload_id = &req.input.upload_id;
-    let part_number = req.input.part_number;
+    let prepared = prepare_part(
+        state,
+        &req,
+        &req.input.bucket,
+        &req.input.key,
+        &req.input.upload_id,
+        req.input.part_number,
+    )
+    .await?;
+    let body = req
+        .input
+        .body
+        .ok_or_else(|| s3s::s3_error!(IncompleteBody, "request body is missing"))?;
+    write_part(state, prepared, body, None).await
+}
 
+pub(crate) struct PreparedPart {
+    target: MultipartUploadTargetIdentity,
+    number: i32,
+    zip: bool,
+    pub(crate) enc_mode: EncryptionMode,
+    part_key: Option<crate::crypto::ObjectKey>,
+}
+
+pub(crate) async fn prepare_part<T>(
+    state: &Arc<AppState>,
+    req: &S3Request<T>,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    part_number: i32,
+) -> S3Result<PreparedPart> {
     // S3 requires part_number ∈ [1, 10000].
     if !(1..=10000).contains(&part_number) {
         return Err(s3s::s3_error!(
@@ -582,11 +630,11 @@ pub async fn upload_part(
     }
 
     let db = state.store.db();
-    let scope = access::scope(state, &req, Some(bucket)).await?;
+    let scope = access::scope(state, req, Some(bucket)).await?;
     crate::s3::route::authorize_zip(&scope, Action::UploadPart, key, None, None, None)?;
     let mut upload =
         crate::store::multipart::get_upload_for_key(db, bucket, key, upload_id).await?;
-    if anonymous_continuation(&req, &scope, &upload)? {
+    if anonymous_continuation(req, &scope, &upload)? {
         require_anonymous_upload(&upload)?;
     }
     if scope.has_public_write_grant()
@@ -626,34 +674,43 @@ pub async fn upload_part(
         EncryptionMode::None => None,
     };
 
-    let body = req
-        .input
-        .body
-        .ok_or_else(|| s3s::s3_error!(IncompleteBody, "request body is missing"))?;
+    Ok(PreparedPart {
+        target: upload_target,
+        number: part_number,
+        zip: upload.decompress_zip_target.is_some(),
+        enc_mode,
+        part_key,
+    })
+}
 
+pub(crate) async fn write_part(
+    state: &Arc<AppState>,
+    mut prepared: PreparedPart,
+    body: StreamingBlob,
+    expected_size: Option<u64>,
+) -> S3Result<S3Response<UploadPartOutput>> {
     let (counter, count_handle) = ByteCounter::new();
     let stream = counter
         .wrap(body)
         .map(|chunk| chunk.map_err(std::io::Error::other));
     // This is a per-ZIP request bound, not a global MPU/disk quota. Measure
     // actual streamed bytes, including chunked uploads without Content-Length.
-    let (stream, zip_progress): (futures_util::stream::BoxStream<'static, _>, _) =
-        if upload.decompress_zip_target.is_some() {
-            let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
-                Box::pin(stream),
-                state.pinning.zip_extraction_limits().max_archive_bytes(),
-            );
-            (
-                Box::pin(stream.map(|chunk| chunk.map_err(std::io::Error::other))),
-                Some(progress),
-            )
-        } else {
-            (Box::pin(stream), None)
-        };
+    let (stream, zip_progress): (futures_util::stream::BoxStream<'static, _>, _) = if prepared.zip {
+        let (stream, progress) = crate::zip::input_budget::ZipInputBudget::new(
+            Box::pin(stream),
+            state.pinning.zip_extraction_limits().max_archive_bytes(),
+        );
+        (
+            Box::pin(stream.map(|chunk| chunk.map_err(std::io::Error::other))),
+            Some(progress),
+        )
+    } else {
+        (Box::pin(stream), None)
+    };
 
-    let pin_with_add = upload.decompress_zip_target.is_none()
+    let pin_with_add = !prepared.zip
         && state.pinning.effective_config().primary_pin_mode == crate::config::PrimaryPinMode::Sync;
-    let added = if let Some(key) = part_key {
+    let added = if let Some(key) = prepared.part_key.take() {
         let ciphertext = crate::crypto::chunker::encrypt_chunk_stream(stream, Arc::new(key));
         crate::kubo::add::stream_add_with_pin(&state.kubo, ciphertext, 1, pin_with_add).await
     } else {
@@ -665,9 +722,12 @@ pub async fn upload_part(
     }
     let cid = added?;
 
-    let part_size = count_handle.load(Ordering::Relaxed) as i64;
+    let part_size = count_handle.load(Ordering::Relaxed);
+    if expected_size.is_some_and(|size| size != part_size) {
+        return Err(s3s::s3_error!(IncompleteBody, "incomplete copy source"));
+    }
 
-    let cid = if upload.decompress_zip_target.is_some() {
+    let cid = if prepared.zip {
         crate::kubo::pin::pin_add(&state.kubo, &cid).await?;
         cid
     } else if pin_with_add {
@@ -676,24 +736,46 @@ pub async fn upload_part(
         crate::kubo::add::canonical_added_cid(&cid)?
     };
 
+    record_part(state, prepared, cid, part_size as i64).await
+}
+
+pub(crate) async fn reuse_part(
+    state: &Arc<AppState>,
+    prepared: PreparedPart,
+    cid: &str,
+    size: i64,
+) -> S3Result<S3Response<UploadPartOutput>> {
+    if prepared.zip && size as u64 > state.pinning.zip_extraction_limits().max_archive_bytes() {
+        return Err(raw_zip_input_too_large());
+    }
+    crate::kubo::pin::pin_add(&state.kubo, cid).await?;
+    record_part(state, prepared, cid.to_owned(), size).await
+}
+
+async fn record_part(
+    state: &AppState,
+    prepared: PreparedPart,
+    cid: String,
+    size: i64,
+) -> S3Result<S3Response<UploadPartOutput>> {
     crate::store::multipart::upsert_part_for_active_upload(
-        db,
-        &upload_target,
-        part_number,
+        state.store.db(),
+        &prepared.target,
+        prepared.number,
         &cid,
-        part_size,
+        size,
         &cid,
     )
     .await?;
 
-    let server_side_encryption = if enc_mode == EncryptionMode::SseS3 {
+    let server_side_encryption = if prepared.enc_mode == EncryptionMode::SseS3 {
         Some(ServerSideEncryption::from_static("AES256"))
     } else {
         None
     };
 
     Ok(S3Response::new(UploadPartOutput {
-        e_tag: Some(ETag::Strong(cid.clone())),
+        e_tag: Some(ETag::Strong(cid)),
         server_side_encryption,
         ..Default::default()
     }))
@@ -1036,6 +1118,10 @@ pub(in crate::s3) async fn assemble_captured_zip_v2_archive(
         || contract["bucket"] != req.input.bucket
         || contract["key"] != req.input.key
         || contract["target_prefix"] != intake.target_prefix
+        || contract
+            .get("target_bucket")
+            .and_then(serde_json::Value::as_str)
+            != intent.destination().map(|target| target.bucket.as_str())
         || contract["publish_source"] != options.publish_source
         || contract["publish_extracted"] != options.publish_extracted
         || contract["token"] != intake.token
@@ -1277,7 +1363,7 @@ pub(crate) trait CompletedUploadFinalizerStore: Send + Sync {
 struct DatabaseCompletedUploadFinalizer<'a> {
     db: &'a sea_orm::DatabaseConnection,
     pinning: &'a crate::pinning::coordinator::PinningCoordinator,
-    parts: Option<crate::store::multipart::SelectedParts>,
+    lease: Option<&'a crate::store::import::ownership::MutationLease>,
 }
 
 impl DatabaseCompletedUploadFinalizer<'_> {
@@ -1287,7 +1373,8 @@ impl DatabaseCompletedUploadFinalizer<'_> {
     ) -> crate::store::pinning::publication::UploadCommit {
         crate::store::pinning::publication::UploadCommit {
             target: target.clone(),
-            parts: self.parts.clone(),
+            parts: self.lease.and_then(|lease| lease.selected_parts.clone()),
+            condition: self.lease.and_then(|lease| lease.write_condition.clone()),
         }
     }
 }
@@ -1444,7 +1531,7 @@ pub async fn finalize_completed_multipart_zip(
     let store = DatabaseCompletedUploadFinalizer {
         db: state.store.db(),
         pinning: &state.pinning,
-        parts: completed.selected_parts(),
+        lease: completed.mutation_lease.as_deref(),
     };
     let work = finalize_completed_multipart_zip_with_store(
         completed,
@@ -1618,7 +1705,7 @@ pub async fn finalize_completed_multipart_archive(
     let store = DatabaseCompletedUploadFinalizer {
         db: state.store.db(),
         pinning: &state.pinning,
-        parts: completed.selected_parts(),
+        lease: completed.mutation_lease.as_deref(),
     };
     let work = finalize_completed_multipart_archive_with_store(
         completed,
@@ -1736,10 +1823,20 @@ pub async fn complete_multipart_upload_inner(
     state: &Arc<AppState>,
     req: S3Request<CompleteMultipartUploadInput>,
 ) -> S3Result<CompletedMultipartArchive> {
-    crate::s3::http::reject_write_conditions(
+    crate::s3::route::require_signed_zip_target(&req)?;
+    let condition = crate::store::pinning::publication::conditions::parse(
         &req.headers,
-        req.input.if_match.is_some() || req.input.if_none_match.is_some(),
+        req.input.if_match.as_ref(),
+        req.input.if_none_match.as_ref(),
     )?;
+    complete_with_condition(state, req, condition).await
+}
+
+pub(in crate::s3) async fn complete_with_condition(
+    state: &Arc<AppState>,
+    req: S3Request<CompleteMultipartUploadInput>,
+    condition: Option<crate::store::pinning::publication::conditions::WriteCondition>,
+) -> S3Result<CompletedMultipartArchive> {
     let bucket = &req.input.bucket;
     let scope = access::scope(state, &req, Some(bucket)).await?;
     let completion_attempt_id = uuid::Uuid::new_v4().to_string();
@@ -1759,6 +1856,7 @@ pub async fn complete_multipart_upload_inner(
         .await?
         .is_some()
     {
+        crate::s3::http::reject_write_conditions(&req.headers, condition.is_some())?;
         return Err(s3s::s3_error!(
             NotImplemented,
             "ZIP v2 multipart completion is not available"
@@ -1827,6 +1925,7 @@ pub async fn complete_multipart_upload_inner(
     }
     let persisted_decision = crate::store::multipart::decision_from_upload(&upload)?;
     let scope = if upload.decompress_zip_target.is_some() {
+        crate::s3::http::reject_write_conditions(&req.headers, condition.is_some())?;
         scope.without_public_grants()
     } else {
         scope
@@ -1837,12 +1936,20 @@ pub async fn complete_multipart_upload_inner(
         .map(crate::zip::sanitize::normalize_target_prefix)
         .transpose()?;
 
+    let query = crate::s3::query::decoded_query_pairs(&req.uri)?;
+    let requested_bucket = crate::zip::options::target_bucket(&query)?;
+    if requested_bucket.is_some() && decompress_zip_target.is_none() {
+        return Err(s3s::s3_error!(
+            InvalidArgument,
+            "ZIP target requires extraction"
+        ));
+    }
     if let Some(prefix) = decompress_zip_target.as_deref()
         && let Some(batch) = crate::store::zip::read(db, upload_id).await?
     {
         crate::s3::route::decompress_zip::replay_controls::verify(
             &req.headers,
-            &crate::s3::query::decoded_query_pairs(&req.uri)?,
+            &query,
             &crate::zip::options::ZipOptions::Legacy,
             prefix,
             Some(upload.decompress_zip_result),
@@ -1865,14 +1972,6 @@ pub async fn complete_multipart_upload_inner(
     }
 
     let tags = upload_tags(&upload)?;
-    crate::s3::route::authorize_zip(
-        &scope,
-        Action::CompleteMultipartUpload,
-        key,
-        decompress_zip_target.as_deref(),
-        None,
-        Some(&tags),
-    )?;
     let zip_intent = if let Some(prefix) = decompress_zip_target.as_deref() {
         let json = match upload.zip_intent_json.as_deref() {
             Some(json) => json.to_owned(),
@@ -1888,6 +1987,7 @@ pub async fn complete_multipart_upload_inner(
             || intent.bucket() != bucket
             || intent.source_key() != key
             || intent.target_prefix() != prefix
+            || requested_bucket.is_some_and(|target| target != intent.output_bucket())
             || intent.origin().request_id != *upload_id
             || intent.origin().principal_id != super::object::principal_id(state, &req)?
             || intent.controls().result_enabled != upload.decompress_zip_result
@@ -1901,6 +2001,35 @@ pub async fn complete_multipart_upload_inner(
     } else {
         None
     };
+    let destination = zip_intent.as_ref().and_then(|intent| intent.destination());
+    let local_prefix = decompress_zip_target
+        .as_deref()
+        .filter(|_| destination.is_none());
+    crate::s3::route::authorize_zip(
+        &scope,
+        Action::CompleteMultipartUpload,
+        key,
+        local_prefix,
+        None,
+        Some(&tags),
+    )?;
+    if let Some(intent) = &zip_intent
+        && let Some(target) = destination
+        && crate::s3::route::zip_destination(
+            state,
+            &intent.origin().principal_id,
+            bucket,
+            Some(&target.bucket),
+            Action::CompleteMultipartUpload,
+            intent.target_prefix(),
+            Some(&tags),
+        )
+        .await?
+        .as_ref()
+            != destination
+    {
+        return Err(crate::error::AppError::ZipIdempotencyConflict.into());
+    }
     let pin_decision = if let Some(intent) = &zip_intent {
         if persisted_decision.as_ref() != Some(intent.source_decision()) {
             return Err(s3s::s3_error!(
@@ -2052,7 +2181,7 @@ pub async fn complete_multipart_upload_inner(
         return Err(raw_zip_input_too_large());
     }
 
-    let mutation_guard = if let Some(prefix) = decompress_zip_target.as_deref() {
+    let mutation_guard = if let Some(prefix) = local_prefix {
         crate::store::import::ownership::admit_content_and_prefix_mutation(
             db,
             bucket,
@@ -2121,6 +2250,7 @@ pub async fn complete_multipart_upload_inner(
 
     let mut lease = crate::store::import::ownership::MutationLease::start(db, &mutation_guard);
     lease.selected_parts = Some(Arc::new(selected_parts));
+    lease.write_condition = condition;
     let lease = Arc::new(lease);
     let result = lease
         .run(async {
@@ -3349,6 +3479,35 @@ mod tests {
             service: None,
             trailing_headers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn sigv2_multipart_accepts_legacy_zip_but_not_a_target_bucket() {
+        let state = test_state_with_bucket("test-bucket").await;
+        let mut create = multipart_create_request("test-bucket", "archive.zip");
+        let uri = "/test-bucket/archive.zip?uploads&decompress-zip=out/";
+        create.uri = format!("{uri}&ipfs3-zip-target-bucket=test-bucket")
+            .parse()
+            .unwrap();
+        let error = create_multipart_upload(&state, create).await.unwrap_err();
+        assert_eq!(error.code().as_str(), "AccessDenied");
+
+        let mut legacy = multipart_create_request("test-bucket", "archive.zip");
+        legacy.uri = uri.parse().unwrap();
+        let id = create_multipart_upload(&state, legacy)
+            .await
+            .unwrap()
+            .output
+            .upload_id
+            .unwrap();
+        let mut complete = complete_request(&id, "part");
+        complete.uri = format!("{}&ipfs3-zip-target-bucket=test-bucket", complete.uri)
+            .parse()
+            .unwrap();
+        let error = complete_multipart_upload(&state, complete)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().as_str(), "AccessDenied");
     }
 
     #[tokio::test]

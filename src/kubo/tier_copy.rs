@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use super::{KuboClient, LocalResidencyVerificationReceipt, NdjsonBuffer};
 use crate::error::{AppError, AppResult, TierError};
 
-const EXPORT_PENDING: u8 = 0;
-const EXPORT_COMPLETE: u8 = 1;
+pub(super) const EXPORT_PENDING: u8 = 0;
+pub(super) const EXPORT_COMPLETE: u8 = 1;
 const EXPORT_FAILED: u8 = 2;
 const EXPORT_CANCELED: u8 = 3;
 const MAX_IMPORT_RESPONSE_BYTES: usize = 128 * 1024;
@@ -26,8 +26,12 @@ struct ImportRecord {
     #[serde(rename = "Root")]
     root: Option<ImportRoot>,
     #[serde(rename = "Stats")]
-    stats: Option<serde_json::Value>,
+    stats: Option<ImportStats>,
 }
+
+// Pinned tier transfers rely on the root event and residency receipt. Only
+// unpinned client imports require counters from the statistics object.
+type ImportStats = serde_json::Map<String, serde_json::Value>;
 
 #[derive(Deserialize)]
 struct ImportRoot {
@@ -46,7 +50,7 @@ struct ImportCid {
 #[derive(Default)]
 struct ImportEvidence {
     roots: usize,
-    stats: usize,
+    stats: Option<ImportStats>,
 }
 
 fn tier(error: TierError) -> AppError {
@@ -187,11 +191,55 @@ pub async fn stream_copy_verified(
         return Err(tier(TierError::NodeIdentityMismatch));
     }
 
+    let export_state = Arc::new(AtomicU8::new(EXPORT_PENDING));
+    let export_stream = export_car(source, &canonical_cid, cancel, export_state.clone()).await?;
+    import_car(
+        destination,
+        ReqwestBody::wrap_stream(export_stream),
+        &expected_cid,
+        true,
+        cancel,
+        &export_state,
+    )
+    .await?;
+
+    let rebound = tokio::select! {
+        _ = cancel.cancelled() => return Err(tier(TierError::Cancelled)),
+        result = async {
+            tokio::try_join!(source.local_node_identity(), destination.local_node_identity())
+        } => result.map_err(|_| tier(TierError::TierUnavailable))?,
+    };
+    if rebound != identities {
+        return Err(tier(TierError::NodeIdentityMismatch));
+    }
+    ensure_expected_identity(&rebound.0, expected_source_node)?;
+    ensure_expected_identity(&rebound.1, expected_destination_node)?;
+
+    let receipt = tokio::select! {
+        _ = cancel.cancelled() => return Err(tier(TierError::Cancelled)),
+        result = destination.verify_local_residency(cid) => {
+            result.map_err(|_| tier(TierError::LocalCopyIncomplete))?
+        }
+    };
+    let receipt_cid =
+        cid::Cid::try_from(receipt.cid.as_str()).map_err(|_| tier(TierError::CidMismatch))?;
+    if receipt_cid != expected_cid || receipt.node_identity != rebound.1 {
+        return Err(tier(TierError::LocalCopyIncomplete));
+    }
+    Ok(receipt)
+}
+
+pub(super) async fn export_car(
+    source: &KuboClient,
+    canonical_cid: &str,
+    cancel: &CancellationToken,
+    export_state: Arc<AtomicU8>,
+) -> AppResult<impl Stream<Item = std::io::Result<Bytes>> + Send + 'static + use<>> {
     let mut export_url = reqwest::Url::parse(&format!("{}/api/v0/dag/export", source.base_url()))
         .map_err(|_| tier(TierError::TierUnavailable))?;
     export_url
         .query_pairs_mut()
-        .append_pair("arg", &canonical_cid)
+        .append_pair("arg", canonical_cid)
         .append_pair("offline", "true")
         .append_pair("progress", "false");
     let export_response = tokio::select! {
@@ -200,18 +248,26 @@ pub async fn stream_copy_verified(
             result.map_err(|_| tier(TierError::TierUnavailable))?
         }
     };
-    if !export_response.status().is_success() {
+    if !export_response.status().is_success() || has_stream_error(export_response.headers()) {
         return Err(tier(TierError::TierUnavailable));
     }
 
-    let export_state = Arc::new(AtomicU8::new(EXPORT_PENDING));
-    let export_stream = export_body_stream(
+    Ok(export_body_stream(
         export_response,
         source.stream_idle_timeout(),
         cancel.clone(),
-        Arc::clone(&export_state),
-    );
-    let body = ReqwestBody::wrap_stream(export_stream);
+        export_state,
+    ))
+}
+
+pub(super) async fn import_car(
+    destination: &KuboClient,
+    body: ReqwestBody,
+    expected_cid: &cid::Cid,
+    pin_roots: bool,
+    cancel: &CancellationToken,
+    export_state: &AtomicU8,
+) -> AppResult<ImportStats> {
     let part = multipart::Part::stream(body)
         .file_name("export.car")
         .mime_str("application/vnd.ipld.car")
@@ -223,7 +279,7 @@ pub async fn stream_copy_verified(
             .map_err(|_| tier(TierError::TierUnavailable))?;
     import_url
         .query_pairs_mut()
-        .append_pair("pin-roots", "true")
+        .append_pair("pin-roots", if pin_roots { "true" } else { "false" })
         .append_pair("stats", "true")
         .append_pair("fast-provide-root", "false")
         .append_pair("fast-provide-dag", "false")
@@ -254,7 +310,7 @@ pub async fn stream_copy_verified(
         destination,
         request,
         cancel,
-        &export_state,
+        export_state,
         &upload_state,
         &upload_progress,
         &upload_changed,
@@ -264,33 +320,14 @@ pub async fn stream_copy_verified(
     if !import_response.status().is_success() {
         return Err(tier(TierError::TierUnavailable));
     }
-    ensure_complete_transfer(cancel, &export_state, &upload_state)?;
-    parse_import_response(import_response, destination, &expected_cid, cancel).await?;
-
-    let rebound = tokio::select! {
-        _ = cancel.cancelled() => return Err(tier(TierError::Cancelled)),
-        result = async {
-            tokio::try_join!(source.local_node_identity(), destination.local_node_identity())
-        } => result.map_err(|_| tier(TierError::TierUnavailable))?,
-    };
-    if rebound != identities {
-        return Err(tier(TierError::NodeIdentityMismatch));
-    }
-    ensure_expected_identity(&rebound.0, expected_source_node)?;
-    ensure_expected_identity(&rebound.1, expected_destination_node)?;
-
-    let receipt = tokio::select! {
-        _ = cancel.cancelled() => return Err(tier(TierError::Cancelled)),
-        result = destination.verify_local_residency(cid) => {
-            result.map_err(|_| tier(TierError::LocalCopyIncomplete))?
-        }
-    };
-    let receipt_cid =
-        cid::Cid::try_from(receipt.cid.as_str()).map_err(|_| tier(TierError::CidMismatch))?;
-    if receipt_cid != expected_cid || receipt.node_identity != rebound.1 {
-        return Err(tier(TierError::LocalCopyIncomplete));
-    }
-    Ok(receipt)
+    parse_import_response(
+        import_response,
+        destination,
+        expected_cid,
+        pin_roots,
+        cancel,
+    )
+    .await
 }
 
 fn import_send_error(cancel: &CancellationToken, export_state: &AtomicU8) -> AppError {
@@ -398,8 +435,9 @@ async fn parse_import_response(
     response: reqwest::Response,
     destination: &KuboClient,
     expected_cid: &cid::Cid,
+    pin_roots: bool,
     cancel: &CancellationToken,
-) -> AppResult<()> {
+) -> AppResult<ImportStats> {
     if has_stream_error(response.headers()) {
         return Err(tier(TierError::TierUnavailable));
     }
@@ -451,10 +489,13 @@ async fn parse_import_response(
     if let Some(record) = lines.finish() {
         process_import_record(&record, expected_cid, &mut evidence)?;
     }
-    if evidence.roots != 1 || evidence.stats != 1 {
+    // Kubo only emits Root events when asked to pin the roots.
+    if evidence.roots != usize::from(pin_roots) {
         return Err(tier(TierError::LocalCopyIncomplete));
     }
-    Ok(())
+    evidence
+        .stats
+        .ok_or_else(|| tier(TierError::LocalCopyIncomplete))
 }
 
 fn process_import_record(
@@ -479,14 +520,8 @@ fn process_import_record(
                 return Err(tier(TierError::CidMismatch));
             }
         }
-        (None, Some(stats)) if stats.is_object() => {
-            evidence.stats = evidence
-                .stats
-                .checked_add(1)
-                .ok_or_else(|| tier(TierError::LocalCopyIncomplete))?;
-            if evidence.stats != 1 {
-                return Err(tier(TierError::LocalCopyIncomplete));
-            }
+        (None, Some(stats)) if evidence.stats.is_none() => {
+            evidence.stats = Some(stats);
         }
         _ => return Err(tier(TierError::LocalCopyIncomplete)),
     }
@@ -1086,9 +1121,15 @@ mod tests {
             .await
             .unwrap();
         let expected = cid::Cid::try_from(CID).unwrap();
-        let error = parse_import_response(response, &client, &expected, &CancellationToken::new())
-            .await
-            .expect_err("an import error trailer must override preceding data");
+        let error = parse_import_response(
+            response,
+            &client,
+            &expected,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("an import error trailer must override preceding data");
         assert_tier_error(error, TierError::TierUnavailable);
         server.await.unwrap();
     }

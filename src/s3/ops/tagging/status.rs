@@ -79,7 +79,7 @@ pub(crate) async fn get(state: &AppState, req: S3Request<Body>) -> S3Result<S3Re
 }
 
 #[derive(Serialize)]
-struct PinReference {
+pub(crate) struct PinReference {
     provider: String,
     cid: String,
     source: String,
@@ -87,7 +87,7 @@ struct PinReference {
     status: String,
 }
 
-async fn file_references(
+pub(crate) async fn file_references(
     db: &impl ConnectionTrait,
     owner: &str,
     now: DateTime<Utc>,

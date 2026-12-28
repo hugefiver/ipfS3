@@ -1703,6 +1703,82 @@ fn optional_xml_element_text(xml: &str, name: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_bucket_import_recovers_equal_keys_without_reextracting() {
+    let gate = ImportPublicationBlockControl::new();
+    let archive = legal_single_entry_zip();
+    let mut harness = start_import_harness(ImportHarnessConfig {
+        execution_observer: Some(Arc::new(gate.clone())),
+        max_attempts: 2,
+        kubo_script: KuboScript {
+            add_replies: vec![AddReply::Ok(IMPORT_CID)],
+            cat_bodies: HashMap::from([(IMPORT_TEST_CID_V0.to_owned(), archive)]),
+        },
+        ..Default::default()
+    })
+    .await;
+    let db = harness.state.store.db();
+    store::bucket::create(db, "assets", None).await.unwrap();
+    let key = "out/file.txt";
+    let xml = format!("<IPFS3ImportRequest><CID>{IMPORT_TEST_CID_V0}</CID></IPFS3ImportRequest>");
+    let query = "ipfs3-import&decompress-zip=out/&ipfs3-zip-target-bucket=assets";
+    let token = Some("cross-bucket-recovery");
+    let accepted = post_import(&harness, &harness.bucket, key, query, &xml, token).await;
+    let id = accepted_import_job_id(&accepted);
+    gate.wait_until_blocked(&id).await;
+    let replacement = harness.start_additional_worker();
+    std::mem::replace(&mut harness.worker, replacement)
+        .shutdown(std::time::Duration::from_secs(2))
+        .await;
+    gate.release();
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Sqlite,
+        "UPDATE import_jobs SET locked_until='2000-01-01 00:00:00' WHERE id=?",
+        [id.clone().into()],
+    ))
+    .await
+    .unwrap();
+    let completed = wait_for_import_state(&harness, &id, &["completed"]).await;
+    assert_eq!(completed.claim_epoch, 2);
+    assert_eq!(
+        store::object::get_latest(db, &harness.bucket, key)
+            .await
+            .unwrap()
+            .cid,
+        IMPORT_TEST_CID_V0
+    );
+    assert_eq!(
+        store::object::get_latest(db, "assets", key)
+            .await
+            .unwrap()
+            .cid,
+        IMPORT_CID
+    );
+    let replay = post_import(&harness, &harness.bucket, key, query, &xml, token).await;
+    assert_eq!(accepted_import_job_id(&replay), id);
+    let changed = post_import(
+        &harness,
+        &harness.bucket,
+        key,
+        "ipfs3-import&decompress-zip=out/",
+        &xml,
+        token,
+    )
+    .await;
+    assert_eq!(changed.status(), StatusCode::CONFLICT);
+    let status = get_import_status(&harness, &harness.bucket, key, &id, None, None).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    assert_eq!(
+        String::from_utf8(status.into_body())
+            .unwrap()
+            .matches("<Key>out/file.txt</Key>")
+            .count(),
+        2
+    );
+    assert_eq!(harness.kubo_call_count("/api/v0/add").await, 1);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_combined_import_zip_publishes_once_and_pages_results() {
     let archive = legal_two_entry_zip();
     let mut config = ImportHarnessConfig::default();

@@ -2,6 +2,14 @@ use http::Uri;
 use s3s::S3Result;
 
 pub(crate) const ZIP_REBUILD: &str = "ipfs3-zip-rebuild";
+pub(crate) const ZIP_PREFIX: &str = "ipfs3-zip-prefix";
+
+pub(crate) fn car_export(uri: &Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(name, value)| name == "ipfs3-export" && value == "car")
+    })
+}
 
 fn decode_component(raw: &str) -> S3Result<String> {
     percent_encoding::percent_decode_str(&raw.replace('+', " "))

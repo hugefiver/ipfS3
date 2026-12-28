@@ -39,6 +39,21 @@ pub struct ParsedZipControls {
     pub token_supplied: bool,
 }
 
+const TARGET_BUCKET: &str = "ipfs3-zip-target-bucket";
+
+pub(crate) use s3s::path::check_bucket_name as valid_bucket_name;
+
+pub(crate) fn target_bucket(query: &[(String, String)]) -> s3s::S3Result<Option<&str>> {
+    let mut values = query.iter().filter(|(name, _)| name == TARGET_BUCKET);
+    let Some((_, bucket)) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() || !valid_bucket_name(bucket) {
+        return Err(invalid("invalid or duplicate ZIP target bucket"));
+    }
+    Ok(Some(bucket))
+}
+
 /// Validate decoded ZIP query controls without reading headers or generating a
 /// token. Returns prefix, result selection, and whether a ZIP control is present.
 pub(crate) fn parse_authenticated_zip_query(
@@ -71,9 +86,14 @@ pub(crate) fn parse_authenticated_zip_query(
                         _ => return Err(invalid("ZIP result must be exactly true or false")),
                     }
                 }
+                TARGET_BUCKET if valid_bucket_name(value) => {}
+                TARGET_BUCKET => return Err(invalid("invalid ZIP target bucket")),
                 _ => return Err(invalid("unknown ZIP control query")),
             }
         }
+    }
+    if prefix.is_none() && seen.contains(TARGET_BUCKET) {
+        return Err(invalid("ZIP target bucket requires decompress-zip"));
     }
     Ok((prefix, result_enabled, has_query_control))
 }
@@ -85,13 +105,20 @@ pub fn parse_authenticated_zip_controls(
     is_zip: bool,
     root_default: bool,
 ) -> s3s::S3Result<Option<ParsedZipControls>> {
-    ParsedZipControls::from_query(
+    let controls = ParsedZipControls::from_query(
         headers,
         parse_authenticated_zip_query(query)?,
         tags,
         is_zip,
         root_default,
-    )
+    )?;
+    if let Some(ZipOptions::V2(options)) = controls.as_ref().map(|c| &c.options)
+        && !options.publish_extracted
+        && query.iter().any(|(name, _)| name == TARGET_BUCKET)
+    {
+        return Err(invalid("ZIP target bucket requires extracted outputs"));
+    }
+    Ok(controls)
 }
 
 impl ParsedZipControls {

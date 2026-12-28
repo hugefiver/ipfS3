@@ -33,6 +33,7 @@ pub async fn decompress_import(
     claim: &ImportClaim,
     cancel: CancellationToken,
 ) -> Result<PublicationResult, ImportExecutionError> {
+    let capture = crate::import::zip_capture::legacy_capture(job)?;
     let cancellation = JobCancellation {
         shutdown: cancel,
         ownership_lost: CancellationToken::new(),
@@ -48,6 +49,7 @@ pub async fn decompress_import(
     let result = decompress_import_with_context(
         state,
         job,
+        capture,
         artifact,
         claim,
         &cancellation,
@@ -68,6 +70,7 @@ pub async fn decompress_import(
 pub(crate) async fn decompress_import_with_context(
     state: &Arc<AppState>,
     job: &import_job::Model,
+    capture: crate::pinning::zip_policy::CapturedZipIntent,
     artifact: ImportArtifact,
     claim: &ImportClaim,
     cancellation: &JobCancellation,
@@ -112,7 +115,7 @@ pub(crate) async fn decompress_import_with_context(
         }
     };
     let mut observer =
-        ImportExtractionObserver::new(state, &job.bucket, &job.key, claim, cancellation, reporter);
+        ImportExtractionObserver::new(state, &capture, claim, cancellation, reporter);
     let outcome = {
         let limits = state
             .pinning
@@ -159,19 +162,15 @@ pub(crate) async fn decompress_import_with_context(
     }
     let manifest =
         crate::zip::batch::final_zip_manifest(&outcome.entries, &outcome.failures, &target_prefix);
-    let guard = freeze_zip_import(
-        state,
-        job,
-        claim,
-        &artifact,
-        ZipPublicationData {
-            entries: &observer.successful,
-            records: &observer.records,
-            manifest: Some(&manifest),
-        },
-        cancellation,
-    )
-    .await?;
+    let entries = observer.successful;
+    let records = observer.records;
+    let data = ZipPublicationData {
+        capture,
+        entries: &entries,
+        records: &records,
+        manifest: Some(&manifest),
+    };
+    let guard = freeze_zip_import(state, job, claim, &artifact, &data, cancellation).await?;
 
     tokio::select! {
         biased;
@@ -182,20 +181,7 @@ pub(crate) async fn decompress_import_with_context(
     reporter
         .phase(ImportPhase::Publishing, cancellation)
         .await?;
-    publish_zip_import(
-        state,
-        job,
-        claim,
-        &artifact,
-        ZipPublicationData {
-            entries: &observer.successful,
-            records: &observer.records,
-            manifest: Some(&manifest),
-        },
-        guard,
-        cancellation,
-    )
-    .await
+    publish_zip_import(state, job, claim, &artifact, data, guard, cancellation).await
 }
 
 fn map_archive_error(error: S3Error, cancellation: &JobCancellation) -> ImportExecutionError {

@@ -568,8 +568,10 @@ async fn replay(
     }
     let (options, intent) = capture::read(&record)?;
     let intent = intent.ok_or_else(capture::attention)?;
-    if requested_intent
-        .is_some_and(|new| new.controls().targets_explicit != intent.controls().targets_explicit)
+    if requested_intent.and_then(CapturedZipIntent::destination) != intent.destination()
+        || requested_intent.is_some_and(|new| {
+            new.controls().targets_explicit != intent.controls().targets_explicit
+        })
     {
         return Err(conflict());
     }

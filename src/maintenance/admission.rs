@@ -11,6 +11,7 @@ pub struct Participant {
     instance: String,
     gate: Arc<RwLock<()>>,
     parked: Mutex<Parked>,
+    pub(crate) recovery: Arc<crate::store::RecoveryTasks>,
 }
 
 struct Parked {
@@ -36,6 +37,7 @@ impl Participant {
             instance,
             gate,
             parked: Mutex::new(Parked { guard, epoch: None }),
+            recovery: Default::default(),
         });
         participant.observe().await?;
         Ok(participant)
@@ -93,6 +95,7 @@ impl Participant {
 
     /// Called after the HTTP server and all background workers have stopped.
     pub async fn leave(&self) -> AppResult<()> {
+        self.recovery.shutdown().await;
         let mut parked = self.parked.lock().await;
         if parked.guard.is_none() {
             parked.guard = Some(self.gate.clone().try_write_owned().map_err(|_| {
@@ -119,4 +122,35 @@ pub(super) async fn owner(db: &DatabaseConnection) -> AppResult<Option<String>> 
         .await?
         .ok_or_else(|| AppError::Internal("repository maintenance singleton missing".into()))?;
     Ok(row.try_get("", "owner")?)
+}
+
+#[tokio::test]
+async fn leave_cancels_blocked_recovery_before_unregistering() {
+    use tokio::sync::oneshot;
+
+    let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+    let mut store = crate::store::Store::open(db.clone()).await.unwrap();
+    let participant = store.join_repo().await.unwrap();
+    let (started, running) = oneshot::channel();
+    let (transfer, blocked) = oneshot::channel::<()>();
+    store.spawn_recovery("version".into(), async move {
+        started.send(()).unwrap();
+        blocked.await.unwrap();
+    });
+    running.await.unwrap();
+    assert!(participant.gate.try_write().is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(3), participant.leave())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(transfer.is_closed());
+    assert!(
+        db.query_one(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT instance FROM repo_gateways"
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
 }

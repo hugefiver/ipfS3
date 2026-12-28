@@ -15,7 +15,7 @@ use crate::{
     access,
     error::AppError,
     iam::Action,
-    pinning::tags::ObjectTag,
+    pinning::{tags::ObjectTag, zip_policy::CapturedZipIntent},
     s3::ops::multipart,
     state::AppState,
     store::{
@@ -178,13 +178,15 @@ async fn retained_manifest(
 
 async fn admit_manifest(
     state: &AppState,
-    intake: &Record,
+    intent: &CapturedZipIntent,
     claim: &execution::Claim,
     manifest: &FinalZipManifest,
     publish_source: bool,
 ) -> S3Result<Option<StandardMutationGuard>> {
     let tx = state.store.db().begin().await.map_err(AppError::from)?;
-    store::import::ownership::lock_bucket_for_ownership(&tx, &intake.bucket).await?;
+    store::import::ownership::lock_zip_buckets(&tx, intent)
+        .await
+        .map_err(store_error)?;
     let items = manifest.manifest_items();
     let ids = manifest
         .successful
@@ -192,12 +194,17 @@ async fn admit_manifest(
         .map(|file| (file.object_key.clone(), uuid::Uuid::new_v4().to_string()))
         .collect::<BTreeMap<_, _>>();
     let source_guard = if publish_source {
+        let output_keys = if intent.destination().is_none() {
+            ids.keys().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
         Some(
             store::import::ownership::admit_zip_v2_source_in_transaction(
                 &tx,
-                &intake.bucket,
-                &intake.archive_key,
-                &ids.keys().cloned().collect::<BTreeSet<_>>(),
+                intent.bucket(),
+                intent.source_key(),
+                &output_keys,
                 &format!("zip-v2-source:{}", claim.batch_id),
                 chrono::Utc::now(),
             )
@@ -239,12 +246,20 @@ pub(super) async fn complete(
             .map_err(|_| conflict())?;
     let options = &historical.options;
     let intent = intake.zip_intent().map_err(|_| conflict())?;
-    if options.token != intake.token {
+    let destination = intent.as_ref().and_then(CapturedZipIntent::destination);
+    let query = crate::s3::query::decoded_query_pairs(&req.uri)?;
+    let target = crate::zip::options::target_bucket(&query)?;
+    if options.token != intake.token
+        || target.is_some_and(|bucket| {
+            !options.publish_extracted
+                || bucket != destination.map_or(intake.bucket.as_str(), |d| d.bucket.as_str())
+        })
+    {
         return Err(conflict());
     }
     super::replay_controls::verify(
         &req.headers,
-        &crate::s3::query::decoded_query_pairs(&req.uri)?,
+        &query,
         &crate::zip::options::ZipOptions::V2(options.clone()),
         &intake.target_prefix,
         Some(true),
@@ -278,7 +293,8 @@ pub(super) async fn complete(
         .await?
         .without_public_grants();
     let has_tagging = req.headers.contains_key("x-amz-tagging");
-    let parsed_contract = if has_tagging || !scope.is_unrestricted() {
+    let needs_authorization = destination.is_some() || !scope.is_unrestricted();
+    let parsed_contract = if has_tagging || needs_authorization {
         let contract: serde_json::Value =
             serde_json::from_str(&admitted.request_contract).map_err(|_| conflict())?;
         if has_tagging {
@@ -288,7 +304,7 @@ pub(super) async fn complete(
                 return Err(conflict());
             }
         }
-        if !scope.is_unrestricted() {
+        if needs_authorization {
             let tags: Vec<ObjectTag> =
                 serde_json::from_value(contract.get("tags").cloned().ok_or_else(conflict)?)
                     .map_err(|_| conflict())?;
@@ -296,10 +312,26 @@ pub(super) async fn complete(
                 &scope,
                 Action::CompleteMultipartUpload,
                 &intake.archive_key,
-                Some(&intake.target_prefix),
+                destination.is_none().then_some(&intake.target_prefix),
                 Some(options),
                 Some(&tags),
             )?;
+            if let Some(target) = destination
+                && super::super::zip_destination(
+                    state,
+                    principal,
+                    &intake.bucket,
+                    Some(&target.bucket),
+                    Action::CompleteMultipartUpload,
+                    &intake.target_prefix,
+                    Some(&tags),
+                )
+                .await?
+                .as_ref()
+                    != destination
+            {
+                return Err(conflict());
+            }
         }
         Some(contract)
     } else {
@@ -406,7 +438,9 @@ pub(super) async fn complete(
                     stream, super::zip_limits_for_call(state, crate::zip::extract::MAX_DECOMPRESSED_ARCHIVE_BYTES)) => result?,
                 _ = lease.cancelled.cancelled() => return Err(conflict()),
             };
-            super::reject_archive_key_collision(&intake.archive_key, &outcome.entries)?;
+            if intent.destination().is_none() {
+                super::reject_archive_key_collision(&intake.archive_key, &outcome.entries)?;
+            }
             crate::zip::batch::final_zip_manifest(
                 &outcome.entries,
                 &outcome.failures,
@@ -416,7 +450,7 @@ pub(super) async fn complete(
             crate::zip::batch::final_zip_manifest(&[], &[], &intake.target_prefix)
         };
         let guard =
-            admit_manifest(state, &intake, &claim, &manifest, options.publish_source).await?;
+            admit_manifest(state, &intent, &claim, &manifest, options.publish_source).await?;
         (manifest, guard)
     };
     let bound = execution::read(db, id)
@@ -471,7 +505,7 @@ pub(super) async fn complete(
         .map(|file| {
             PublicationObject::from_put(
                 uuid::Uuid::new_v4().to_string(),
-                &intake.bucket,
+                intent.output_bucket(),
                 &file.object_key,
                 file.cid.clone(),
                 file.size,

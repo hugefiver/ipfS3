@@ -7,7 +7,7 @@ use crate::{
     zip::options::{self, ZipOptions, ZipTargets},
 };
 
-pub(super) fn saved_intent(
+pub(in crate::s3::route) fn saved_intent(
     value: &serde_json::Value,
 ) -> S3Result<Option<crate::pinning::zip_policy::CapturedZipIntent>> {
     if value.get("zip_intent").is_none()
@@ -214,8 +214,14 @@ pub(crate) fn verify(
             ));
         }
     }
+    // Complete checks the destination against intake separately and may omit the prefix.
+    let query = query
+        .iter()
+        .filter(|(name, _)| name != "ipfs3-zip-target-bucket")
+        .cloned()
+        .collect::<Vec<_>>();
     let controls =
-        options::parse_authenticated_zip_controls(&headers, query, &tags, true, root_enabled)?
+        options::parse_authenticated_zip_controls(&headers, &query, &tags, true, root_enabled)?
             .ok_or_else(super::mpu_zip_conflict)?;
     if controls
         .target_prefix

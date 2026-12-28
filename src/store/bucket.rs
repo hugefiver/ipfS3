@@ -139,14 +139,15 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(db: &C, name: &str) -
                 super::pinning::resources::release_owner(txn, &owner, Utc::now()).await?;
             }
             super::import::ownership::supersede_bucket(txn, &name, Utc::now()).await?;
+            let output = super::hot_unpin::zip_output_bucket(txn.get_database_backend());
             super::hot_unpin::release_from(
                 txn,
-                "SELECT bucket,cid FROM directory_roots WHERE bucket=$1
+                &format!("SELECT bucket,cid FROM directory_roots WHERE bucket=$1
                  UNION ALL SELECT bucket,cid FROM objects WHERE bucket=$1
-                 UNION ALL SELECT b.bucket,e.cid FROM standard_mutation_leases l
+                 UNION ALL SELECT {output},e.cid FROM standard_mutation_leases l
                  JOIN zip_batches b ON b.id=l.mutation_id AND b.bucket=l.bucket AND b.archive_key=l.key
                  JOIN zip_manifest_entries e ON e.batch_id=b.id
-                 WHERE l.bucket=$1 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'",
+                 WHERE l.bucket=$1 AND b.execution_id IS NULL AND b.source='direct' AND b.state='open'"),
                 vec![name.clone().into()],
             )
             .await?;

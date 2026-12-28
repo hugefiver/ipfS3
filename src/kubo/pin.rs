@@ -127,6 +127,10 @@ pub(crate) async fn pin_primary_root(kubo: &KuboClient, cid: &str) -> AppResult<
     confirm_pin(kubo, cid, "pin/add?recursive=true").await
 }
 
+pub(crate) async fn pin_local_root(kubo: &KuboClient, cid: &str) -> AppResult<()> {
+    confirm_pin(kubo, cid, "pin/add?recursive=true&offline=true").await
+}
+
 async fn confirm_pin(kubo: &KuboClient, cid: &str, operation: &'static str) -> AppResult<()> {
     let mut url = reqwest::Url::parse(&format!("{}/api/v0/{operation}", kubo.base_url()))
         .map_err(|_| AppError::kubo_rpc_detail("invalid Kubo URL"))?;

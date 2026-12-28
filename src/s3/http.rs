@@ -93,7 +93,13 @@ pub async fn bridge_chunked_content_length(mut request: Request, next: Next) -> 
             .insert(CONTENT_LENGTH, http::HeaderValue::from_static("0"));
     }
 
-    next.run(request).await
+    let mut response = next.run(request).await;
+    // s3s serializes even NotModified errors as XML.
+    if response.status() == http::StatusCode::NOT_MODIFIED {
+        response.headers_mut().remove(CONTENT_LENGTH);
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    response
 }
 
 /// Conditions must not disappear when a custom route builds an s3s DTO. Check

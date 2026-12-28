@@ -241,6 +241,8 @@ fn submit_and_status_queries_enforce_cardinality_values_and_upload_combinations(
         "/bucket/key?ipfs3-import=value",
         "/bucket/key?ipfs3-import&ipfs3-import",
         "/bucket/key?ipfs3-import&decompress-zip=a&decompress-zip=b",
+        "/bucket/key?ipfs3-import&ipfs3-zip-target-bucket=assets",
+        "/bucket/key?ipfs3-import&decompress-zip=a&ipfs3-zip-target-bucket=assets&ipfs3-zip-target-bucket=assets",
         "/bucket/key?ipfs3-import&uploads",
         "/bucket/key?ipfs3-import&uploadId=id",
         "/bucket/key?ipfs3-import&decompress-zip-result=true",
@@ -934,6 +936,116 @@ async fn signed_import_checks_request_tags_and_the_whole_output_prefix_on_admit_
 }
 
 #[tokio::test]
+async fn sigv2_import_rejects_zip_target_but_keeps_legacy_extraction() {
+    let (route, state) = setup_route(true).await;
+    crate::store::bucket::create(state.store.db(), "assets", None)
+        .await
+        .unwrap();
+    let uri = "/bucket/archive.zip?ipfs3-import&decompress-zip=out/";
+    let legacy = |uri: &str| {
+        let mut req = request(Method::POST, uri, Body::from(cid_xml()));
+        req.region = None;
+        req.service = None;
+        req
+    };
+    let error = route
+        .call(legacy(&format!("{uri}&ipfs3-zip-target-bucket=assets")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().as_str(), "AccessDenied");
+    assert_eq!(
+        route.call(legacy(uri)).await.unwrap().status,
+        Some(StatusCode::ACCEPTED)
+    );
+}
+
+#[tokio::test]
+async fn signed_cross_bucket_import_authorizes_output_on_submit_and_poll() {
+    let mut state = test_state().await;
+    crate::store::bucket::create(state.store.db(), "assets", None)
+        .await
+        .unwrap();
+    let config: crate::config::Config = toml::from_str(
+        r#"
+        [[auth.policy]]
+        user = 'test'
+        bucket = 'bucket'
+        effect = 'allow'
+        actions = ['ImportObject', 'GetImportStatus']
+        prefix = 'archive.zip'
+
+        [[auth.policy]]
+        user = 'test'
+        bucket = 'assets'
+        effect = 'allow'
+        actions = ['ImportObject']
+        prefix = 'allowed/'
+    "#,
+    )
+    .unwrap();
+    Arc::get_mut(&mut state).unwrap().credentials =
+        crate::auth::GatewayCredentials::from_config(&config).unwrap();
+    let (endpoint, server) =
+        signed_import_server(state, coordinator(ImportConfig::default())).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        "application/xml".parse().unwrap(),
+    );
+    for v2 in [false, true] {
+        if v2 {
+            for (name, value) in [
+                ("x-ipfs3-zip-contract", "v2"),
+                ("x-ipfs3-zip-publish-source", "true"),
+                ("x-ipfs3-zip-publish-extracted", "true"),
+                ("x-ipfs3-zip-targets", "none"),
+                ("x-ipfs3-zip-token", "signed-cross-import"),
+            ] {
+                headers.insert(name, value.parse().unwrap());
+            }
+        }
+        for prefix in ["blocked/", "allowed/"] {
+            let response = sigv4::send_sigv4(
+                Method::POST,
+                &endpoint,
+                "bucket",
+                "archive.zip",
+                &[
+                    ("ipfs3-import", ""),
+                    ("decompress-zip", prefix),
+                    ("ipfs3-zip-target-bucket", "assets"),
+                ],
+                cid_xml().into_bytes(),
+                headers.clone(),
+                "test",
+            )
+            .await;
+            if prefix == "blocked/" {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let id = response.headers()["x-ipfs3-import-job-id"]
+                .to_str()
+                .unwrap();
+            let poll = sigv4::send_sigv4(
+                Method::GET,
+                &endpoint,
+                "bucket",
+                "archive.zip",
+                &[("ipfs3-import", id)],
+                Vec::new(),
+                HeaderMap::new(),
+                "test",
+            )
+            .await;
+            assert_eq!(poll.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn presigned_import_poll_accepts_sigv4_fields_and_rejects_unknown_business_parameters() {
     let mut state = test_state().await;
     let mut config: crate::config::Config = toml::from_str(
@@ -1204,13 +1316,15 @@ struct ControlledResolver {
 }
 
 struct BlockingSubmissionResolver {
-    started: tokio::sync::Notify,
+    started: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl ImportResolver for BlockingSubmissionResolver {
     async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<SocketAddr>, DownloadError> {
-        self.started.notify_one();
+        // SQLite runs on a real worker thread. Advance virtual time only after bucket lookup.
+        self.started.store(true, Ordering::SeqCst);
+        tokio::time::pause();
         std::future::pending().await
     }
 }
@@ -1342,7 +1456,7 @@ async fn submission_dns_timeout_rejects_before_database_work() {
     .validate()
     .unwrap();
     let resolver = Arc::new(BlockingSubmissionResolver {
-        started: tokio::sync::Notify::new(),
+        started: AtomicBool::new(false),
     });
     let limits = DownloadLimits {
         connect_timeout: std::time::Duration::from_secs(1),
@@ -1356,28 +1470,21 @@ async fn submission_dns_timeout_rejects_before_database_work() {
         Arc::new(ReqwestImportHttpTransport::new(limits, Vec::new())),
     );
     let route = ImportObjectRoute::new(state.clone(), ImportCoordinator::new(config, downloader));
-    tokio::time::pause();
-    let submit = tokio::spawn(async move {
-        route
-            .call(request(
-                Method::POST,
-                "/bucket/key?ipfs3-import",
-                Body::from(
-                    "<IPFS3ImportRequest><URL>https://example.com/object</URL></IPFS3ImportRequest>"
-                        .to_owned(),
-                ),
-            ))
-            .await
-    });
-
-    resolver.started.notified().await;
-    tokio::time::advance(std::time::Duration::from_secs(2)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(1), submit)
+    let submit = route.call(request(
+        Method::POST,
+        "/bucket/key?ipfs3-import",
+        Body::from(
+            "<IPFS3ImportRequest><URL>https://example.com/object</URL></IPFS3ImportRequest>"
+                .to_owned(),
+        ),
+    ));
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), submit)
         .await
         .expect("submission must finish after the DNS deadline")
-        .unwrap()
         .expect_err("timed-out submission DNS must be rejected");
+    assert!(resolver.started.load(Ordering::SeqCst));
     tokio::time::resume();
+    assert_eq!(error.code().as_str(), "AccessDenied");
     assert_eq!(
         import_job::Entity::find()
             .count(state.store.db())

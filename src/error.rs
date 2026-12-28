@@ -7,6 +7,7 @@ use s3s::s3_error;
 use s3s::{S3Error, S3ErrorCode};
 
 pub const INTERNAL_STORAGE_BACKEND_ERROR: &str = "internal storage backend error";
+pub(crate) const WRITE_PRECONDITION_FAILED: &str = "write precondition failed";
 
 /// Safe, bounded classifications: never carry endpoints, credentials or RPC bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -258,6 +259,9 @@ impl From<AppError> for S3Error {
                 let mut error = s3_error!(NoSuchVersion, "version not found");
                 error.set_status_code(http::StatusCode::NOT_FOUND);
                 error
+            }
+            AppError::InvalidArgument(reason) if reason == WRITE_PRECONDITION_FAILED => {
+                s3_error!(PreconditionFailed, "{}", WRITE_PRECONDITION_FAILED)
             }
             AppError::InvalidArgument(_) => {
                 let mut error = s3_error!(InvalidArgument, "{}", e);

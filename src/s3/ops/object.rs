@@ -26,6 +26,14 @@ use crate::store::pinning::publication::{
     DecidedPublish, PinTargetSpec, PublicationObject, PublicationRequest, PublicationResult,
 };
 
+pub(crate) mod attributes;
+pub(crate) mod batch;
+pub(super) mod on_read;
+pub(crate) mod part_copy;
+pub(super) mod properties;
+pub(crate) mod recovery;
+pub(crate) mod restore;
+
 /// Wraps a byte stream and counts the total bytes that flow through it.
 /// The count handle is read after the stream has been fully consumed.
 pub struct ByteCounter {
@@ -794,6 +802,28 @@ async fn select_s3_object(
     version_id: Option<&str>,
     copy_source_tags: bool,
 ) -> S3Result<SelectedS3Object> {
+    let snapshot = select_snapshot(
+        state.store.db(),
+        scope,
+        action,
+        bucket,
+        key,
+        version_id,
+        copy_source_tags,
+    )
+    .await?;
+    resolve_selected(state, snapshot, version_id.is_none(), false).await
+}
+
+async fn select_snapshot(
+    db: &impl sea_orm::ConnectionTrait,
+    scope: &Scope<'_>,
+    action: Action,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    include_tags: bool,
+) -> S3Result<crate::store::object_version::ObjectReadSnapshot> {
     let context = object_access_context(action, key, version_id);
     let needs_existing_tags = match scope.decision(&context) {
         Decision::Allow => false,
@@ -803,11 +833,11 @@ async fn select_s3_object(
     let selector = object_version_selector(version_id)?;
     let snapshot = if scope.bucket_exists() {
         crate::store::object_version::read_snapshot_projected(
-            state.store.db(),
+            db,
             bucket,
             key,
             &selector,
-            copy_source_tags || needs_existing_tags,
+            include_tags || needs_existing_tags,
         )
         .await
     } else {
@@ -824,13 +854,21 @@ async fn select_s3_object(
             Err(_) => {}
         }
     }
-    let snapshot = snapshot?;
+    Ok(snapshot?)
+}
+
+async fn resolve_selected(
+    state: &AppState,
+    snapshot: crate::store::object_version::ObjectReadSnapshot,
+    current: bool,
+    preview: bool,
+) -> S3Result<SelectedS3Object> {
     let resolved = snapshot.version;
     match resolved.kind {
         VersionKind::DeleteMarker => Err(AppError::DeleteMarker {
             version_id: resolved.public_version_id,
             created_at: resolved.created_at,
-            current: version_id.is_none(),
+            current,
         }
         .into()),
         VersionKind::Object => {
@@ -846,12 +884,15 @@ async fn select_s3_object(
                     "selected object does not match its immutable version residency"
                 ));
             }
-            let read_client = crate::residency::router::TierClients {
+            let clients = crate::residency::router::TierClients {
                 hot: &state.kubo,
                 cold: state.cold_kubo.as_ref(),
-            }
-            .resolve_read_source(&residency)
-            .await?;
+            };
+            let read_client = if preview {
+                clients.client_for_tier(residency.primary.tier)?.clone()
+            } else {
+                clients.resolve_read_source(&residency).await?
+            };
             let public_version_id = (snapshot.versioning_state
                 != BucketVersioningState::Unversioned)
                 .then_some(resolved.public_version_id);
@@ -871,9 +912,10 @@ pub async fn put_object(
     state: &Arc<AppState>,
     req: S3Request<PutObjectInput>,
 ) -> S3Result<S3Response<PutObjectOutput>> {
-    crate::s3::http::reject_write_conditions(
+    let condition = crate::store::pinning::publication::conditions::parse(
         &req.headers,
-        req.input.if_match.is_some() || req.input.if_none_match.is_some(),
+        req.input.if_match.as_ref(),
+        req.input.if_none_match.as_ref(),
     )?;
     super::storage_class::require_standard_write(req.input.storage_class.as_ref())?;
     let bucket = &req.input.bucket;
@@ -920,7 +962,7 @@ pub async fn put_object(
         EncryptionMode::SseC => Some(extract_sse_c_headers(&req.headers)?),
         EncryptionMode::None | EncryptionMode::SseS3 => None,
     };
-    let metadata = extract_custom_metadata(&req.headers);
+    let metadata = properties::put(&req)?;
     let object_id = uuid::Uuid::new_v4().to_string();
 
     // Extract the body stream (Option<StreamingBlob>).
@@ -993,6 +1035,7 @@ pub async fn put_object(
         publication,
         incarnation,
         decided_publish(state, &decision),
+        condition,
     )
     .await?;
     state
@@ -1017,32 +1060,118 @@ pub async fn put_object(
     ))
 }
 
+fn check_preconditions(
+    obj: &object::Model,
+    if_match: Option<&ETagCondition>,
+    if_none_match: Option<&ETagCondition>,
+    if_modified_since: Option<&Timestamp>,
+    if_unmodified_since: Option<&Timestamp>,
+    read: bool,
+) -> S3Result<()> {
+    // HTTP dates have second precision, unlike the stored creation timestamp.
+    let modified_after = |date: &Timestamp| {
+        use chrono::SubsecRound as _;
+        Timestamp::from(SystemTime::from(obj.created_at.trunc_subsecs(0))) > *date
+    };
+    let failed = match if_match {
+        Some(condition) => condition
+            .as_etag()
+            .is_some_and(|tag| tag.as_strong() != Some(&obj.etag)),
+        None => if_unmodified_since.is_some_and(modified_after),
+    };
+    if failed {
+        return Err(s3s::s3_error!(PreconditionFailed));
+    }
+    let unchanged = match if_none_match {
+        Some(condition) => condition
+            .as_etag()
+            .is_none_or(|tag| tag.value() == obj.etag),
+        None => if_modified_since.is_some_and(|date| !modified_after(date)),
+    };
+    if !unchanged {
+        return Ok(());
+    }
+    if !read {
+        return Err(s3s::s3_error!(PreconditionFailed));
+    }
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ETAG,
+        ETag::Strong(obj.etag.clone())
+            .to_http_header()
+            .map_err(|_| s3s::s3_error!(InternalError))?,
+    );
+    let date = obj
+        .created_at
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string();
+    headers.insert(
+        http::header::LAST_MODIFIED,
+        date.parse().map_err(|_| s3s::s3_error!(InternalError))?,
+    );
+    if obj.encrypted && obj.key_wrap.is_none() {
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+    }
+    let mut response = s3s::s3_error!(NotModified);
+    response.set_headers(headers);
+    Err(response)
+}
+
+async fn get_object_scope<'a, T>(
+    state: &'a AppState,
+    req: &S3Request<T>,
+    bucket: &str,
+    expected_owner: Option<&str>,
+) -> S3Result<Scope<'a>> {
+    if let Some(expected) = expected_owner {
+        let (scope, model) =
+            access::existing_bucket_scope(state, state.store.db(), req, bucket).await?;
+        if model.owner.as_deref() != Some(expected) {
+            return Err(s3s::s3_error!(AccessDenied));
+        }
+        Ok(scope)
+    } else {
+        access::request_bucket_scope(state, req, bucket).await
+    }
+}
+
 pub async fn get_object(
     state: &Arc<AppState>,
     req: S3Request<GetObjectInput>,
 ) -> S3Result<S3Response<GetObjectOutput>> {
     let bucket = &req.input.bucket;
     let key = &req.input.key;
-    let scope = if let Some(expected) = req.input.expected_bucket_owner.as_deref() {
-        let (scope, model) =
-            access::existing_bucket_scope(state, state.store.db(), &req, bucket).await?;
-        if model.owner.as_deref() != Some(expected) {
-            return Err(s3s::s3_error!(AccessDenied));
-        }
-        scope
-    } else {
-        access::request_bucket_scope(state, &req, bucket).await?
-    };
-    let selected = select_s3_object(
+    let mode = on_read::mode(&req)?;
+    let scope = get_object_scope(
         state,
+        &req,
+        bucket,
+        req.input.expected_bucket_owner.as_deref(),
+    )
+    .await?;
+    let version = req.input.version_id.as_deref();
+    let snapshot = select_snapshot(
+        state.store.db(),
         &scope,
         Action::GetObject,
         bucket,
         key,
-        req.input.version_id.as_deref(),
-        false,
+        version,
+        mode.is_some(),
     )
     .await?;
+    if mode.is_some() {
+        recovery::authorize(&scope, key, version, &snapshot.tags, true)?;
+    }
+    let selected = resolve_selected(state, snapshot, version.is_none(), false).await?;
+    let read_client = if mode.as_ref().is_some_and(|mode| mode.repair) {
+        selected.read_client.with_local_reads_only()
+    } else {
+        selected.read_client
+    };
     let obj = selected.object;
     let version_id = selected.public_version_id;
     let storage_class = StorageClass::from_static(selected.residency.storage_class.as_db_str());
@@ -1053,7 +1182,7 @@ pub async fn get_object(
         let auth = authenticate_sse_c_object(
             state,
             &obj,
-            &selected.read_client,
+            &read_client,
             extract_sse_c_headers(&req.headers)?,
         )
         .await?;
@@ -1062,12 +1191,22 @@ pub async fn get_object(
         (None, None)
     };
 
+    let props = properties::get(&req, &obj)?;
+    check_preconditions(
+        &obj,
+        req.input.if_match.as_ref(),
+        req.input.if_none_match.as_ref(),
+        req.input.if_modified_since.as_ref(),
+        req.input.if_unmodified_since.as_ref(),
+        true,
+    )?;
+    let selection = resolve_read_selection(&obj, req.input.range.as_ref(), req.input.part_number)?;
     let ReadSelection {
-        total: total_size,
         start,
         end,
         parts_count,
-    } = resolve_read_selection(&obj, req.input.range.as_ref(), req.input.part_number)?;
+        ..
+    } = selection;
 
     const GATEWAY_HEADER: &str = "x-ipfs3-download-gateway";
     let preference = req
@@ -1094,6 +1233,7 @@ pub async fn get_object(
         .extensions
         .get::<Arc<crate::config::DownloadRedirectConfig>>()
         && preference != Some(b"proxy")
+        && !props.requires_proxy()
         && req.input.part_number.is_none()
         && !obj.encrypted
         && selected.residency.storage_class == crate::residency::model::StorageClass::Standard
@@ -1126,32 +1266,16 @@ pub async fn get_object(
         return Err(error);
     }
 
-    let body: StreamingBlob = if req.input.part_number.is_some() && start == end {
-        StreamingBlob::from(s3s::Body::empty())
-    } else if obj.encrypted {
-        // Resolve the object key used for decryption.
-        let (key, authentication_error) = if let Some(wrapped) = obj.key_wrap.as_ref() {
-            let key = unwrap_stored_key(state, wrapped)?;
-            (Arc::new(key), "decryption failed")
-        } else {
-            (
-                sse_c_key.expect("authenticated SSE-C object key"),
-                "SSE-C object authentication failed",
-            )
-        };
-
-        let range = (has_range && start < end).then(|| EncryptedRange::new(total_size, start, end));
-        let ciphertext_bounds = range.as_ref().map(EncryptedRange::ciphertext_bounds);
-        let cat = crate::kubo::cat::stream_cat(&selected.read_client, &obj.cid, ciphertext_bounds)
-            .await?;
-        encrypted_object_body(cat, key, range, authentication_error)
-    } else {
-        let kubo_range = if has_range { Some((start, end)) } else { None };
-        let cat = crate::kubo::cat::stream_cat(&selected.read_client, &obj.cid, kubo_range).await?;
-        StreamingBlob::wrap(cat)
-    };
-
-    let body = super::object_body::finish_get_body(body, end.saturating_sub(start)).await?;
+    let body = read_object_body(
+        state,
+        &obj,
+        &read_client,
+        sse_c_key,
+        &selection,
+        has_range,
+        mode.map(|mode| mode.bind(state, bucket, key, version.is_none(), selected.residency)),
+    )
+    .await?;
     let body = match req.extensions.get::<DownloadBudget>() {
         Some(budget) => budget.wrap(body),
         None => body,
@@ -1177,7 +1301,6 @@ pub async fn get_object(
     let mut response = S3Response::new(GetObjectOutput {
         body: Some(body),
         content_length: Some(content_length),
-        content_type: obj.content_type.clone(),
         e_tag: Some(ETag::Strong(obj.etag.clone())),
         last_modified: Some(Timestamp::from(SystemTime::from(obj.created_at))),
         content_range,
@@ -1188,7 +1311,7 @@ pub async fn get_object(
         metadata: restore_metadata(&obj.metadata),
         version_id,
         storage_class: Some(storage_class),
-        ..Default::default()
+        ..props.into()
     });
     if customer_key {
         response.headers.insert(
@@ -1199,6 +1322,43 @@ pub async fn get_object(
         response.headers.insert(http::header::VARY, vary);
     }
     Ok(response)
+}
+
+async fn read_object_body(
+    state: &AppState,
+    obj: &object::Model,
+    client: &crate::kubo::KuboClient,
+    sse_c_key: Option<Arc<crate::crypto::ObjectKey>>,
+    selection: &ReadSelection,
+    has_range: bool,
+    recovery: Option<Box<on_read::Recovery>>,
+) -> S3Result<StreamingBlob> {
+    let ReadSelection {
+        total, start, end, ..
+    } = *selection;
+    let body = if has_range && start == end {
+        StreamingBlob::from(s3s::Body::empty())
+    } else if obj.encrypted {
+        let (key, authentication_error) = if let Some(wrapped) = obj.key_wrap.as_ref() {
+            (
+                Arc::new(unwrap_stored_key(state, wrapped)?),
+                "decryption failed",
+            )
+        } else {
+            (
+                sse_c_key.expect("authenticated SSE-C object key"),
+                "SSE-C object authentication failed",
+            )
+        };
+        let range = has_range.then(|| EncryptedRange::new(total, start, end));
+        let bounds = range.as_ref().map(EncryptedRange::ciphertext_bounds);
+        let cat = on_read::cat(client, &obj.cid, bounds, recovery.as_deref()).await?;
+        encrypted_object_body(cat, key, range, authentication_error)
+    } else {
+        let bounds = has_range.then_some((start, end));
+        StreamingBlob::wrap(on_read::cat(client, &obj.cid, bounds, recovery.as_deref()).await?)
+    };
+    super::object_body::finish_get_body(body, end - start, recovery).await
 }
 
 pub async fn head_object(
@@ -1233,6 +1393,15 @@ pub async fn head_object(
     } else {
         None
     };
+    let props = properties::head(&req, &obj)?;
+    check_preconditions(
+        &obj,
+        req.input.if_match.as_ref(),
+        req.input.if_none_match.as_ref(),
+        req.input.if_modified_since.as_ref(),
+        req.input.if_unmodified_since.as_ref(),
+        true,
+    )?;
     let selection = resolve_read_selection(&obj, req.input.range.as_ref(), req.input.part_number)?;
     let selected_length = (selection.end - selection.start) as i64;
 
@@ -1245,7 +1414,6 @@ pub async fn head_object(
     Ok(S3Response::new(HeadObjectOutput {
         content_length: Some(selected_length),
         parts_count: selection.parts_count,
-        content_type: obj.content_type.clone(),
         e_tag: Some(ETag::Strong(obj.etag.clone())),
         last_modified: Some(Timestamp::from(SystemTime::from(obj.created_at))),
         server_side_encryption,
@@ -1254,7 +1422,7 @@ pub async fn head_object(
         metadata: restore_metadata(&obj.metadata),
         version_id,
         storage_class: Some(storage_class),
-        ..Default::default()
+        ..props.into()
     }))
 }
 
@@ -1467,6 +1635,75 @@ pub async fn copy_object(
         inherit_tags,
     )
     .await?;
+    let (content_type, metadata) = properties::copy(&req, &selected_source.object)?;
+    let mut plan = prepare_copy(
+        state,
+        selected_source,
+        (dst_bucket, dst_key),
+        &dst_scope,
+        &principal,
+        &req.headers,
+        replacement_tags,
+    )
+    .await?;
+    let mutation_guard = crate::store::import::ownership::admit_content_mutation_with_id(
+        db,
+        dst_bucket,
+        dst_key,
+        &plan.decision.origin.request_id,
+        None,
+        crate::import::SupersedeReason::CopyObject,
+        chrono::Utc::now(),
+    )
+    .await?;
+
+    crate::store::import::ownership::run_mutation(db, &mutation_guard.clone(), |lease| async move {
+        let (publication, hot_receipt) = plan.transfer(state, (dst_bucket, dst_key), content_type, metadata).await?;
+        let has_pin_intent = !publication.policy.leases.is_empty();
+        let object_created_at = publication.object.created_at;
+        let decision = &plan.decision;
+        let publication_result = match hot_receipt {
+            Some(receipt) => lease.commit(crate::store::pinning::publication::publish_decided_standard_object_with_hot_receipt(
+                db, publication, mutation_guard, receipt, decided_publish(state, decision),
+            )).await?,
+            None => lease.commit(crate::store::pinning::publication::publish_decided_standard_object(
+                db, publication, mutation_guard, decided_publish(state, decision),
+            )).await?,
+        };
+        if has_pin_intent {
+            state.pinning.notify_pin_work();
+        }
+        Ok(S3Response::with_headers(CopyObjectOutput {
+            copy_object_result: Some(CopyObjectResult {
+                e_tag: Some(ETag::Strong(plan.source.object.etag)),
+                last_modified: Some(Timestamp::from(SystemTime::from(object_created_at))),
+                ..Default::default()
+            }),
+            copy_source_version_id: plan.source.public_version_id,
+            version_id: publication_result.version_id,
+            ..Default::default()
+        }, pin_warning_headers(decision.warning)))
+    }).await
+}
+
+struct CopyPlan {
+    source: SelectedS3Object,
+    authentication: Option<CopySourceSseCAuthentication>,
+    policy: PublicationPolicy,
+    decision: ExtensionDecision,
+}
+
+async fn prepare_copy(
+    state: &Arc<AppState>,
+    mut selected_source: SelectedS3Object,
+    (dst_bucket, dst_key): (&str, &str),
+    dst_scope: &Scope<'_>,
+    principal: &str,
+    headers: &http::HeaderMap,
+    replacement_tags: Option<Vec<ObjectTag>>,
+) -> S3Result<CopyPlan> {
+    let db = state.store.db();
+    let inherit_tags = replacement_tags.is_none();
     let source_decision = if inherit_tags {
         let decision =
             crate::store::pinning::decision::read_for_version(db, &selected_source.version_row_id)
@@ -1480,9 +1717,8 @@ pub async fn copy_object(
     } else {
         None
     };
-    let src_obj = selected_source.object;
-    let copy_source_version_id = selected_source.public_version_id;
-    let tags = replacement_tags.unwrap_or(selected_source.tags);
+    let src_obj = &selected_source.object;
+    let tags = replacement_tags.unwrap_or_else(|| std::mem::take(&mut selected_source.tags));
     // Absent source decisions are unknown: validate raw controls but do not
     // interpret them as fresh manual requests under the destination policy.
     let legacy_control = if inherit_tags && source_decision.is_none() {
@@ -1502,7 +1738,7 @@ pub async fn copy_object(
         ));
     }
 
-    let source_sse_c_headers = extract_copy_source_sse_c_headers(&req.headers)?;
+    let source_sse_c_headers = extract_copy_source_sse_c_headers(headers)?;
     let source_sse_c_authentication = if src_obj.encrypted && src_obj.key_wrap.is_none() {
         let headers = source_sse_c_headers.ok_or_else(|| {
             s3s::s3_error!(
@@ -1555,35 +1791,39 @@ pub async fn copy_object(
             dst_key,
             &tags,
             inherited,
-            &principal,
+            principal,
             &mutation_id,
         ),
-        None => capture_publication_decision(
-            state,
-            dst_bucket,
-            dst_key,
-            &tags,
-            &principal,
-            &mutation_id,
-        ),
+        None => {
+            capture_publication_decision(state, dst_bucket, dst_key, &tags, principal, &mutation_id)
+        }
     }?;
 
-    let mutation_guard = crate::store::import::ownership::admit_content_mutation_with_id(
-        db,
-        dst_bucket,
-        dst_key,
-        &mutation_id,
-        None,
-        crate::import::SupersedeReason::CopyObject,
-        chrono::Utc::now(),
-    )
-    .await?;
+    Ok(CopyPlan {
+        source: selected_source,
+        authentication: source_sse_c_authentication,
+        policy,
+        decision,
+    })
+}
 
-    crate::store::import::ownership::run_mutation(db, &mutation_guard.clone(), |lease| async move {
-        let verified_source_fingerprint = match source_sse_c_authentication {
+impl CopyPlan {
+    async fn transfer(
+        &mut self,
+        state: &Arc<AppState>,
+        (dst_bucket, dst_key): (&str, &str),
+        content_type: Option<String>,
+        metadata: Option<serde_json::Value>,
+    ) -> S3Result<(
+        PublicationRequest,
+        Option<crate::kubo::LocalResidencyVerificationReceipt>,
+    )> {
+        let selected_source = &self.source;
+        let src_obj = &selected_source.object;
+        let verified_source_fingerprint = match self.authentication.take() {
             Some(CopySourceSseCAuthentication::StoredFingerprint(fingerprint)) => Some(fingerprint),
             Some(CopySourceSseCAuthentication::Legacy(headers)) => Some(
-                authenticate_sse_c_object(state, &src_obj, &selected_source.read_client, headers)
+                authenticate_sse_c_object(state, src_obj, &selected_source.read_client, headers)
                     .await?
                     .fingerprint,
             ),
@@ -1623,63 +1863,25 @@ pub async fn copy_object(
             dst_key,
             src_obj.cid.clone(),
             src_obj.size,
-            src_obj.content_type.clone(),
-            src_obj.metadata.clone(),
+            content_type,
+            metadata,
             src_obj.encrypted,
             src_obj.key_wrap.clone(),
             verified_source_fingerprint,
             object_created_at,
         );
         object.multipart = src_obj.multipart;
-        let has_pin_intent = !policy.leases.is_empty();
         let publication = PublicationRequest {
             object,
-            tags: policy.tags.clone(),
-            policy,
+            tags: self.policy.tags.clone(),
+            policy: self.policy.clone(),
             object_target: PinTargetSpec {
                 cid: src_obj.cid.clone(),
                 logical_size: src_obj.size,
             },
         };
-        let publication_result = match hot_receipt {
-            Some(receipt) => lease
-                .commit(
-                    crate::store::pinning::publication::publish_decided_standard_object_with_hot_receipt(
-                        state.store.db(),
-                        publication,
-                        mutation_guard,
-                        receipt,
-                        decided_publish(state, &decision),
-                    ),
-                )
-                .await?,
-            None => {
-                lease
-                    .commit(crate::store::pinning::publication::publish_decided_standard_object(
-                        state.store.db(),
-                        publication,
-                        mutation_guard,
-                        decided_publish(state, &decision),
-                    ))
-                    .await?
-            }
-        };
-        if has_pin_intent {
-            state.pinning.notify_pin_work();
-        }
-
-        Ok(S3Response::with_headers(CopyObjectOutput {
-            copy_object_result: Some(CopyObjectResult {
-                e_tag: Some(ETag::Strong(src_obj.etag.clone())),
-                last_modified: Some(Timestamp::from(SystemTime::from(object_created_at))),
-                ..Default::default()
-            }),
-            copy_source_version_id,
-            version_id: publication_result.version_id,
-            ..Default::default()
-        }, pin_warning_headers(decision.warning)))
-    })
-    .await
+        Ok((publication, hot_receipt))
+    }
 }
 
 use crate::store::object::ListingObject;

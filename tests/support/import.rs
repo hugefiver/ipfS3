@@ -1281,11 +1281,10 @@ fn block_matching_pin_response(pin_gate: &Arc<Mutex<Option<KuboPinBlocker>>>, re
         .expect("Kubo pin gate release")
         .take()
         .expect("Kubo pin gate blocks once");
-    tokio::task::block_in_place(|| {
-        release
-            .recv_timeout(Duration::from_secs(10))
-            .expect("Kubo pin gate released within timeout")
-    });
+    // Wiremock runs this synchronous responder on its own current-thread runtime.
+    release
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Kubo pin gate released within timeout");
     let _ = completed.send(());
 }
 

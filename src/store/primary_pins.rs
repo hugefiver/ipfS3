@@ -38,6 +38,18 @@ pub(crate) async fn enqueue(txn: &DatabaseTransaction, cids: &[&str]) -> AppResu
 #[cfg(test)]
 mod tests;
 
+/// Fence older worker claims after a synchronous recursive pin confirmation.
+pub(super) async fn confirm(tx: &DatabaseTransaction, cid: &str) -> AppResult<()> {
+    tx.execute(Statement::from_sql_and_values(
+        tx.get_database_backend(),
+        "UPDATE primary_pins SET state='pinned', attempts=0, available_at=0, generation=generation+1
+         WHERE cid=$1 AND state<>'pinned'",
+        [cid.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 #[derive(sea_orm::FromQueryResult)]
 pub(crate) struct Claim {
     pub cid: String,

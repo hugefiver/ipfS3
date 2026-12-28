@@ -9,7 +9,8 @@ use crate::{
     lifecycle::{
         config::from_canonical_json,
         evaluator::{
-            LifecycleEvaluationContext, evaluate_candidate, next_utc_midnight_after_full_days,
+            LifecycleEvaluationContext, effective_winner, evaluate_candidate,
+            next_utc_midnight_after_full_days,
         },
         model::{
             CanonicalFilter, CanonicalRuleSelector, ClaimedLifecycleAction,
@@ -483,7 +484,7 @@ async fn execute_final_transaction(
                 configuration: &configuration,
                 database_now: now,
             };
-            let expected = evaluate_candidate(&context)?;
+            let expected = effective_winner(txn, &context).await?;
             if !expected
                 .as_ref()
                 .is_some_and(|expected| action_matches_expected(&locked_action, expected))
