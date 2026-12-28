@@ -16,7 +16,23 @@ Nonempty GETs return `206` with the part's `Content-Range`; HEAD returns `200` w
 
 Use numbers 1–10,000 and omit `Range` when selecting a part. A single PUT has only part 1. Missing parts and multipart versions completed before layouts were recorded return `416`; use a byte range or read the whole object instead.
 
+## Object attributes and part copies
+
+Send `GET /bucket/key?attributes` with `x-amz-object-attributes: ETag,ObjectSize,StorageClass,ObjectParts`. Select a historical version with `versionId`. The part listing uses the actual completed numbers and plaintext sizes. Page with `x-amz-max-parts` (up to 1,000) and pass `NextPartNumberMarker` as `x-amz-part-number-marker`. Objects without a recorded layout omit `ObjectParts`. The gateway does not derive a checksum from the CID.
+
+For `UploadPartCopy`, initiate the destination upload normally. PUT to `?partNumber=1&uploadId=...` with `x-amz-copy-source: /source-bucket/source-key` and optionally `x-amz-copy-source-range: bytes=0-5242879`. Use a URL-encoded source path and append `?versionId=...` to select a version. A whole hot plaintext object can supply its CID directly. Ranges and encrypted copies stream through the gateway. Supply source SSE-C headers with `x-amz-copy-source-server-side-encryption-customer-` and destination headers with `x-amz-server-side-encryption-customer-`. A failed copy leaves an existing part intact.
+
+## Caching and conditional reads
+
+PUT and CreateMultipartUpload store `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Content-Type` and `Expires`. CopyObject inherits these and user metadata by default. `x-amz-metadata-directive: REPLACE` replaces both sets; supply all fields to keep. The tagging directive is independent.
+
+Signed and presigned GET/HEAD requests can override these values for one response using the corresponding lowercase `response-` query fields, for example `response-content-disposition=attachment%3B%20filename%3Dreport.pdf`. The gateway proxies downloads that need these overrides or stored cache/download attributes. An explicit gateway `require` then returns 406. SSE-C uses `Cache-Control: no-store`.
+
+GET and HEAD evaluate `If-Match` and `If-None-Match` against the selected version's quoted CID ETag or `*`. These take precedence over `If-Unmodified-Since` and `If-Modified-Since`, respectively. Dates compare at HTTP second precision. An unchanged result returns 304 without a response body. A failed `If-Match` or `If-Unmodified-Since` returns 412.
+
 ## Concurrent writes
+
+Use `If-None-Match: *` to create only if absent, or `If-Match: "<CID>"` to replace the current content conditionally. Ordinary PUT and CompleteMultipartUpload check the condition at publication, treating a current delete marker as absent. A mismatch returns 412. After a failed conditional completion, retry with the same upload ID and parts. ZIP extraction requests do not support these write conditions.
 
 When an ordinary `PutObject` races another PUT, a copy, a delete, an import, a multipart completion or a ZIP publication on the same key, successful changes take effect in database commit order. For example, an import can finish after a successful PUT and become the current object. A failed or cancelled PUT does not displace another writer. Versioned buckets retain the usual exact versions and delete-marker behavior. Deleting and recreating a bucket rejects an upload authorized for the old bucket, even when the name and owner are unchanged.
 

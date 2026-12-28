@@ -150,6 +150,9 @@ En la antaŭa komparo la RSS de la kluzo estis ĉirkaŭ 46.5 MiB. Kun SSE-S3, GE
 - [Sitelaj spackvotoj](docs/bucket-quota.md) — bajtolimoj laŭ sitelo
 - [Datumbaza konservado kaj ĝisdatigoj](docs/database-storage.md) — agordo kaj skema migrado por SQLite/PostgreSQL
 - [Dosieruja CID](docs/directory-cid.md) — kreado de UnixFS-dosieruja CID por S3-prefikso
+- [Dosieradministrado](docs/file-management.md) kaj [ZIP](docs/direct-zip.md) — serĉado, grupa kopiado kaj apartaj siteloj por arkivoj kaj elpakitaj dosieroj
+- [Momentfotoj kaj migrado](docs/snapshots-and-migration.md) — komparo, restarigo, sinkronigo, CAR kaj laŭvola publikigo per IPNS
+- [Objekta reakiro](docs/object-recovery.md) — kontrolo de kopioj, riparo kaj revenigo al varma konservado
 - [Reakiro de fora pinglado](docs/pinning-recovery.md) — inspektado kaj reakiro de foraj pinglo-taskoj
 - [Klienta kongrueco](docs/client-compatibility.md) — notoj por AWS CLI, SDK-oj kaj S3-klientoj
 - [Statika Pastebin](pastebin/README.md) — retumila alŝut- kaj kundivid-interfaco kaj deplojo sur Cloudflare Pages

@@ -150,6 +150,9 @@ Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名的明文 HTTP 串
 - [Bucket 容量配额](docs/bucket-quota.md) — 按 Bucket 限制逻辑存储容量
 - [数据库与升级](docs/database-storage.md) — SQLite/PostgreSQL 配置与 Schema 迁移
 - [目录 CID](docs/directory-cid.md) — 为已有 S3 前缀生成 UnixFS 目录 CID
+- [文件管理](docs/file-management.md)与 [ZIP 分桶](docs/direct-zip.md) — 检索、批量复制和移动、将原包和解压结果存到不同桶
+- [快照与迁移](docs/snapshots-and-migration.md) — 目录比较、恢复、增量同步、CAR 迁移和可选 IPNS 发布
+- [对象恢复](docs/object-recovery.md) — 查询副本、按需修复和冷文件回热
 - [远端 Pin 运维与恢复](docs/pinning-recovery.md) — 排查与恢复远端 Pin 任务
 - [客户端兼容性](docs/client-compatibility.md) — AWS CLI、SDK 等客户端注意事项
 - [静态 Pastebin](pastebin/README.md) — 浏览器端上传分享界面与 Cloudflare Pages 部署

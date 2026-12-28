@@ -8,6 +8,20 @@ Use a signed, path-style `PUT /<bucket>/<source-key>` to publish files under a p
 | `preflight` | Complete UTF-8 JSON manifest | `{"missing":["a.jpg"]}` |
 | `commit` | 4-byte unsigned big-endian JSON byte length, complete manifest in UTF-8, then ZIP containing the files to upload | Same as `full`, including reused files |
 
+### Separate the archive and extracted files
+
+Use the signed `ipfs3-zip-target-bucket` query parameter with `decompress-zip`. For example:
+
+```http
+PUT /archives/release.zip?decompress-zip=site%2F&ipfs3-zip-target-bucket=assets
+```
+
+With ordinary ZIP extraction this saves `archives/release.zip` and publishes an entry named `index.html` as `assets/site/index.html`. Set a short expiration on `archives` and an independent policy on `assets`. Versioning, quota and pins follow each bucket. A destination permission or quota failure does not publish the archive separately. Expiring a published archive does not delete its extracted objects.
+
+Include the target at multipart initiation or import submission. Complete uses the saved target; if repeated it must match. Keep status and replay requests on the original bucket and key. ZIP v2 still honors its source and extraction switches. Specify a target only when extracting files. Omit the parameter for the existing same-bucket behavior.
+
+Direct ZIP never retains the source archive. Use the same target for `preflight` and `commit`: both operate on the output bucket, including content reuse.
+
 ### Incremental upload
 
 1. Build a manifest with one record per desired file: `{"files":[{"path":"a.jpg","cid":"…","size":123}]}`. Use relative UTF-8 paths, IPFS file CIDs and plaintext sizes in bytes. A gateway object's unquoted ETag is its CID; an ordinary MD5 or SHA-256 digest is not a file CID. The gateway adds uploads as CIDv1 UnixFS files. The serialized manifest must fit in **1 MiB** and respect the gateway's ZIP file count, metadata, per-file and total size limits.
@@ -49,9 +63,15 @@ The gateway checks every file using the same source permissions, tag conditions,
 
 A successful response is `200 application/zip`: entries appear in manifest order, with their relative names and uncompressed contents, using Deflate compression. Original ZIP bytes, timestamps and signatures are not reproduced. The caller's proxy-download limit applies to the final ZIP stream. Nothing is published, staged or pinned. If a source fails during transfer, the stream fails without a ZIP end record. Discard the incomplete download and retry the POST.
 
+### Download a current prefix
+
+Sign `GET /assets?ipfs3-zip-prefix=site%2F` for a streaming ZIP of the current `site/` contents with relative names. The prefix must end in `/`. The caller needs listing permission on the prefix and read access to every selected object. Only hot plaintext files are supported. The same path and size limits apply as for a manifest. Empty selections return `NoSuchKey`.
+
 ### Single-object reuse
 
 Send `PUT /<bucket>/<destination-key>?ipfs3-reuse-cid=<cid>` with an **empty** body. The same source rules apply. Success returns `200` with the quoted CID in `ETag`, `x-amz-meta-ipfs-cid`, `x-amz-meta-ipfs-url` (`ipfs://<cid>`), and `x-amz-version-id` when versioning applies. Standard destination tags, user metadata and `Content-Type` on this request describe the new object; source metadata is not copied. A missing or unauthorized source returns the same `404 NoSuchKey`. Upload normally without the selector on a miss. A denied destination write returns `403`.
+
+Add `ipfs3-reuse-bucket=source` to look for a readable current file in another bucket. For a file already stored on the local Kubo node, use `ipfs3-reuse-source=local` instead. This requires enabled imports plus `ImportObject` and `PutObject` on the destination. The gateway checks the offline file size and locality and pins it offline before publication, including in async mode. A missing block does not trigger a network download. Choose only one source selector.
 
 ### Network CID reuse
 

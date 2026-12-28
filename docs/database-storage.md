@@ -53,6 +53,10 @@ $env:IPFS_S3_CONFIG = "C:\gateway\config.toml"
 ipfs-s3-gateway --upgrade-database
 ```
 
+## Optional operation data
+
+The first authorized [snapshot save or annotation](snapshots-and-migration.md) installs `directory_snapshot_details`. The first recorded [repair or promotion](object-recovery.md) installs `recovery_outcomes`. These tables are optional for existing databases. Neither startup nor `--upgrade-database` creates them. The first write requires permission to create the table and reference its parent, or a DBA can pre-create it using the definitions in [snapshot details](../src/store/directory_roots/details.rs) and [recovery outcomes](../src/store/residency/outcomes.rs). Include both tables in backups when present. Releasing a root or deleting a version removes the associated details.
+
 ## Metadata relationships
 
 - `object_versions` records each version or delete marker under a bucket and key. A content version references `objects`; a delete marker has no content row. The latest and public-version indexes support lookups without loading the version history.

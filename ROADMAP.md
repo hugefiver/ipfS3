@@ -1,17 +1,63 @@
 # Roadmap
 
-## Stability and performance
+Keep the gateway lightweight and compatible with existing clients and stored objects. Use S3 operations where possible and opt-in `ipfs3-` extensions for IPFS workflows. Keep default deployments self-contained.
 
-- [x] P0: Validate Nginx readiness before testing write isolation and signed read failover. Run ZIP v2, cross-replica multipart and lifecycle races, PostgreSQL residency and crash recovery in CI or release validation.
-- [x] P1: Measure 1,000 matching keys per LIST and support [GET and HEAD by completed part number](docs/client-compatibility.md#reading-completed-parts), including versioned and encrypted objects.
-- [x] P1: [Benchmark signed object workloads](README.md#benchmarks) with PostgreSQL and Kubo. Batch LIST and ZIP lookups, combine PostgreSQL PUT lock acquisition and reduce delayed writes at the end of streamed responses.
-- [ ] P1: Track 4 MiB PUT variability, mixed write latency and STAT throughput under sustained load. Separate Kubo add and synchronous pin time from database lock waits and monitor resource reclamation.
-- [ ] Follow-up: Exercise public ingress and rehearse coordinated recovery of PostgreSQL, Kubo and encryption keys, including encrypted reads after recovery.
+## Phase 0 · Stability and measured performance
+
+- [x] Fix the `core-remainder` hang in the import DNS timeout test. Keep SQLite authorization on real time and bound the submission wait. Verify the shard on Linux.
+- [x] Compare 4 MiB PUT, mixed requests and STAT with synchronous and asynchronous primary pins. Measure Kubo request time and PostgreSQL publication lock queries separately.
+
+## Phase 1 · S3 compatibility
+
+- [x] Support ETag and date preconditions for GET and HEAD.
+- [x] Honor `If-Match` and `If-None-Match` at publication for PUT and CompleteMultipartUpload.
+- [x] Store HTTP cache and download attributes, support signed response overrides and honor CopyObject metadata directives.
+- [x] Support UploadPartCopy for whole objects and source ranges.
+- [x] Return object size, ETag, storage class and paginated part information through GetObjectAttributes.
+- [x] Exercise [object compatibility](docs/client-compatibility.md) with signed HTTP and rclone server-side multipart copy.
+- [ ] Exercise the new operations with AWS CLI.
+
+## Phase 2 · File management and content reuse
+
+- [x] [Find readable objects](docs/file-management.md) by CID and filter by name, size, date, type, tag or storage class.
+- [x] Restore a previous file version without losing existing history in a versioning-enabled bucket.
+- [x] Preview and apply batch or prefix copies and moves with conflict handling and per-item results.
+- [x] Reuse readable content across buckets and import existing local Kubo files without retransmitting bytes from the client.
+- [x] [Extract ZIP files into a different bucket](docs/direct-zip.md#separate-the-archive-and-extracted-files). The source and destination use independent permissions, quota, versioning, pin and lifecycle policies. Omission retains same-bucket behavior.
+- [x] Stream a ZIP directly from a prefix.
+- [x] Report logical bucket usage and repeated root CIDs separately from physical block storage.
+
+## Phase 3 · Directory snapshots and incremental sync
+
+- [x] [List, name, annotate and browse saved directory roots](docs/snapshots-and-migration.md#save-and-browse).
+- [x] Compare two snapshots or a snapshot and the current prefix.
+- [x] Restore a file or directory to the original or another authorized destination.
+- [x] [Preview and commit manifest pages](docs/snapshots-and-migration.md#synchronize-a-manifest), reuse existing content, handle conflicts and upload only missing data.
+
+## Phase 4 · IPFS interchange and migration
+
+- [x] Import UnixFS directories recursively, including subpaths and resolved IPNS or DNSLink names.
+- [x] [Transfer UnixFS CAR archives](docs/snapshots-and-migration.md#import-unixfs-or-transfer-a-car) and object manifests for incremental migration.
+- [x] [Publish a selected snapshot to IPNS](docs/snapshots-and-migration.md#publish-a-retained-site) and switch back to a retained website version on request.
+
+## Phase 5 · On-demand recovery
+
+- [x] [Check local availability and known replicas](docs/object-recovery.md) of an authorized object or CID.
+- [x] Repair from the other tier or an independent Kubo RPC backup manually or on a failed read. Report results and allow retry.
+- [x] Promote cold content in place manually or [after an opt-in read](docs/object-recovery.md#opt-in-on-get).
+
+## Phase 6 · Optional tools
+
+- [ ] Lightweight sync CLI and file browser.
+- [ ] Expiring file and directory shares, upload links and a file inbox.
+- [ ] Resumable and incremental Pastebin uploads.
+- [ ] Simple opt-in webhook notifications.
 
 ## Implemented
 
 ### S3 operations
 
+- [GET and HEAD by completed part number](docs/client-compatibility.md#reading-completed-parts), including versioned and encrypted objects.
 - Bucket creation, deletion, HEAD, listing and location (`us-east-1`).
 - Object PUT, GET, HEAD, COPY, single and batch DELETE, ListObjects v1/v2 and per-version tags. The object ETag is its IPFS CID; standard PUT also returns the CID and its `ipfs://` URI in response headers.
 - Multipart upload initiation, part upload, `ListParts`, completion and abort. [ListMultipartUploads](docs/local-policies.md#operations-spanning-multiple-resources) lists incomplete uploads by bucket and prefix; `ListParts` lists the parts of one upload. Encrypted parts must use the same SSE-C key as the upload.
@@ -51,6 +97,8 @@
 
 ### Deployment and monitoring
 
+- Nginx retry and failover tests, ZIP v2, cross-replica multipart and lifecycle races, PostgreSQL residency and crash recovery in CI or release validation.
+- [Signed workload benchmarks](README.md#benchmarks) cover 1,000 matching keys per LIST and downloads by part. LIST and ZIP lookups are batched, PostgreSQL PUT locks share a round trip, and streamed responses use TCP_NODELAY.
 - [Static website hosting](deploy/website/README.md) serves pinned directory versions through a single-host IPFS Gateway and DNSLink. The optional Compose override keeps Kubo RPC and the raw HTTP gateway internal.
 - SQLite and PostgreSQL metadata storage. Each gateway's PostgreSQL pool allows up to 16 connections.
 - A two-gateway profile shares PostgreSQL and Kubo and uses [Nginx upstream keepalive](deploy/nginx/multi-gateway.conf). A separate same-host IPFS Cluster replication profile uses a private Kubo swarm.
