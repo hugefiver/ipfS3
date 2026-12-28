@@ -114,10 +114,12 @@ Sano-kontrolaj finpunktoj sur la S3-pordo:
 
 ### Subskribitaj petoj kaj elŝuto de partoj
 
-La [kompleta komparo](README.md#signed-object-io-and-part-reads) uzis la samajn kompilajn agordojn, apartajn komence malplenajn datumbazojn kaj deponejojn de Kubo, kaj sinkronan pingladon. Warp 1.3.1 mezuris ĉiun ŝarĝon dum 15 s. Kompare kun `933bb8b`, GET de 64 KiB kreskis de 962.75 ĝis 3,280.85 petoj/s kaj P90 falis de 47.4 ĝis 6.5 ms. La trafluo de la miksa testo, STAT kaj PUT de 4 MiB estis pli malalta en ĉi tiu mallonga komparo.
+Ĉi-foje nur ipfS3 `0ecbb6f` estis mezurita en eldona reĝimo. Warp 1.3.1 rulis la testojn sinsekve per HTTP kun SigV4 en Docker-ponta reto sur unu gastiga sistemo, po 15 s kun 12 s analizitaj. La datumbazo PostgreSQL 18.7 kaj la deponejo Kubo 0.43.2 estis komence malplenaj. La ĉefa nodo uzis sinkronan pingladon. Warp raportis neniun eraron.
 
-- `warp list --concurrent=1 --objects=1000 --max-keys=1000` listigis 1 000 ŝlosilojn per peto je 44,374.62 ŝlosiloj/s. Kun `--noprefix` tiu versio de Warp skribas ŝlosilojn sen prefikso sed serĉas la laŭvortan prefikson `/`.
-- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` mezuris 27.69 [elŝutojn de partoj](docs/client-compatibility.md#reading-completed-parts) sekunde, po 5 MiB. La mezuro ne indikas alŝutan trafluon.
+La [kompleta komparo](README.md#signed-object-io-and-part-reads) konservas la antaŭajn mezurojn. Kompare kun `bcdbc87`, la trafluo de STAT estis 7.7% pli alta, tiu de PUT de 64 KiB 23.5% pli malalta kaj tiu de la miksa testo 11.1% pli malalta. La mallongaj provoj okazis en apartaj seancoj kaj ne izolas la efikon de la kodŝanĝoj.
+
+- `warp list --concurrent=1 --objects=1000 --max-keys=1000` listigis 1 000 ŝlosilojn per peto je 38,988.45 ŝlosiloj/s, kun P90 de 26.9 ms.
+- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` mezuris 87.50 [elŝutojn de partoj](docs/client-compatibility.md#reading-completed-parts) sekunde, po 5 MiB, kun P90 de 50.0 ms. La mezuro ne indikas alŝutan trafluon.
 
 ### ipfS3 `5122970`
 
@@ -143,24 +145,24 @@ Du testoj de tiu pli frua versio ne donis validan trafluon:
 - **LIST, 1 000 ŝlosiloj (`--noprefix --max-keys 1000`):** Warp raportis 39 298 erarojn (0.00 obj/s).
 - **Plurparta objekto, 4 × 5 MiB:** Warp atendis parton de 5 MiB (`5 242 880` bajtoj) sed ricevis la tutan objekton de 20 MiB (`20 971 520` bajtoj) kun 499 eraroj; la testo ne mezuras alŝutan trafluon.
 
-### Antaŭa komparo inter konservejoj
+### Komparo inter konservejoj
 
-Mezurita sinsekve en unu-gastiga Docker-ponta reto per `minio/warp 1.3.1` (neĉifrita HTTP, SigV4, 0 eraroj en ĉiuj testoj), komparante **ipfS3** ([`docker-compose.postgres.yml`](docker-compose.postgres.yml): PostgreSQL 18.7 + Kubo 0.43.2) kun unu-noda **MinIO** (`RELEASE.2026-11-23`) kaj **RustFS** (`1.0.7`).
+La kolumno de ipfS3 montras la novajn rezultojn de `0ecbb6f`. La rezultoj de ununodaj MinIO (`RELEASE.2026-11-23`) kaj RustFS (`1.0.7`) devenas de pli fruaj mezuroj per Warp 1.3.1. La proporcioj dividas la trafluon de ipfS3 per la respektiva historia trafluo. Kun 8 samtempaj petoj, LIST dividas la 1 000 ŝlosilojn inter 8 prefiksoj, po 125 ŝlosiloj en ĉiu peto.
 
 ![Komparo de S3-efikeco: ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
 
 | Scenaro | ipfS3 (PG18 + Kubo) | MinIO | RustFS | ipfS3 kompare al MinIO / RustFS |
 | --- | --- | --- | --- | --- |
-| PUT 64 KiB (`C=16`) | 51.3 obj/s · 3.2 MiB/s (P50 325.2 ms) | 1,180.4 obj/s · 73.8 MiB/s (P50 12.6 ms) | 597.5 obj/s · 37.3 MiB/s (P50 25.6 ms) | 0.04× / 0.09× |
-| GET 64 KiB (`C=16`) | 766.3 obj/s · 47.9 MiB/s (P50 8.2 ms) | 6,939.6 obj/s · 433.7 MiB/s (P50 2.0 ms) | 9,291.7 obj/s · 580.7 MiB/s (P50 1.6 ms) | 0.11× / 0.08× |
-| PUT 4 MiB (`C=8`) | 42.4 obj/s · 169.6 MiB/s (P50 188.0 ms) | 94.7 obj/s · 378.7 MiB/s (P50 123.1 ms) | 59.4 obj/s · 237.7 MiB/s (P50 154.9 ms) | 0.45× / 0.71× |
-| GET 4 MiB (`C=8`) | 123.2 obj/s · 492.8 MiB/s (P50 57.7 ms) | 701.3 obj/s · 2,805.4 MiB/s (P50 11.3 ms) | 208.7 obj/s · 834.8 MiB/s (P50 37.2 ms) | 0.18× / 0.59× |
-| Multipart 20 MiB (`4×5 MiB, C=8`) | 23.3 parts/s · 116.4 MiB/s (P50 95.6 ms) | 67.9 parts/s · 339.3 MiB/s (P50 66.2 ms) | 42.9 parts/s · 214.5 MiB/s (P50 113.1 ms) | 0.34× / 0.54× |
-| Mixed 256 KiB (`45G/30S/15P/10D, C=16`) | 214.6 obj/s · 32.1 MiB/s | 2,183.2 obj/s · 327.5 MiB/s | 589.7 obj/s · 88.4 MiB/s | 0.10× / 0.36× |
-| STAT 1K objektoj (`C=16`) | 1,489.5 obj/s (P50 10.4 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.16× / 0.15× |
-| LIST 1K objektoj (`C=8`) | 42,797 obj/s (P50 23.0 ms) | 32,655 obj/s (P50 29.8 ms) | 52,871 obj/s (P50 18.8 ms) | **1.31×** / 0.81× |
+| PUT 64 KiB (`C=16`) | 103.75 obj/s · 6.48 MiB/s (P50 149.8 ms) | 1,180.4 obj/s · 73.8 MiB/s (P50 12.6 ms) | 597.5 obj/s · 37.3 MiB/s (P50 25.6 ms) | 0.09× / 0.17× |
+| GET 64 KiB (`C=16`) | 3,235.23 obj/s · 202.20 MiB/s (P50 4.9 ms) | 6,939.6 obj/s · 433.7 MiB/s (P50 2.0 ms) | 9,291.7 obj/s · 580.7 MiB/s (P50 1.6 ms) | 0.47× / 0.35× |
+| PUT 4 MiB (`C=8`) | 85.23 obj/s · 340.93 MiB/s (P50 90.2 ms) | 94.7 obj/s · 378.7 MiB/s (P50 123.1 ms) | 59.4 obj/s · 237.7 MiB/s (P50 154.9 ms) | 0.90× / 1.43× |
+| GET 4 MiB (`C=8`) | 189.65 obj/s · 758.59 MiB/s (P50 41.7 ms) | 701.3 obj/s · 2,805.4 MiB/s (P50 11.3 ms) | 208.7 obj/s · 834.8 MiB/s (P50 37.2 ms) | 0.27× / 0.91× |
+| Elŝuto de parto (`4×5 MiB, C=8`) | 156.10 parts/s · 780.50 MiB/s (P50 51.1 ms) | 67.9 parts/s · 339.3 MiB/s (P50 66.2 ms) | 42.9 parts/s · 214.5 MiB/s (P50 113.1 ms) | 2.30× / 3.64× |
+| Mixed 256 KiB (`45G/30S/15P/10D, C=16`) | 582.90 ops/s · 87.43 MiB/s | 2,183.2 ops/s · 327.5 MiB/s | 589.7 ops/s · 88.4 MiB/s | 0.27× / 0.99× |
+| STAT 1K objektoj (`C=16`) | 5,074.92 obj/s (P50 3.0 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.56× / 0.51× |
+| LIST 1K objektoj (`C=8`) | 82,630.81 keys/s (P50 11.7 ms) | 32,655 keys/s (P50 29.8 ms) | 52,871 keys/s (P50 18.8 ms) | 2.53× / 1.56× |
 
-En la antaŭa komparo la RSS de la kluzo estis ĉirkaŭ 46.5 MiB. Kun SSE-S3, GET de 4 MiB atingis 414.8 MiB/s kaj PUT atingis 93.2 MiB/s.
+Kun SSE-S3 kaj 8 samtempaj petoj de 4 MiB, PUT atingis 229.73 MiB/s kaj GET atingis 609.33 MiB/s. La RSS de la kluzo estis 79.9 MiB fine de la provoj kaj atingis maksimume 89.2 MiB.
 
 ## Dokumentaro
 

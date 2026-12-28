@@ -114,10 +114,12 @@ S3 端口自带健康检查接口：
 
 ### 签名读写与分片下载
 
-[完整对照表](README.md#signed-object-io-and-part-reads)使用相同编译参数、独立空库和 Kubo 仓库，默认同步 pin。Warp 1.3.1 每项运行 15 秒。相对 `933bb8b`，64 KiB GET 从 962.75 提升到 3,280.85 次/秒，P90 从 47.4 降到 6.5 ms。混合吞吐、STAT 和 4 MiB PUT 在这组短测中较低。
+本次只测 ipfS3 `0ecbb6f` 的 release 构建。Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名 HTTP 串行运行，每项 15 秒，分析其中 12 秒。PostgreSQL 18.7 和 Kubo 0.43.2 从空库、空仓库开始，主节点同步 Pin。Warp 未报告错误。
 
-- `warp list --concurrent=1 --objects=1000 --max-keys=1000` 每次匹配 1,000 个键，测得 44,374.62 键/秒。此版本 Warp 的 `--noprefix` 写入根目录键，却查询字面前缀 `/`。
-- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` 测得 27.69 次[分片下载](docs/client-compatibility.md#reading-completed-parts)/秒，每次返回指定的 5 MiB。该指标不代表上传吞吐。
+[完整对照表](README.md#signed-object-io-and-part-reads)保留了旧版历史测值。相对 `bcdbc87`，STAT 吞吐高 7.7%，64 KiB PUT 低 23.5%，混合吞吐低 11.1%。各版本测试时间不同，不能单凭短测将差异归因于代码改动。
+
+- `warp list --concurrent=1 --objects=1000 --max-keys=1000` 每次匹配 1,000 个键，测得 38,988.45 键/秒，P90 为 26.9 ms。
+- `warp multipart --parts=4 --part.size=5MiB --concurrent=4` 测得 87.50 次[分片下载](docs/client-compatibility.md#reading-completed-parts)/秒，P90 为 50.0 ms。每次读取 5 MiB，该指标不代表上传吞吐。
 
 ### ipfS3 `5122970`
 
@@ -143,24 +145,24 @@ Warp 1.3.1 在单机 Docker 桥接网络上通过 SigV4 签名的明文 HTTP 串
 - **列举 1,000 个对象（`--noprefix --max-keys 1000`）**：Warp 报告 39,298 次错误（0.00 obj/s）。
 - **Multipart，4 × 5 MiB**：Warp 下载校验期待 5 MiB 分片（`5,242,880` 字节），实际收到完整 20 MiB 对象（`20,971,520` 字节），报告 499 次错误，不能代表分片上传吞吐。
 
-### 此前的跨存储对照
+### 跨存储对照
 
-在同一宿主机 Docker 桥接网络下，使用 `minio/warp 1.3.1` 串行独占测得（明文 HTTP、SigV4 鉴权、全场景 0 错误），对比 **ipfS3**（[`docker-compose.postgres.yml`](docker-compose.postgres.yml)：PostgreSQL 18.7 + Kubo 0.43.2）与单节点 **MinIO**（`RELEASE.2026-11-23`）、**RustFS**（`1.0.7`）。
+ipfS3 列使用 `0ecbb6f` 的新测值，单节点 MinIO（`RELEASE.2026-11-23`）和 RustFS（`1.0.7`）沿用 Warp 1.3.1 历史测值。倍数为 ipfS3 吞吐量除以各自的历史吞吐量。并发 8 的 LIST 把 1,000 个键分到 8 个前缀，每次请求匹配 125 个键。
 
 ![S3 性能基准对比：ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
 
 | 测试场景 | ipfS3 (PG18 + Kubo) | MinIO | RustFS | ipfS3 相对 MinIO / RustFS |
 | --- | --- | --- | --- | --- |
-| PUT 64 KiB（`C=16`） | 51.3 obj/s · 3.2 MiB/s（P50 325.2 ms） | 1,180.4 obj/s · 73.8 MiB/s（P50 12.6 ms） | 597.5 obj/s · 37.3 MiB/s（P50 25.6 ms） | 0.04× / 0.09× |
-| GET 64 KiB（`C=16`） | 766.3 obj/s · 47.9 MiB/s（P50 8.2 ms） | 6,939.6 obj/s · 433.7 MiB/s（P50 2.0 ms） | 9,291.7 obj/s · 580.7 MiB/s（P50 1.6 ms） | 0.11× / 0.08× |
-| PUT 4 MiB（`C=8`） | 42.4 obj/s · 169.6 MiB/s（P50 188.0 ms） | 94.7 obj/s · 378.7 MiB/s（P50 123.1 ms） | 59.4 obj/s · 237.7 MiB/s（P50 154.9 ms） | 0.45× / 0.71× |
-| GET 4 MiB（`C=8`） | 123.2 obj/s · 492.8 MiB/s（P50 57.7 ms） | 701.3 obj/s · 2,805.4 MiB/s（P50 11.3 ms） | 208.7 obj/s · 834.8 MiB/s（P50 37.2 ms） | 0.18× / 0.59× |
-| Multipart 20 MiB（`4×5 MiB, C=8`） | 23.3 parts/s · 116.4 MiB/s（P50 95.6 ms） | 67.9 parts/s · 339.3 MiB/s（P50 66.2 ms） | 42.9 parts/s · 214.5 MiB/s（P50 113.1 ms） | 0.34× / 0.54× |
-| Mixed 256 KiB（`45G/30S/15P/10D, C=16`） | 214.6 obj/s · 32.1 MiB/s | 2,183.2 obj/s · 327.5 MiB/s | 589.7 obj/s · 88.4 MiB/s | 0.10× / 0.36× |
-| STAT 1K 对象（`C=16`） | 1,489.5 obj/s（P50 10.4 ms） | 9,116.6 obj/s（P50 1.5 ms） | 9,969.5 obj/s（P50 1.4 ms） | 0.16× / 0.15× |
-| LIST 1K 对象（`C=8`） | 42,797 obj/s（P50 23.0 ms） | 32,655 obj/s（P50 29.8 ms） | 52,871 obj/s（P50 18.8 ms） | **1.31×** / 0.81× |
+| PUT 64 KiB（`C=16`） | 103.75 obj/s · 6.48 MiB/s（P50 149.8 ms） | 1,180.4 obj/s · 73.8 MiB/s（P50 12.6 ms） | 597.5 obj/s · 37.3 MiB/s（P50 25.6 ms） | 0.09× / 0.17× |
+| GET 64 KiB（`C=16`） | 3,235.23 obj/s · 202.20 MiB/s（P50 4.9 ms） | 6,939.6 obj/s · 433.7 MiB/s（P50 2.0 ms） | 9,291.7 obj/s · 580.7 MiB/s（P50 1.6 ms） | 0.47× / 0.35× |
+| PUT 4 MiB（`C=8`） | 85.23 obj/s · 340.93 MiB/s（P50 90.2 ms） | 94.7 obj/s · 378.7 MiB/s（P50 123.1 ms） | 59.4 obj/s · 237.7 MiB/s（P50 154.9 ms） | 0.90× / 1.43× |
+| GET 4 MiB（`C=8`） | 189.65 obj/s · 758.59 MiB/s（P50 41.7 ms） | 701.3 obj/s · 2,805.4 MiB/s（P50 11.3 ms） | 208.7 obj/s · 834.8 MiB/s（P50 37.2 ms） | 0.27× / 0.91× |
+| 分片下载（`4×5 MiB, C=8`） | 156.10 parts/s · 780.50 MiB/s（P50 51.1 ms） | 67.9 parts/s · 339.3 MiB/s（P50 66.2 ms） | 42.9 parts/s · 214.5 MiB/s（P50 113.1 ms） | 2.30× / 3.64× |
+| Mixed 256 KiB（`45G/30S/15P/10D, C=16`） | 582.90 ops/s · 87.43 MiB/s | 2,183.2 ops/s · 327.5 MiB/s | 589.7 ops/s · 88.4 MiB/s | 0.27× / 0.99× |
+| STAT 1K 对象（`C=16`） | 5,074.92 obj/s（P50 3.0 ms） | 9,116.6 obj/s（P50 1.5 ms） | 9,969.5 obj/s（P50 1.4 ms） | 0.56× / 0.51× |
+| LIST 1K 对象（`C=8`） | 82,630.81 keys/s（P50 11.7 ms） | 32,655 keys/s（P50 29.8 ms） | 52,871 keys/s（P50 18.8 ms） | 2.53× / 1.56× |
 
-在此前的对照中，网关进程的 RSS 约为 46.5 MiB。开启 SSE-S3 后，4 MiB GET 达到 414.8 MiB/s，PUT 达到 93.2 MiB/s。
+开启 SSE-S3 后，并发 8 的 4 MiB PUT 达到 229.73 MiB/s，GET 达到 609.33 MiB/s。测试结束时网关 RSS 为 79.9 MiB，峰值为 89.2 MiB。
 
 ## 相关文档
 

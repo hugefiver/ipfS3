@@ -114,22 +114,22 @@ Health endpoints on the S3 port:
 
 ### Signed object I/O and part reads
 
-Warp 1.3.1 ran each workload for 15 s (12–13 s analyzed) over SigV4 HTTP on a single Docker bridge. Both release builds used the same compiler and settings, separate initially empty PostgreSQL 18.7 databases and Kubo 0.43.2 repositories, and synchronous primary pins. The table shows one sequential comparison, with no reported errors in the measured runs. It is not a sustained-load result.
+Only ipfS3 `0ecbb6f` was measured in this run. Warp 1.3.1 ran each workload once for 15 s (12 s analyzed) over SigV4 HTTP on a single-host Docker bridge, using a release build, PostgreSQL 18.7, Kubo 0.43.2 and synchronous primary pins. The workloads ran sequentially, starting with an empty database and repository. Warp reported no errors.
 
-| Workload | Concurrency | `933bb8b` ops/s | `bcdbc87` ops/s | Request P90, before → after |
-| --- | ---: | ---: | ---: | ---: |
-| LIST 1,000 keys (keys/s) | 1 | 36,756.43 | 44,374.62 | 30.7 → 23.7 ms |
-| PUT 64 KiB | 16 | 132.60 | 135.58 | 128.1 → 123.8 ms |
-| GET 64 KiB (256 objects) | 16 | 962.75 | 3,280.85 | 47.4 → 6.5 ms |
-| Mixed 256 KiB (256 objects, 45% GET / 30% STAT / 15% PUT / 10% DELETE) | 16 | 673.69 | 655.91 | GET: 48.0 → 5.2 ms |
-| PUT 4 MiB | 8 | 101.19 | 90.59 | 86.0 → 99.6 ms |
-| GET 4 MiB (64 objects) | 8 | 177.73 | 190.74 | 79.2 → 50.4 ms |
-| STAT (1,000 objects, 1 KiB) | 16 | 5,481.70 | 4,711.96 | 3.7 → 4.8 ms |
-| GET one of four 5 MiB parts | 4 | Invalid size | 27.69 | 214.1 ms |
+| Workload | C | `933bb8b` ops/s | `bcdbc87` ops/s | `0ecbb6f` ops/s | vs `bcdbc87` | New P50 / P90 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| LIST 1,000 keys (keys/s) | 1 | 36,756.43 | 44,374.62 | 38,988.45 | −12.1% | 25.6 / 26.9 |
+| PUT 64 KiB | 16 | 132.60 | 135.58 | 103.75 | −23.5% | 149.8 / 188.7 |
+| GET 64 KiB (256 objects) | 16 | 962.75 | 3,280.85 | 3,235.23 | −1.4% | 4.9 / 6.5 |
+| Mixed 256 KiB (256 objects) | 16 | 673.69 | 655.91 | 582.90 | −11.1% | GET: 4.2 / 5.1 |
+| PUT 4 MiB | 8 | 101.19 | 90.59 | 85.23 | −5.9% | 90.2 / 109.8 |
+| GET 4 MiB (64 objects) | 8 | 177.73 | 190.74 | 189.65 | −0.6% | 41.7 / 48.5 |
+| STAT (1,000 objects, 1 KiB) | 16 | 5,481.70 | 4,711.96 | 5,074.92 | +7.7% | 3.0 / 4.0 |
+| GET one of four 5 MiB parts | 4 | Invalid size | 27.69 | 87.50 | +216.0% | 44.2 / 50.0 |
 
-Use `warp list --concurrent=1 --objects=1000 --max-keys=1000` to list 1,000 matching keys per request. In Warp 1.3.1 `--noprefix` writes root keys but lists the literal prefix `/`. `warp multipart --parts=4 --part.size=5MiB --concurrent=4` measures [part downloads](docs/client-compatibility.md#reading-completed-parts), not upload throughput. The older gateway returned all 20 MiB per request. Mixed throughput, STAT and large PUT were lower in this comparison.
+The first two versions are historical measurements. Changes are `100 × (new rate / previous rate − 1)`, rounded to one decimal place. These short runs were not a controlled A/B test. Mixed throughput covers 45% GET, 30% STAT, 15% PUT and 10% DELETE; its latency column covers GET only.
 
-Large PUT results varied with backend state. A reverse-order 20 s run on the populated repositories measured 60.44 vs 19.31 PUT/s. Alternating the two gateways against **one shared** database and Kubo repository for 12 s each gave 75.25–76.99 vs 71.28–76.41 PUT/s. These results do not establish a large-write speedup.
+`warp list --concurrent=1 --objects=1000 --max-keys=1000` lists 1,000 matching keys per request. `warp multipart --parts=4 --part.size=5MiB --concurrent=4` measures [part downloads](docs/client-compatibility.md#reading-completed-parts), not uploads. `933bb8b` returned the full 20 MiB instead of the requested part.
 
 ### ipfS3 `5122970`
 
@@ -155,24 +155,24 @@ Two workloads in this historical run had no valid throughput figure:
 - **LIST, 1,000 keys (`--noprefix --max-keys 1000`):** Warp reported 39,298 errors (0.00 obj/s).
 - **Multipart, 4 × 5 MiB:** Warp expected a 5 MiB part (`5,242,880` bytes) during download verification but received the full 20 MiB object (`20,971,520` bytes), reporting 499 errors. This run does not measure multipart upload throughput.
 
-### Earlier cross-store comparison
+### Cross-store comparison
 
-Measured sequentially on a single-host Docker bridge network with `minio/warp 1.3.1` (plaintext HTTP, SigV4, 0 errors across all runs), comparing **ipfS3** ([`docker-compose.postgres.yml`](docker-compose.postgres.yml): PostgreSQL 18.7 + Kubo 0.43.2) against single-node **MinIO** (`RELEASE.2026-11-23`) and **RustFS** (`1.0.7`).
+The ipfS3 column uses the new `0ecbb6f` results. Single-node MinIO (`RELEASE.2026-11-23`) and RustFS (`1.0.7`) retain their historical Warp 1.3.1 results. Ratios divide the ipfS3 rate by each historical rate. At concurrency 8, Warp splits 1,000 LIST keys across eight prefixes (125 per request).
 
 ![S3 Benchmark Comparison: ipfS3 vs MinIO vs RustFS](docs/assets/benchmark-comparison.svg)
 
 | Scenario | ipfS3 (PG18 + Kubo) | MinIO | RustFS | ipfS3 vs MinIO / RustFS |
 | --- | --- | --- | --- | --- |
-| PUT 64 KiB (`C=16`) | 51.3 obj/s · 3.2 MiB/s (P50 325.2 ms) | 1,180.4 obj/s · 73.8 MiB/s (P50 12.6 ms) | 597.5 obj/s · 37.3 MiB/s (P50 25.6 ms) | 0.04× / 0.09× |
-| GET 64 KiB (`C=16`) | 766.3 obj/s · 47.9 MiB/s (P50 8.2 ms) | 6,939.6 obj/s · 433.7 MiB/s (P50 2.0 ms) | 9,291.7 obj/s · 580.7 MiB/s (P50 1.6 ms) | 0.11× / 0.08× |
-| PUT 4 MiB (`C=8`) | 42.4 obj/s · 169.6 MiB/s (P50 188.0 ms) | 94.7 obj/s · 378.7 MiB/s (P50 123.1 ms) | 59.4 obj/s · 237.7 MiB/s (P50 154.9 ms) | 0.45× / 0.71× |
-| GET 4 MiB (`C=8`) | 123.2 obj/s · 492.8 MiB/s (P50 57.7 ms) | 701.3 obj/s · 2,805.4 MiB/s (P50 11.3 ms) | 208.7 obj/s · 834.8 MiB/s (P50 37.2 ms) | 0.18× / 0.59× |
-| Multipart 20 MiB (`4×5 MiB, C=8`) | 23.3 parts/s · 116.4 MiB/s (P50 95.6 ms) | 67.9 parts/s · 339.3 MiB/s (P50 66.2 ms) | 42.9 parts/s · 214.5 MiB/s (P50 113.1 ms) | 0.34× / 0.54× |
-| Mixed 256 KiB (`45G/30S/15P/10D, C=16`) | 214.6 obj/s · 32.1 MiB/s | 2,183.2 obj/s · 327.5 MiB/s | 589.7 obj/s · 88.4 MiB/s | 0.10× / 0.36× |
-| STAT 1K objects (`C=16`) | 1,489.5 obj/s (P50 10.4 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.16× / 0.15× |
-| LIST 1K objects (`C=8`) | 42,797 obj/s (P50 23.0 ms) | 32,655 obj/s (P50 29.8 ms) | 52,871 obj/s (P50 18.8 ms) | **1.31×** / 0.81× |
+| PUT 64 KiB (`C=16`) | 103.75 obj/s · 6.48 MiB/s (P50 149.8 ms) | 1,180.4 obj/s · 73.8 MiB/s (P50 12.6 ms) | 597.5 obj/s · 37.3 MiB/s (P50 25.6 ms) | 0.09× / 0.17× |
+| GET 64 KiB (`C=16`) | 3,235.23 obj/s · 202.20 MiB/s (P50 4.9 ms) | 6,939.6 obj/s · 433.7 MiB/s (P50 2.0 ms) | 9,291.7 obj/s · 580.7 MiB/s (P50 1.6 ms) | 0.47× / 0.35× |
+| PUT 4 MiB (`C=8`) | 85.23 obj/s · 340.93 MiB/s (P50 90.2 ms) | 94.7 obj/s · 378.7 MiB/s (P50 123.1 ms) | 59.4 obj/s · 237.7 MiB/s (P50 154.9 ms) | 0.90× / 1.43× |
+| GET 4 MiB (`C=8`) | 189.65 obj/s · 758.59 MiB/s (P50 41.7 ms) | 701.3 obj/s · 2,805.4 MiB/s (P50 11.3 ms) | 208.7 obj/s · 834.8 MiB/s (P50 37.2 ms) | 0.27× / 0.91× |
+| GET part (`4×5 MiB, C=8`) | 156.10 parts/s · 780.50 MiB/s (P50 51.1 ms) | 67.9 parts/s · 339.3 MiB/s (P50 66.2 ms) | 42.9 parts/s · 214.5 MiB/s (P50 113.1 ms) | 2.30× / 3.64× |
+| Mixed 256 KiB (`45G/30S/15P/10D, C=16`) | 582.90 ops/s · 87.43 MiB/s | 2,183.2 ops/s · 327.5 MiB/s | 589.7 ops/s · 88.4 MiB/s | 0.27× / 0.99× |
+| STAT 1K objects (`C=16`) | 5,074.92 obj/s (P50 3.0 ms) | 9,116.6 obj/s (P50 1.5 ms) | 9,969.5 obj/s (P50 1.4 ms) | 0.56× / 0.51× |
+| LIST 1K objects (`C=8`) | 82,630.81 keys/s (P50 11.7 ms) | 32,655 keys/s (P50 29.8 ms) | 52,871 keys/s (P50 18.8 ms) | 2.53× / 1.56× |
 
-In the earlier comparison, gateway RSS was about 46.5 MiB. With SSE-S3 enabled, 4 MiB GET reached 414.8 MiB/s and PUT reached 93.2 MiB/s.
+With SSE-S3 enabled, 4 MiB PUT reached 229.73 MiB/s and GET reached 609.33 MiB/s at concurrency 8. Gateway RSS was 79.9 MiB at the end of the run and peaked at 89.2 MiB.
 
 ## Documentation
 
