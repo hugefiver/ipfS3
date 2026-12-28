@@ -10,14 +10,30 @@ S3-kongrua objekto-konserveja kluzo subtenata de IPFS (Kubo). Alŝutu kaj admini
 ## Trajtoj
 
 - **Norma S3-API** — Siteloj (buckets), objektoj, amasa forigo, `ListObjects` v1/v2, plurparta alŝuto (Multipart Upload), versiado, etikedado, sitela CORS kaj SigV4 (inkluzive de antaŭsubskribitaj GET/PUT).
-- **IPFS-denaska konservado** — Dosieroj konserviĝas en Kubo, dum metadatumoj loĝas en SQLite aŭ PostgreSQL. La S3-`ETag` de ĉiu objekto estas ĝia IPFS-CID, do neĉifritaj dosieroj rekte legeblas per `ipfs cat <cid>` aŭ ajna IPFS-HTTP-kluzo.
+- **[Kongrueco kun S3-klientoj](docs/client-compatibility.md)** — Kondiĉaj legoj kaj skriboj, HTTP-kapoj por kaŝmemoro kaj elŝutado, `GetObjectAttributes`, `UploadPartCopy` kaj elŝuto laŭ partnumero post kompletigo.
+- **IPFS-denaska konservado** — Kubo konservas la enhavon kaj SQLite aŭ PostgreSQL la metadatumojn. La `ETag` de objekto estas ĝia CID. Legu neĉifritan dosieron per `ipfs cat <cid>` ĉe nodo, kiu havas aŭ povas akiri la blokojn.
 - **Laŭvola ĉifrado** — Neĉifrita defaŭlte; subtenas fluantan AES-256-GCM-ĉifradon per SSE-S3 (`AES256`) kaj SSE-C, inkluzive de ĉifritaj bajto-intervalaj (Range) legoj.
 - **Alirkontrolo kaj limigoj** — Sitelaj ACL-oj (`private`, `authenticated-read`, `public-read`, `public-read-write`), lokaj reguloj laŭ uzanto/sitelo/anonimulo, eksterretaj provizoraj seanco-akreditaĵoj, sitelaj spackvotoj kaj peto-rapidlimoj.
 - **Alidirektado al IPFS-kluzo** — Laŭvole respondu al `GetObject` per `307 Temporary Redirect` al IPFS-HTTP-kluzo laŭ sitelo, prefikso, dosiernomo, uzanto aŭ anonima peto. Klientoj povas superregi tion per `X-IPFS3-Download-Gateway: prefer | require | proxy`.
 - **Fora nesinkrona pinglado (Pinning)** — Nesinkrona savkopiado al Pinata, Filebase, fora Kubo RPC aŭ IPFS Cluster kun daŭro-limoj per reguloj aŭ etikedoj (`ipfs-s3:pin`, `ipfs-s3:duration`, `ipfs-s3:retain-until`).
+- **[Nesinkrona pinglado ĉe la ĉefa nodo](docs/async-primary-pins.md)** — La kluzo povas konfirmi alŝuton tuj post ricevo de la CID kaj konservo de la metadatumoj. Ĝi poste pinglas la finan radikon. Malŝaltu periodan rubkolektadon de Kubo kaj uzu [kunordigitan prizorgadon](docs/repository-maintenance.md).
 - **Vivciklo kaj tavoligo** — Eksvalidiĝo, purigo de nefinitaj plurpartaj alŝutoj, kaj transiro de `STANDARD` al `STANDARD_IA` sur laŭvola malvarma Kubo-nodo.
 - **Importoj, ZIP-malpakado kaj dosierujaj CID-oj** — Nesinkronaj importoj per CID aŭ permeslistaj HTTPS-adresoj, servila ZIP-malpakado kun laŭvola UnixFS-dosieruja radiko, kaj laŭpeta UnixFS-dosieruja CID el `ListObjectsV2`.
 - **Statika Pastebin** — Enkonstruita senservila retinterfaco en [`pastebin/`](pastebin/README.md) por publikigi tekston, dosierojn (kun samtempa plurparta alŝuto por grandaj dosieroj), klient-flanke ĉifritajn (E2EE) kundividojn kaj ZIP-dosierujojn.
+
+## Oftaj operacioj per IPFS
+
+Metu la sitelnomon en la URL-vojon kaj subskribu ĉiujn demandoparametrojn per S3 SigV4. La ekzemploj montras la HTTP-metodon kaj la celon. La gvidiloj priskribas la permesojn kaj petokorpojn.
+
+| Tasko | Ekzempla peto |
+| --- | --- |
+| [Serĉi dosierojn aŭ antaŭrigardi grupan kopiadon aŭ movon](docs/file-management.md) | `GET /assets?ipfs3-search&prefix=site%2F&suffix=.html` |
+| [Konservi ZIP-arkivon kaj ĝian enhavon en apartaj siteloj](docs/direct-zip.md) | `PUT /archives/release.zip?decompress-zip=site%2F&ipfs3-zip-target-bucket=assets` |
+| [Konservi, kompari aŭ restarigi dosierujan momentfoton](docs/snapshots-and-migration.md) | `POST /assets?ipfs3-snapshot=save&prefix=site%2F` |
+| [Sinkronigi aŭ migri dosierojn per CAR kaj manifesto](docs/snapshots-and-migration.md#synchronize-a-manifest) | `GET /assets?ipfs3-export=manifest&prefix=site%2F` |
+| [Kontroli kopiojn, ripari objekton aŭ revarmigi version](docs/object-recovery.md) | `GET /assets/site/index.html?ipfs3-recovery` |
+
+Per aparta Kubo-ŝlosilo vi povas [publikigi konservitan momentfoton en IPNS](docs/snapshots-and-migration.md#publish-a-retained-site). Publikigo estas defaŭlte malŝaltita.
 
 ## Rapida Komenco
 
@@ -27,11 +43,11 @@ S3-kongrua objekto-konserveja kluzo subtenata de IPFS (Kubo). Alŝutu kaj admini
 git clone https://github.com/hugefiver/ipfS3.git
 cd ipfS3
 cp .env.example .env
-# Redaktu .env per viaj S3-ŝlosiloj kaj 64-heksuma ĉefŝlosilo
-docker compose up -d --build
+docker compose -f docker-compose.yml up -d --build --wait
+curl -fsS http://127.0.0.1:9000/ready  # READY
 ```
 
-Compose muntas la inkluzivitan dosieron [`config.docker.toml`](config.docker.toml). Por uzi propran dosieron, agordu `IPFS_S3_CONFIG_FILE` al ĝia vojo en la gastiga sistemo. Por ebligi Cloudflare Tunnel, agordu `CLOUDFLARE_TUNNEL_TOKEN` kaj rulu `docker compose --profile tunnel up -d`.
+Uzu izolitan evoluigan medion. La inkluzivita [`config.docker.toml`](config.docker.toml) uzas `test` / `test`. Compose disponigas la RPC-interfacon de Kubo ĉe la pordo 5001 de la gastiga sistemo. Tenu ĝin privata. Por uzi proprajn S3-akreditaĵojn, agordu `IPFS_S3_CONFIG_FILE` al TOML-dosiero kun viaj `[[auth.credentials]]` kaj antaŭ la unua alŝuto metu propran `IPFS_S3_MASTER_KEY` de 64 deksesumaj ciferoj en `.env`. Por ebligi Cloudflare Tunnel, agordu `CLOUDFLARE_TUNNEL_TOKEN` kaj rulu `docker compose --profile tunnel up -d`.
 
 Por produkta uzo, vidu [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (unu kluzo + PostgreSQL 18 + Kubo) aŭ [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (du kluzoj malantaŭ Nginx kun komuna PostgreSQL kaj Kubo).
 
@@ -44,21 +60,23 @@ export AWS_ACCESS_KEY_ID=test
 export AWS_SECRET_ACCESS_KEY=test
 export AWS_DEFAULT_REGION=us-east-1
 
-aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
-aws --endpoint-url http://localhost:9000 s3 cp hello.txt s3://my-bucket/hello.txt
-aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
+endpoint=http://127.0.0.1:9000
+aws --endpoint-url "$endpoint" s3 mb s3://my-bucket
+printf 'Hello, ipfS3!\n' | aws --endpoint-url "$endpoint" s3 cp - s3://my-bucket/hello.txt
+aws --endpoint-url "$endpoint" s3 ls s3://my-bucket/
 ```
 
 ### Legado per IPFS
 
-La `ETag` de objekto estas ĝia CID:
+Akiru la CID per subskribita HEAD-peto, poste legu la saman dosieron tra la loka Kubo-kluzo:
 
 ```bash
-curl -I http://localhost:9000/my-bucket/hello.txt
-# ETag: "bafybei..."
-
-curl https://ipfs.io/ipfs/bafybei...
+cid=$(aws --endpoint-url "$endpoint" s3api head-object --bucket my-bucket --key hello.txt \
+  --query ETag --output text | tr -d '"')
+curl -fsS "http://127.0.0.1:8080/ipfs/$cid"
 ```
+
+Rekta legado per IPFS preteriras la alirregulojn de S3. Ĉiu, kiu konas la CID de neĉifrita dosiero kaj povas akiri la blokojn, povas legi ĝin. Por ĉifrita objekto la CID identigas la ĉifritan enhavon.
 
 ## Agordado
 
@@ -69,6 +87,8 @@ Agordoj ŝargiĝas el `config.toml` (aŭ `IPFS_S3_CONFIG`) kaj superregeblas per
 | `IPFS_S3_CONFIG` | Vojo al TOML-agorddosiero | `config.toml` |
 | `IPFS_S3_BIND` | Aŭskulta adreso por S3 HTTP | `0.0.0.0:9000` |
 | `IPFS_S3_KUBO_RPC_URL` | Adreso de la ĉefa Kubo RPC | `http://127.0.0.1:5001` |
+| `IPFS_S3_COLD_KUBO_RPC_URL` | Aparta Kubo-nodo por `STANDARD_IA` | malŝaltita |
+| `IPFS_S3_PRIMARY_PIN_MODE` | [Pinglado ĉe la ĉefa nodo](docs/async-primary-pins.md): `sync` aŭ `async` | `sync` |
 | `IPFS_S3_DATABASE_URL` | Datumbaza adreso (SQLite aŭ PostgreSQL) | `sqlite::memory:` |
 | `IPFS_S3_ACCESS_KEY_ID` | Statika S3-alirŝlosilo | `test` |
 | `IPFS_S3_SECRET_ACCESS_KEY` | Statika S3-sekreta ŝlosilo | `test` |
@@ -86,9 +106,9 @@ Sano-kontrolaj finpunktoj sur la S3-pordo:
 
 - **ETag = CID** — `ETag` estas la IPFS-CID anstataŭ MD5. Klientoj, kiuj strikte kontrolas MD5-ETag-ojn, eble bezonos malŝalti tiun kontrolon (vidu [klientan kongruecon](docs/client-compatibility.md)).
 - **Metadatumoj en datumbazo, bajtoj en Kubo** — Forta S3-konsisteco venas el transakcioj en SQLite/PostgreSQL, dum Kubo konservas enhav-adresitajn blokojn.
-- **S3-forigo ankoraŭ ne malpinglas el Kubo** — Pluraj ŝlosiloj aŭ versioj povas kundividi la saman CID, do forigo en S3 ankoraŭ ne forigas la pinglon en la ĉefa Kubo (planita en [`ROADMAP.md`](ROADMAP.md)).
+- **Konservado ĉe la ĉefa nodo** — Forigo de objekto defaŭlte konservas la pinglon. Siteloj kun dediĉita deponejo povas uzi [grupan malpingladon kaj kunordigitan rubkolektadon](docs/repository-maintenance.md). Aliaj siteloj kaj versioj plu protektas komunajn CID-ojn.
 - **Fiksa ĉefŝlosilo** — Konservu `IPFS_S3_MASTER_KEY` senŝanĝa dum la tuta vivdaŭro de ĉifritaj objektoj; rotacio de ĉefŝlosilo ne estas subtenata.
-- **Fino de plurparta alŝuto** — Ĉe kompletigo, la partoj kunĉeniĝas kaj realiĝas kiel unu UnixFS-dosiero por ricevi unuopan radikan CID.
+- **Fino de plurparta alŝuto** — En sinkrona reĝimo neĉifrita dosiero ricevas la saman radikan CID kiel ĉe tuta alŝuto. [Nesinkrona reĝimo](docs/async-primary-pins.md) povas ligi la CID-ojn de neĉifritaj partoj sen relegi ilin. Por ĉifrita objekto la kluzo aŭtentikigas kaj reĉifras la elektitajn partojn.
 
 ## Efikeco-Komparo
 

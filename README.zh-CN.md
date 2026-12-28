@@ -10,14 +10,30 @@
 ## 主要功能
 
 - **标准 S3 接口** — 支持 Bucket/Object 增删改查、批量删除、`ListObjects` v1/v2、分片上传（Multipart Upload）、对象版本控制、对象标签、Bucket CORS，以及 SigV4 鉴权（含预签名 GET/PUT）。
-- **IPFS 原生存储** — 文件内容存入 Kubo，元数据存在 SQLite 或 PostgreSQL。每个对象的 S3 `ETag` 就是它的 IPFS CID，明文文件可直接用 `ipfs cat <cid>` 或任意 IPFS HTTP 网关读取。
+- **[S3 客户端兼容性](docs/client-compatibility.md)** — 支持条件读写、HTTP 缓存和下载响应头、`GetObjectAttributes`、`UploadPartCopy`，以及按分片号读取已完成的对象。
+- **IPFS 原生存储** — Kubo 保存文件内容，SQLite 或 PostgreSQL 保存元数据。对象的 `ETag` 就是 CID。在拥有或能获取相应数据块的节点上，可用 `ipfs cat <cid>` 读取明文文件。
 - **可选服务端加密** — 默认明文存储；支持流式 AES-256-GCM 的 SSE-S3（`AES256`）与 SSE-C，并支持加密对象的字节范围（Range）读取。
 - **权限与限流** — 支持 Bucket ACL（`private`、`authenticated-read`、`public-read`、`public-read-write`）、按用户/Bucket/匿名请求的本地策略、离线临时会话凭证、按 Bucket 存储配额，以及按调用方限流。
 - **下载重定向到 IPFS 网关** — 可按 Bucket、前缀、文件名通配符、用户或匿名请求，让 `GetObject` 返回 `307 Temporary Redirect` 指向指定 IPFS HTTP 网关；客户端可通过 `X-IPFS3-Download-Gateway: prefer | require | proxy` 覆盖行为。
 - **远端异步 Pinning** — 支持异步备份到 Pinata、Filebase、远端 Kubo RPC 或 IPFS Cluster，按策略或对象标签（`ipfs-s3:pin`、`ipfs-s3:duration`、`ipfs-s3:retain-until`）管理保留时长。
+- **[主节点异步 Pin](docs/async-primary-pins.md)** — 可选在 Kubo 返回 CID、元数据提交后即确认上传，后台再固定最终根 CID。使用此模式时应关闭 Kubo 定时 GC，按[仓库维护指南](docs/repository-maintenance.md)协调回收。
 - **生命周期与冷热分层** — 支持对象过期、未完成分片清理，以及从主 Kubo（`STANDARD`）到可选独立冷 Kubo（`STANDARD_IA`）的分层迁移。
 - **导入、ZIP 解压与目录 CID** — 支持异步 CID 或白名单 HTTPS 导入、服务端 ZIP 解压（可选生成 UnixFS 目录根 CID），以及通过 `ListObjectsV2` 按前缀生成 UnixFS 目录 CID。
 - **静态 Pastebin 前端** — 内置零后端静态站点 [`pastebin/`](pastebin/README.md)，支持文本/文件发布、大文件分片并发上传、浏览器端 E2EE 加密分享与 ZIP 目录发布。
+
+## IPFS 常用操作
+
+使用路径式请求，将完整查询参数纳入 S3 SigV4 签名。下表列出方法和请求路径，所需权限与请求体见对应指南。
+
+| 任务 | 请求示例 |
+| --- | --- |
+| [查找文件、预览批量复制或移动](docs/file-management.md) | `GET /assets?ipfs3-search&prefix=site%2F&suffix=.html` |
+| [将 ZIP 原包与解压内容分别存入两个桶](docs/direct-zip.md) | `PUT /archives/release.zip?decompress-zip=site%2F&ipfs3-zip-target-bucket=assets` |
+| [保存、比较或恢复目录快照](docs/snapshots-and-migration.md) | `POST /assets?ipfs3-snapshot=save&prefix=site%2F` |
+| [增量同步，或用 CAR 和清单迁移文件](docs/snapshots-and-migration.md#synchronize-a-manifest) | `GET /assets?ipfs3-export=manifest&prefix=site%2F` |
+| [检查副本、修复对象或将冷版本回热](docs/object-recovery.md) | `GET /assets/site/index.html?ipfs3-recovery` |
+
+也可以使用专用 Kubo 密钥[将已保存的快照发布到 IPNS](docs/snapshots-and-migration.md#publish-a-retained-site)。发布功能默认关闭。
 
 ## 快速开始
 
@@ -27,11 +43,11 @@
 git clone https://github.com/hugefiver/ipfS3.git
 cd ipfS3
 cp .env.example .env
-# 编辑 .env，填入你的 S3 密钥与 64 位十六进制 master key
-docker compose up -d --build
+docker compose -f docker-compose.yml up -d --build --wait
+curl -fsS http://127.0.0.1:9000/ready  # READY
 ```
 
-Compose 默认挂载仓库自带的 [`config.docker.toml`](config.docker.toml)。要使用自定义配置，请将 `IPFS_S3_CONFIG_FILE` 指向宿主机上的文件。要启用 Cloudflare Tunnel，请设置 `CLOUDFLARE_TUNNEL_TOKEN` 并运行 `docker compose --profile tunnel up -d`。
+请在隔离的开发环境运行。默认的 [`config.docker.toml`](config.docker.toml) 使用 `test` / `test`，Compose 会将 Kubo RPC 映射到宿主机 5001 端口，请勿对公网开放。要使用自己的 S3 凭证，请将 `IPFS_S3_CONFIG_FILE` 指向写有 `[[auth.credentials]]` 的自定义 TOML 文件，并在首次上传前于 `.env` 设置独立的 64 位十六进制 `IPFS_S3_MASTER_KEY`。如需 Cloudflare Tunnel，请设置 `CLOUDFLARE_TUNNEL_TOKEN` 并运行 `docker compose --profile tunnel up -d`。
 
 生产环境可使用 [`docker-compose.postgres.yml`](docker-compose.postgres.yml)（单网关 + PostgreSQL 18 + Kubo）或 [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml)（Nginx 后双网关共享 PostgreSQL 与 Kubo）。
 
@@ -44,21 +60,23 @@ export AWS_ACCESS_KEY_ID=test
 export AWS_SECRET_ACCESS_KEY=test
 export AWS_DEFAULT_REGION=us-east-1
 
-aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
-aws --endpoint-url http://localhost:9000 s3 cp hello.txt s3://my-bucket/hello.txt
-aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
+endpoint=http://127.0.0.1:9000
+aws --endpoint-url "$endpoint" s3 mb s3://my-bucket
+printf 'Hello, ipfS3!\n' | aws --endpoint-url "$endpoint" s3 cp - s3://my-bucket/hello.txt
+aws --endpoint-url "$endpoint" s3 ls s3://my-bucket/
 ```
 
 ### 通过 IPFS 直接访问
 
-对象的 `ETag` 即为其 CID：
+用签名的 HEAD 请求获取 CID，再通过本地 Kubo 网关读取刚上传的文件：
 
 ```bash
-curl -I http://localhost:9000/my-bucket/hello.txt
-# ETag: "bafybei..."
-
-curl https://ipfs.io/ipfs/bafybei...
+cid=$(aws --endpoint-url "$endpoint" s3api head-object --bucket my-bucket --key hello.txt \
+  --query ETag --output text | tr -d '"')
+curl -fsS "http://127.0.0.1:8080/ipfs/$cid"
 ```
+
+直接通过 IPFS 读取不经过 S3 权限检查。知道明文文件的 CID 且能获取数据块的人就能读取文件。加密对象的 CID 指向密文。
 
 ## 配置说明
 
@@ -69,6 +87,8 @@ curl https://ipfs.io/ipfs/bafybei...
 | `IPFS_S3_CONFIG` | TOML 配置文件路径 | `config.toml` |
 | `IPFS_S3_BIND` | S3 HTTP 监听地址 | `0.0.0.0:9000` |
 | `IPFS_S3_KUBO_RPC_URL` | 主 Kubo RPC 地址 | `http://127.0.0.1:5001` |
+| `IPFS_S3_COLD_KUBO_RPC_URL` | 用于 `STANDARD_IA` 的独立冷 Kubo 节点 | 关闭 |
+| `IPFS_S3_PRIMARY_PIN_MODE` | [主节点固定方式](docs/async-primary-pins.md)：`sync` 或 `async` | `sync` |
 | `IPFS_S3_DATABASE_URL` | SQLite 或 PostgreSQL 连接串 | `sqlite::memory:` |
 | `IPFS_S3_ACCESS_KEY_ID` | 静态 S3 Access Key | `test` |
 | `IPFS_S3_SECRET_ACCESS_KEY` | 静态 S3 Secret Key | `test` |
@@ -86,9 +106,9 @@ S3 端口自带健康检查接口：
 
 - **ETag = CID** — `ETag` 返回 IPFS CID 而非 MD5；严格校验 MD5 ETag 的客户端可能需要关闭该校验（见 [客户端兼容性](docs/client-compatibility.md)）。
 - **元数据入库，文件块入 Kubo** — 用 SQLite/PostgreSQL 事务保证 S3 强一致性，用 Kubo 承载内容寻址存储。
-- **S3 删除暂不自动 unpin 主 Kubo** — 多个 Key 或版本可能共享同一个 CID，当前删除对象不会回收主 Kubo 块（后续回收机制见 [`ROADMAP.md`](ROADMAP.md)）。
+- **主节点保留策略** — 删除对象后默认保留主节点上的 Pin。使用专用仓库的桶可以启用[批量解除固定与空闲回收](docs/repository-maintenance.md)，其他桶或版本仍在引用的 CID 会继续保留。
 - **主密钥需保持不变** — 只要存在加密对象，就不要修改 `IPFS_S3_MASTER_KEY`（目前不支持主密钥轮换）。
-- **分片合并重写入** — Multipart Upload 完成时，网关按顺序拼接各分片并作为单个 UnixFS 文件重新写入，以获得统一的根 CID。
+- **分片合并** — 同步模式下，明文对象的根 CID 与整文件上传一致。[异步模式](docs/async-primary-pins.md)可直接链接明文分片 CID，无需重读内容。加密对象合并时会验证并重新加密选中的分片。
 
 ## 性能基准
 

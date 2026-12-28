@@ -10,7 +10,8 @@ An S3-compatible object storage gateway backed by IPFS (Kubo). Upload and manage
 ## Features
 
 - **S3 API** — Buckets, objects, batch delete, `ListObjects` v1/v2, multipart upload, versioning, tagging, bucket CORS, and SigV4 (including presigned GET/PUT).
-- **IPFS-native storage** — Files live in Kubo and metadata lives in SQLite or PostgreSQL. Every object's S3 `ETag` is its IPFS CID, so plaintext files work directly with `ipfs cat <cid>` or any IPFS HTTP gateway.
+- **[S3 client compatibility](docs/client-compatibility.md)** — Use conditional reads and writes, HTTP cache and download headers, `GetObjectAttributes`, `UploadPartCopy` and downloads by completed part number.
+- **IPFS-native storage** — Kubo stores the bytes; SQLite or PostgreSQL stores metadata. The object's `ETag` is its CID. Read plaintext with `ipfs cat <cid>` on a node that has or can retrieve the blocks.
 - **Optional encryption** — Plaintext by default; supports streaming AES-256-GCM encryption via SSE-S3 (`AES256`) and SSE-C, including encrypted byte-range reads.
 - **Access control & limits** — Bucket ACLs (`private`, `authenticated-read`, `public-read`, `public-read-write`), local user/bucket/anonymous policies, offline temporary session credentials, bucket storage quotas, and per-caller rate limits.
 - **IPFS gateway redirects** — Optionally answer `GetObject` with `307 Temporary Redirect` to an IPFS HTTP gateway, matched by bucket, prefix, filename glob, user, or anonymous caller. Clients can override with `X-IPFS3-Download-Gateway: prefer | require | proxy`.
@@ -18,11 +19,21 @@ An S3-compatible object storage gateway backed by IPFS (Kubo). Upload and manage
 - **[Asynchronous primary pins](docs/async-primary-pins.md)** — Opt-in PUT and multipart uploads finish on the Kubo CID and metadata commit. Only the final root is queued; plaintext multipart completion links the parts without re-uploading their bytes. Keep periodic daemon GC disabled; use [coordinated repository maintenance](docs/repository-maintenance.md) for online reclamation.
 - **Lifecycle & tiering** — Expiration, incomplete multipart cleanup, and `STANDARD` → `STANDARD_IA` transitions to an optional cold Kubo node.
 - **Imports, ZIP extraction & directory CIDs** — Async CID or allowlisted HTTPS imports, server-side ZIP extraction with optional UnixFS directory roots, and on-demand UnixFS directory CIDs from `ListObjectsV2`.
-- **[File management](docs/file-management.md)** — Find files by CID or attributes, preview batch copies and moves, restore earlier versions and inspect logical usage.
-- **[ZIP and CID reuse](docs/direct-zip.md)** — Keep archives and extracted files in different buckets, publish only the extracted files, or download a prefix as a ZIP.
-- **[Snapshots and migration](docs/snapshots-and-migration.md)** — Compare or restore retained directories, sync missing files, transfer CAR archives and optionally publish a website snapshot to IPNS.
-- **[On-demand recovery](docs/object-recovery.md)** — Inspect replicas, repair from an available backup or promote a cold version without changing its identity.
 - **Static Pastebin** — Includes a zero-backend static web UI in [`pastebin/`](pastebin/README.md) for publishing text, files, encrypted shares (client-side E2EE), and ZIP directories.
+
+## IPFS workflows
+
+Use path-style requests and sign the full query with S3 SigV4. The examples show the HTTP method and request target; each guide covers permissions and request bodies.
+
+| Task | Example request |
+| --- | --- |
+| [Find files or preview a batch copy or move](docs/file-management.md) | `GET /assets?ipfs3-search&prefix=site%2F&suffix=.html` |
+| [Keep the ZIP and its contents in separate buckets](docs/direct-zip.md) | `PUT /archives/release.zip?decompress-zip=site%2F&ipfs3-zip-target-bucket=assets` |
+| [Save, compare or restore a directory snapshot](docs/snapshots-and-migration.md) | `POST /assets?ipfs3-snapshot=save&prefix=site%2F` |
+| [Sync files or migrate with CAR and a manifest](docs/snapshots-and-migration.md#synchronize-a-manifest) | `GET /assets?ipfs3-export=manifest&prefix=site%2F` |
+| [Check replicas, repair or promote a cold version](docs/object-recovery.md) | `GET /assets/site/index.html?ipfs3-recovery` |
+
+You can also [publish a retained snapshot to IPNS](docs/snapshots-and-migration.md#publish-a-retained-site) with a dedicated Kubo key. Publishing is disabled by default.
 
 ## Quick Start
 
@@ -32,11 +43,11 @@ An S3-compatible object storage gateway backed by IPFS (Kubo). Upload and manage
 git clone https://github.com/hugefiver/ipfS3.git
 cd ipfS3
 cp .env.example .env
-# Edit .env with your S3 keys and 64-hex master key
-docker compose up -d --build
+docker compose -f docker-compose.yml up -d --build --wait
+curl -fsS http://127.0.0.1:9000/ready  # READY
 ```
 
-Compose mounts the bundled [`config.docker.toml`](config.docker.toml). To use your own file, set `IPFS_S3_CONFIG_FILE` to its host path. To enable Cloudflare Tunnel, set `CLOUDFLARE_TUNNEL_TOKEN` and run `docker compose --profile tunnel up -d`.
+Use an isolated development host. The bundled [`config.docker.toml`](config.docker.toml) uses `test` / `test`, and Compose publishes Kubo RPC on port 5001. Keep RPC private. For custom S3 credentials, set `IPFS_S3_CONFIG_FILE` to a TOML file with your own `[[auth.credentials]]` and set a unique 64-hex-character `IPFS_S3_MASTER_KEY` in `.env` before the first upload. To enable Cloudflare Tunnel, set `CLOUDFLARE_TUNNEL_TOKEN` and run `docker compose --profile tunnel up -d`.
 
 For production deployments, use [`docker-compose.postgres.yml`](docker-compose.postgres.yml) (single gateway + PostgreSQL 18 + Kubo) or [`docker-compose.multi-gateway.yml`](docker-compose.multi-gateway.yml) (two gateways behind Nginx sharing PostgreSQL + Kubo).
 
@@ -49,21 +60,23 @@ export AWS_ACCESS_KEY_ID=test
 export AWS_SECRET_ACCESS_KEY=test
 export AWS_DEFAULT_REGION=us-east-1
 
-aws --endpoint-url http://localhost:9000 s3 mb s3://my-bucket
-aws --endpoint-url http://localhost:9000 s3 cp hello.txt s3://my-bucket/hello.txt
-aws --endpoint-url http://localhost:9000 s3 ls s3://my-bucket/
+endpoint=http://127.0.0.1:9000
+aws --endpoint-url "$endpoint" s3 mb s3://my-bucket
+printf 'Hello, ipfS3!\n' | aws --endpoint-url "$endpoint" s3 cp - s3://my-bucket/hello.txt
+aws --endpoint-url "$endpoint" s3 ls s3://my-bucket/
 ```
 
 ### Read via IPFS
 
-The object's `ETag` is its CID:
+Use a signed HEAD to get the CID, then fetch the same file through the local Kubo gateway:
 
 ```bash
-curl -I http://localhost:9000/my-bucket/hello.txt
-# ETag: "bafybei..."
-
-curl https://ipfs.io/ipfs/bafybei...
+cid=$(aws --endpoint-url "$endpoint" s3api head-object --bucket my-bucket --key hello.txt \
+  --query ETag --output text | tr -d '"')
+curl -fsS "http://127.0.0.1:8080/ipfs/$cid"
 ```
+
+Direct IPFS reads bypass S3 policies. Anyone who knows a plaintext CID and can reach the blocks can read the file. For an encrypted object, the CID identifies ciphertext.
 
 ## Configuration
 
@@ -74,6 +87,8 @@ Settings load from `config.toml` (or `IPFS_S3_CONFIG`) and can be overridden wit
 | `IPFS_S3_CONFIG` | Path to TOML config file | `config.toml` |
 | `IPFS_S3_BIND` | S3 HTTP listen address | `0.0.0.0:9000` |
 | `IPFS_S3_KUBO_RPC_URL` | Primary Kubo RPC URL | `http://127.0.0.1:5001` |
+| `IPFS_S3_COLD_KUBO_RPC_URL` | Independent Kubo node for `STANDARD_IA` | disabled |
+| `IPFS_S3_PRIMARY_PIN_MODE` | [Primary pinning](docs/async-primary-pins.md): `sync` or `async` | `sync` |
 | `IPFS_S3_DATABASE_URL` | SQLite or PostgreSQL URL | `sqlite::memory:` |
 | `IPFS_S3_ACCESS_KEY_ID` | Static S3 access key | `test` |
 | `IPFS_S3_SECRET_ACCESS_KEY` | Static S3 secret key | `test` |
